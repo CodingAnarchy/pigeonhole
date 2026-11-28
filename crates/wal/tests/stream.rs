@@ -636,7 +636,15 @@ fn chain_mismatch_is_reported_not_dropped() {
 
 /// Three synced segments (epochs 1 to 3), then the header of the segment with `epoch`
 /// zeroed, as a lost write leaves it.
-fn three_segments_without_the_header_of(seed: u64, epoch: u32) -> (pigeonhole_io::VfsRef, u64) {
+fn three_segments_without_the_header_of(
+    seed: u64,
+    epoch: u32,
+) -> (
+    pigeonhole_io::VfsRef,
+    u64,
+    pigeonhole_format::wal::SegmentHeader,
+    u64,
+) {
     let vfs = sim(seed);
     let opts = opts(4, 2);
     let mut wal = WalStream::create(&vfs, db(), STREAM, DB_ID, opts).unwrap();
@@ -667,7 +675,12 @@ fn three_segments_without_the_header_of(seed: u64, epoch: u32) -> (pigeonhole_io
     )
     .unwrap();
     f.sync_data().unwrap();
-    (vfs, seqno)
+    (
+        vfs,
+        seqno,
+        hs[slot].unwrap(),
+        slot as u64 * opts.segment_size,
+    )
 }
 
 /// #2283 (found through #2279): a segment between the checkpoint and a later one lost its
@@ -675,7 +688,7 @@ fn three_segments_without_the_header_of(seed: u64, epoch: u32) -> (pigeonhole_io
 /// one before the gap, without an error: the synced records of both were gone.
 #[test]
 fn a_later_segment_nothing_chains_to_is_reported_not_dropped() {
-    let (vfs, _) = three_segments_without_the_header_of(41, 2);
+    let (vfs, ..) = three_segments_without_the_header_of(41, 2);
     match replay(&vfs, Lsn::default()) {
         Err(Error::Format(e)) => assert!(e.to_string().contains("unreachable"), "{e}"),
         other => panic!("{other:?}"),
@@ -687,9 +700,40 @@ fn a_later_segment_nothing_chains_to_is_reported_not_dropped() {
 /// rule 1; its frames stay, D209). The log ends at the segment before it.
 #[test]
 fn a_last_segment_without_its_header_ends_the_log_before_it() {
-    let (vfs, seqno) = three_segments_without_the_header_of(42, 3);
+    let (vfs, seqno, ..) = three_segments_without_the_header_of(42, 3);
     let (got, _) = replay(&vfs, Lsn::default()).unwrap();
     assert_eq!(got.end.epoch(), 2);
+    assert!(got.max_seqno < seqno, "{} of {seqno}", got.max_seqno);
+}
+
+/// D337's ruling for a file a build before it already reopened past such a break: that
+/// build ended the log at epoch 1 and started a segment at max seen + 3 (D209) chained to
+/// it. Epoch 1 then has a successor, so the rule has nothing to say, and the file keeps
+/// opening. The orphan (epoch 3) is below the new segment, never above the log's end.
+#[test]
+fn a_file_reopened_past_a_lost_segment_before_d337_still_opens() {
+    let (vfs, seqno, lost, at) = three_segments_without_the_header_of(43, 2);
+    // What that reopen wrote, here over the lost header's slot: the same link epoch 2 had.
+    let reopened = pigeonhole_format::wal::SegmentHeader {
+        epoch: 3 + 3,
+        ..lost
+    };
+    assert_eq!(reopened.prev_epoch, 1);
+    let mut frame = [0u8; FRAME_SIZE];
+    reopened.encode(&mut frame);
+    let f = vfs
+        .open(&path(), {
+            let mut o = pigeonhole_io::OpenOptions::read();
+            o.write = true;
+            o
+        })
+        .unwrap();
+    f.write_at(&frame, at).unwrap();
+    f.sync_data().unwrap();
+    let hs = headers(&vfs, lost.segment_size);
+    assert!(hs.iter().flatten().any(|h| h.epoch == 3), "the orphan");
+    let (got, _) = replay(&vfs, Lsn::default()).unwrap();
+    assert_eq!(got.end.epoch(), 6);
     assert!(got.max_seqno < seqno, "{} of {seqno}", got.max_seqno);
 }
 

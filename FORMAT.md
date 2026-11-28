@@ -496,7 +496,7 @@ An **LSN** is `(epoch << 32) | offset_within_segment`. LSNs increase monotonical
 
 Replay starts at the segment whose epoch is the checkpoint's, at the checkpoint's offset, and reads until the segment's data stops (§10.2). It then looks for the segment whose header has `prev_epoch` = this epoch:
 - none, and no segment header has an epoch above this one: **end of log**; the stop point is the torn tail.
-- none, but a segment header with a higher epoch exists: a segment between was lost, with synced data in it (rule 1 writes a header only once every segment before it is durable, and a recycled or retained slot's stale header has an epoch below the checkpoint's); recovery fails with a corruption error instead of ending the log there (decision D337, #2283). Frames kept without their header (rule 1) are in no header and never count.
+- none, but a segment header with a higher epoch exists: a segment between was lost, with synced data in it (rule 1 writes a header only once every segment before it is durable, and a recycled or retained slot's stale header has an epoch below the checkpoint's, since a slot is recycled or retained only below a checkpoint that is already durable); recovery fails with a corruption error instead of ending the log there (decision D337, #2283). Frames kept without their header (rule 1) are in no header and never count.
 - one, with `prev_end` = the stop offset: **end of segment**; continue there.
 - one, with a different `prev_end`: synced data is missing; recovery fails with a corruption error instead of dropping it.
 

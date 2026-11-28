@@ -361,12 +361,19 @@ fn damage_before_a_successor_segment_is_corruption() {
     );
 }
 
-/// #2283 (found through #2279): a segment between the checkpoint's and the newest lost its
-/// header. The check calls the later segments unreachable, and an open fails instead of
-/// ending the log before the gap and dropping the rows after it without a word.
-#[test]
-fn a_segment_header_lost_before_a_later_segment_fails_the_open() {
-    let vfs = SimVfs::new(14);
+/// A crashed database with three or more log segments after its checkpoint, the second
+/// one's header zeroed (#2283): its path, segment size, the segments as (epoch, slot) in
+/// epoch order, and the lost header.
+fn three_segments_with_the_second_lost(
+    seed: u64,
+) -> (
+    Arc<SimVfs>,
+    String,
+    u64,
+    Vec<(u32, u64)>,
+    pigeonhole_format::wal::SegmentHeader,
+) {
+    let vfs = SimVfs::new(seed);
     let db = Engine::open(Path::new(DB), options(&vfs)).unwrap();
     let t = db
         .create_table("t", &[("f".into(), FamilyOptions::default())])
@@ -400,10 +407,10 @@ fn a_segment_header_lost_before_a_later_segment_fails_the_open() {
         let mut page = [0u8; pigeonhole_format::wal::SEGMENT_HEADER_LEN];
         f.read_at(&mut page, slot * w.segment_size).unwrap();
         if let Ok(h) = pigeonhole_format::wal::SegmentHeader::decode(&page) {
-            segments.push((h.epoch, slot));
+            segments.push((h.epoch, slot, h));
         }
     }
-    segments.sort_unstable();
+    segments.sort_unstable_by_key(|s| s.0);
     assert!(segments.len() >= 3, "{segments:?}");
     assert!(w.checkpoint.0 <= segments[0].0, "{w:#?}");
     f.write_at(
@@ -412,7 +419,21 @@ fn a_segment_header_lost_before_a_later_segment_fails_the_open() {
     )
     .unwrap();
     f.sync_all().unwrap();
-    drop(f);
+    (
+        vfs,
+        w.path.to_str().unwrap().to_owned(),
+        w.segment_size,
+        segments.iter().map(|s| (s.0, s.1)).collect(),
+        segments[1].2,
+    )
+}
+
+/// #2283 (found through #2279): a segment between the checkpoint's and the newest lost its
+/// header. The check calls the later segments unreachable, and an open fails instead of
+/// ending the log before the gap and dropping the rows after it without a word.
+#[test]
+fn a_segment_header_lost_before_a_later_segment_fails_the_open() {
+    let (vfs, ..) = three_segments_with_the_second_lost(14);
     let r = check(&vfs, false);
     corrupt_in(&r, Structure::Wal);
     assert!(
@@ -426,6 +447,35 @@ fn a_segment_header_lost_before_a_later_segment_fails_the_open() {
         panic!("the open succeeded");
     };
     assert!(e.to_string().contains("unreachable"), "{e}");
+}
+
+/// D337's ruling for a file a build before it already reopened past the break: that build
+/// ended the log before the lost segment and started one at max seen + 3 (D209) chained
+/// there. The file keeps opening, and the check still reports the segment left behind.
+#[test]
+fn a_file_reopened_past_a_lost_segment_before_d337_still_opens() {
+    let (vfs, path, segment_size, segments, lost) = three_segments_with_the_second_lost(15);
+    let f = file(&vfs, &path);
+    // What that reopen wrote, here over the lost header's slot: the same link it had.
+    let reopened = pigeonhole_format::wal::SegmentHeader {
+        epoch: segments.last().unwrap().0 + 3,
+        ..lost
+    };
+    let mut frame = [0u8; pigeonhole_format::wal::FRAME_SIZE];
+    reopened.encode(&mut frame);
+    f.write_at(&frame, segments[1].1 * segment_size).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let r = check(&vfs, false);
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| f.message.contains("not reachable")),
+        "{:#?}",
+        r.findings
+    );
+    let db = Engine::open(Path::new(DB), options(&vfs)).unwrap();
+    db.close().unwrap();
 }
 
 /// No crash leaves anything the check calls corruption: crashed at random points of a

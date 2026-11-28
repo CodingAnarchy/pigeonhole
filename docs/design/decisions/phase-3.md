@@ -5305,7 +5305,8 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
 **Decided:**
 - **The rule.** When no header chains from E, and a valid segment header has an epoch above E, recovery fails with a corruption error instead of ending the log at E. A reader rule only: no byte on disk changes.
 - **Why a higher epoch proves a loss.** A header is written only once every segment before it is durable (FORMAT §10.1 rule 1), and a recycled or retained slot's stale header has an epoch below the checkpoint's. Frames kept without their header are in no header and never count.
-- **No override.** There's no option to open past the break; `phdb check` already reports the unreachable segment.
+- **What the rule depends on.** The stream recycles or retains a slot only below a checkpoint the engine has already made durable (`Wal::checkpoint`'s contract). A change that let it recycle against a checkpoint not yet durable would make this rule refuse good files after a crash.
+- **No override.** There's no option to open past the break; `phdb check` already reports the unreachable segment. The error says to run it and to restore from a backup.
 - **A file already reopened past such a break keeps opening.** A build before this rule ended the log at E and started a segment at max seen + 3 (D209) chained to E, so E has a successor and the rule doesn't fire. The orphaned segments stay reported by `phdb check` ("not reachable from the checkpoint").
 - **1.4.0 only**, not backported.
 

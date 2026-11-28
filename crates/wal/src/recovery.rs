@@ -272,14 +272,19 @@ impl Recovery {
         self.chain_or(
             epoch,
             stop,
-            "wal segment chain: a later segment is unreachable",
+            "wal segment chain: a later segment is unreachable (a segment before it was lost: \
+             run `phdb check`, and restore from a backup)",
         )
     }
 
     /// [`Recovery::chain`], failing with `unreachable` where the log would end below a
-    /// segment that exists (D337, #2283). A header is written only once its predecessor is
-    /// synced (FORMAT §10.1 rule 1), which makes every header before it in the chain durable, and a
-    /// recycled or retained slot's stale header has an epoch below the checkpoint's. So a
+    /// segment that exists (D337, #2283). A header is written only once its predecessor's
+    /// records and header are synced (FORMAT §10.1 rule 1), so, one link at a time, every
+    /// header before it in the chain is durable. A recycled or retained slot's stale header
+    /// has an epoch below the checkpoint's, because the stream recycles only below a
+    /// checkpoint the engine has made durable ([`Wal::checkpoint`]'s contract). The rule
+    /// depends on that: recycling against a checkpoint not yet durable would make it refuse
+    /// good files after a crash. So a
     /// valid header above `epoch` that nothing chains to means a segment between was lost,
     /// with synced records in it and after it: ending the log here would drop them. Frames
     /// kept without their header (D209) are in no header, so they never count.
