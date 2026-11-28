@@ -57,8 +57,10 @@ pub(crate) mod upload;
 pub(crate) mod writer;
 
 mod api;
+pub(crate) mod degraded;
 mod features;
 mod install;
+pub(crate) mod lanes;
 mod peers;
 #[cfg(test)]
 mod seams;
@@ -292,6 +294,9 @@ pub(crate) struct Node {
     pub(crate) feed_hubs: hub::Hubs,
     /// The leases this node grants, and its lease clock (D326).
     grants: lease::Grants,
+    /// Its durable records, as a grantor, of `replica_acks` partitions' fallbacks (D335 PR
+    /// 2b): read at start ([`Node::load_degraded`]).
+    pub(crate) degraded: degraded::Records,
     /// When this writer first saw a majority of both the nodes before and the nodes after
     /// a node change hold it, by the change's map version, on its lease clock: a further
     /// change waits a lease past that (audit120's L1 on #1899's F4). In memory: a writer
@@ -328,6 +333,8 @@ pub(crate) struct Node {
     /// Each range move at HANDING_OVER in the map: when this node first saw it there, and
     /// whether the writer's abort of it runs (#2160, [`Node::abort_orphaned_hand_overs`]).
     hand_overs_seen: Mutex<std::collections::HashMap<String, (tokio::time::Instant, bool)>>,
+    /// The forwarded calls' lanes (#2258): clients', nodes' and read parts' places.
+    lanes: lanes::Lanes,
     /// The old owners' files open here as tail sources (D336 PR 3a, `Cluster.ReadTail`).
     pub(crate) tail_sources: Arc<tail_source::TailSources>,
     /// The tail replays this node ran as a partition's owner (D336 PR 3a).
@@ -335,6 +342,13 @@ pub(crate) struct Node {
 }
 
 impl Node {
+    /// Reads the node's [`degraded::DEGRADED_FILE`] (D335 PR 2b), at its start.
+    pub(crate) fn load_degraded(&self) -> Result<(), String> {
+        self.degraded
+            .load()
+            .map_err(|e| format!("{}: {e}", self.dir.display()))
+    }
+
     fn new(
         dir: &Path,
         id: &str,
@@ -355,9 +369,11 @@ impl Node {
             watching_device: std::sync::atomic::AtomicBool::new(false),
             pruning: std::sync::atomic::AtomicBool::new(false),
             hand_overs_seen: Mutex::new(std::collections::HashMap::new()),
+            lanes: lanes::Lanes::default(),
             tail_sources: Arc::default(),
             replays: tail_replay::Replays::default(),
             grants,
+            degraded: degraded::Records::new(dir),
             joint_seen: Mutex::new(None),
             writer_lease: Mutex::new((0, 0)),
             candidate: std::sync::atomic::AtomicU64::new(0),
