@@ -107,7 +107,12 @@ fn tail_rig(names: &[&str]) -> Rig {
 /// catches up and holds.
 fn tail_rig_with(names: &[&str], setup: impl AsyncFnOnce(u16)) -> Rig {
     // Every node keeps a feed: a promoted copy too, which the crash tests subscribe to.
-    let t = failover_rig_from(Rig::start_feed(16 << 20), true, &["b"]);
+    tail_rig_on(Rig::start_feed(16 << 20), names, setup)
+}
+
+/// [`tail_rig_with`] from the rig `t` as started.
+fn tail_rig_on(t: Rig, names: &[&str], setup: impl AsyncFnOnce(u16)) -> Rig {
+    let t = failover_rig_from(t, true, &["b"]);
     let [a, b, _] = t.ports;
     t.rt.block_on(async {
         eventually("tail_replay to be adopted", async || {
@@ -919,4 +924,120 @@ fn a_text_tail_replays_through_the_index_unless_the_document_changed_since() {
             .into_inner();
         assert_eq!(checked.forward_mismatch, 0, "{checked:?}");
     });
+}
+
+/// `--memory notes`, no embedder or model: memories are recalled by keyword.
+fn notes() -> crate::serve::memslot::Recipe {
+    crate::serve::memslot::Recipe {
+        name: "notes".into(),
+        embedder: None,
+        create: Arc::new(|_| Ok(pigeonhole_memory::StoreOptions::new())),
+        budget: (1 << 20, 8 << 20),
+        args: crate::args::MemoryArgs::default(),
+    }
+}
+
+/// Remembers `text` in namespace `ns` through `port`, linked to `links`: its id. Retried
+/// while the node reconciles its store.
+async fn remember(port: u16, ns: &str, text: &str, links: &[&[u8]]) -> Vec<u8> {
+    use crate::serve::proto::{LinkType, MemoryLink, NewMemory, RememberRequest, link_type};
+    let request = RememberRequest {
+        namespace: ns.into(),
+        memory: Some(NewMemory {
+            text: text.into(),
+            links: links
+                .iter()
+                .map(|to| MemoryLink {
+                    to: to.to_vec().into(),
+                    link_type: Some(LinkType {
+                        kind: Some(link_type::Kind::Builtin(
+                            crate::serve::proto::BuiltinLink::DerivedFrom as i32,
+                        )),
+                    }),
+                    weight: 1.0,
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut last = None;
+    for _ in 0..100 {
+        let mut client = crate::serve::proto::memory_client::MemoryClient::new(channel(port).await);
+        match client.remember(request.clone()).await {
+            Ok(r) => return r.into_inner().id.to_vec(),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("remember {text}: {last:?}");
+}
+
+/// D336 Amendment 3 §4 (memory), with ai1249's M1–M4: a tail commit to the memory store
+/// replays whole, with its original ids, or is refused and named. A `remember` linked to a
+/// memory untouched since replays, with the link both ways; one linked to a memory written
+/// since (a link to it from a memory made here) is refused (`memory_newer`); one whose text
+/// was remembered here since is refused (`memory_dedup_taken`). The store verifies after.
+#[test]
+fn a_memory_tail_replays_whole_or_is_refused_and_named() {
+    let ids = std::sync::Mutex::new(Vec::new());
+    let t = tail_rig_on(Rig::start_memory(16 << 20, notes), &["t0"], async |a| {
+        let kept = remember(a, "ns", "alpha kept target", &[]).await;
+        let touched = remember(a, "ns", "beta touched target", &[]).await;
+        ids.lock().unwrap().extend([kept, touched]);
+    });
+    let [kept, touched]: [Vec<u8>; 2] = ids.into_inner().unwrap().try_into().unwrap();
+    let a = t.ports[0];
+    // c's tail.
+    let (linked, refused) = t.rt.block_on(async {
+        let linked = remember(a, "ns", "gamma links the kept one", &[&kept]).await;
+        let refused = remember(a, "ns", "delta links the touched one", &[&touched]).await;
+        remember(a, "ns", "epsilon said twice", &[]).await;
+        (linked, refused)
+    });
+    fail_over_to_b(&t);
+    let r = t.rt.block_on(async {
+        // The new owner, since the fork: a link to `touched` writes its row; the same text.
+        remember(a, "ns", "zeta links the touched one too", &[&touched]).await;
+        remember(a, "ns", "epsilon said twice", &[]).await;
+        replay_until_done(a).await
+    });
+    assert_eq!(r["refused"], 2, "{r:?}");
+    let named = reasons(&r);
+    assert!(named.iter().any(|n| n.starts_with("memory_newer")), "{r:?}");
+    assert!(
+        named.iter().any(|n| n.starts_with("memory_dedup_taken")),
+        "{r:?}"
+    );
+    // b's file, read directly once b is stopped.
+    let mut t = t;
+    t.stop(1);
+    // Its partitions close as the stopped server winds down: the file's lock goes then.
+    let path = t.dirs[1].join("p3.phdb");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let db = loop {
+        match pigeonhole::Pigeonhole::open(&path, pigeonhole::Options::default()) {
+            Ok(db) => break db,
+            Err(e) if e.code() == pigeonhole::ErrorCode::WriterLocked => {
+                assert!(std::time::Instant::now() < deadline, "{e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let store = pigeonhole_memory::Store::open_without_embeddings(&db, "notes").unwrap();
+    let id = |b: &[u8]| pigeonhole_memory::MemoryId::from_bytes(b).unwrap();
+    let got = store
+        .get(&id(&linked))
+        .unwrap()
+        .expect("replayed with its id");
+    assert_eq!(got.text, "gamma links the kept one");
+    assert!(got.links.iter().any(|l| l.id == id(&kept)), "{got:?}");
+    let target = store.get(&id(&kept)).unwrap().unwrap();
+    assert!(
+        target.backlinks.iter().any(|l| l.id == id(&linked)),
+        "{target:?}"
+    );
+    assert!(store.get(&id(&refused)).unwrap().is_none(), "refused whole");
+    store.verify().unwrap();
 }

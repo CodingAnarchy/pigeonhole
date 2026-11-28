@@ -1550,10 +1550,43 @@ fn data_node_feed(
     tokio::sync::oneshot::Sender<()>,
     Option<pigeonhole::Pigeonhole>,
 ) {
+    data_node_feed_memory(
+        rt,
+        dir,
+        id,
+        local,
+        listener,
+        tokens,
+        limits,
+        db,
+        restart,
+        change_feed,
+        None,
+    )
+}
+
+/// [`data_node_feed`] with `--memory` as `memory` gives it.
+#[allow(clippy::too_many_arguments)]
+fn data_node_feed_memory(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    id: &str,
+    local: Option<&str>,
+    listener: std::net::TcpListener,
+    tokens: &str,
+    limits: crate::serve::config::Limits,
+    db: Option<pigeonhole::Pigeonhole>,
+    restart: bool,
+    change_feed: Option<u64>,
+    memory: Option<crate::serve::memslot::Recipe>,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    Option<pigeonhole::Pigeonhole>,
+) {
     let locals: Vec<(&str, Option<pigeonhole::Pigeonhole>)> =
         local.map(|p| (p, db)).into_iter().collect();
     let placement = crate::serve::placement::Placement::routes_only(Some(2), Some(2));
-    let (stop, mut dbs, _) = data_node_placed(
+    let (stop, mut dbs, _) = data_node_served(
         rt,
         dir,
         id,
@@ -1565,6 +1598,7 @@ fn data_node_feed(
         placement,
         None,
         change_feed,
+        memory,
     );
     (stop, dbs.pop())
 }
