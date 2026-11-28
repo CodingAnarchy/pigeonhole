@@ -429,12 +429,14 @@ impl FeedCursor {
         let (slot, h) = match (successors.next(), successors.next()) {
             (None, _) => {
                 // #2279: no successor, though a later segment's header is on disk. Headers
-                // land in epoch order (a later segment starts only after this one's
-                // successor was made, and a sync writes held headers in order), so the
-                // segment that followed this one is gone: a truncated or overwritten slot.
-                // Seen once, it's a stop for now, as #1370's short stop is, since a sync's
-                // two header writes may complete out of order; the next look, after the
-                // headers are read again, is corruption, never a silent end.
+                // land in epoch order (the successor's is written before the next rollover
+                // makes a later one, which stays held until a sync covers it: perf2 on
+                // #2287), so the segment that followed this one is gone: a truncated or
+                // overwritten slot. Seen once, it's a stop for now, as #1370's short stop is,
+                // since the grid isn't read atomically: a read straddling two rollovers can
+                // see the later header and not the successor's. The next look, after the
+                // headers are read again, is corruption, never a silent end. (Retention
+                // recycling the successor first is the reader's to tell, by its floor.)
                 let later = grid.headers.iter().flatten().any(|h| h.epoch > epoch);
                 if !later {
                     self.unchained = None;
@@ -667,7 +669,7 @@ mod read_tests {
 
     /// #2279: a segment between the floor and the head whose successor's slot was zeroed (a
     /// truncation by a racing allocate), with later segments still on disk. The cursor reads
-    /// the segment, stops at its end once (a sync's header writes may land out of order),
+    /// the segment, stops at its end once (a grid read may straddle two rollovers),
     /// asks to be read again soon, and on the next look reports the chain broken there,
     /// never a silent end. An intact chain, and the head, are never reported.
     #[test]

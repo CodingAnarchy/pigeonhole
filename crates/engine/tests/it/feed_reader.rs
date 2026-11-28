@@ -3502,3 +3502,83 @@ fn a_spanning_commits_shares_carry_its_xid_on_the_feed() {
     drop(r);
     db.close().unwrap();
 }
+
+/// #2279 (perf2 on #2287): a reader stopped at a segment whose successor's slot was zeroed,
+/// with a later segment on disk, looks again on its next poll and then fails, naming the
+/// chain broken. Across the poll that stopped there, its position never goes back, and
+/// never covers the commits past the stop, which it didn't read.
+#[test]
+fn a_reader_at_a_broken_chain_keeps_its_position_then_fails() {
+    use pigeonhole_io::{OpenOptions, Vfs};
+    let vfs = SimVfs::new(22871);
+    let db = open(&vfs, Some(feed(64 << 20)));
+    // `t` and `other` on different shards.
+    let (t, other) = tables(&db);
+    let mut r = db.feed(spec(&[&t], FeedStart::Now)).unwrap();
+    let big = |row: &[u8]| {
+        let mut wb = WriteBatch::new();
+        put(&mut wb, &t, row, &[7u8; 160 << 10]);
+        db.commit(wb, Some(Durability::GroupSync)).unwrap().seqno
+    };
+    // Each in a segment of its own (256 KiB slots): epochs 1, 2 and 3.
+    let c1 = big(b"c1");
+    assert_eq!(next(&mut r).seqno, c1);
+    // A commit to a table the feed doesn't follow: its position passes it.
+    let passed = single(&db, &other, b"o", Durability::GroupSync);
+    assert!(matches!(
+        r.wait(Duration::from_millis(50)).unwrap(),
+        Next::Pending
+    ));
+    let before = r.position().seqno;
+    assert!(before >= passed, "{before} < {passed}");
+    assert!(before > c1, "{before}");
+    let c2 = big(b"c2");
+    big(b"c3");
+    // Epoch 2's slot zeroed in `t`'s stream (the one with three segments): epoch 1 chains
+    // to nothing, and epoch 3's header is on disk.
+    let seg = 8 * 32 * 1024u64;
+    let mut zeroed = 0;
+    for s in 0..16u32 {
+        let p = pigeonhole_wal::stream_path(Path::new(DB), pigeonhole_format::StreamId(s));
+        let Ok(file) = vfs.open(&p, OpenOptions::read()) else {
+            continue;
+        };
+        let mut epochs = Vec::new();
+        for slot in 0..file.len().unwrap() / seg {
+            let mut h = vec![0u8; pigeonhole_format::wal::FRAME_SIZE];
+            file.read_at(&mut h, slot * seg).unwrap();
+            if let Ok(h) = pigeonhole_format::wal::SegmentHeader::decode(&h) {
+                epochs.push((h.epoch, slot));
+            }
+        }
+        if epochs.len() >= 3
+            && let Some(&(_, slot)) = epochs.iter().find(|(e, _)| *e == 2)
+        {
+            drop(file);
+            let file = vfs.open(&p, OpenOptions::read_write_create()).unwrap();
+            file.write_at(&vec![0u8; seg as usize], slot * seg).unwrap();
+            zeroed += 1;
+        }
+    }
+    assert_eq!(zeroed, 1, "one stream's epoch 2");
+    // One poll at a time (`wait` polls again inside one call): the first stops at epoch
+    // 1's end, the next fails.
+    let mut stops = 0;
+    let e = loop {
+        match r.try_next() {
+            Ok(Next::Pending) => {
+                stops += 1;
+                let at = r.position().seqno;
+                assert!(at >= before, "the position went back: {at} < {before}");
+                assert!(at < c2, "the position covers c2, which wasn't read: {at}");
+                assert!(stops < 100, "no error");
+            }
+            Ok(n) => panic!("{n:?}"),
+            Err(e) => break e,
+        }
+    };
+    assert!(stops >= 1, "the first look only stops");
+    assert!(e.to_string().contains("chain broken at epoch 1"), "{e}");
+    drop(r);
+    db.close().unwrap();
+}

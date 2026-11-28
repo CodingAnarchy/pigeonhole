@@ -681,6 +681,10 @@ pub struct FeedReader {
     /// frontier stays there, no commit happened since, and every record at or below it was
     /// read then, so a poll reads nothing.
     read_through: Option<Seqno>,
+    /// A stream's cursor stopped at a segment with no successor though a later one is on
+    /// disk, as of the last read pass (#2279): the next poll reads again, though the
+    /// frontier didn't move, since a chain broken there is an error.
+    rechecking: bool,
     /// Polls that read the streams (an inspection count for tests).
     stream_reads: u64,
     /// Records the stream cursors stepped (an inspection count for tests, #1827).
@@ -941,6 +945,7 @@ impl FeedReader {
             progress: None,
             frontier: 0,
             read_through: None,
+            rechecking: false,
             stream_reads: 0,
             #[cfg(feature = "test-hooks")]
             record_steps: 0,
@@ -1627,7 +1632,10 @@ impl FeedReader {
         // whose seqno moves the frontier, so it never needs rule C, and a share in doubt for
         // hours keeps the shortcut (ICR 0140's E3). A writer restart since the stale check
         // above is seen here, as after the reads below.
-        if self.read_through == Some(frontier) && self.held.values().all(|h| h.external) {
+        if self.read_through == Some(frontier)
+            && !self.rechecking
+            && self.held.values().all(|h| h.external)
+        {
             if self.shm.is_stale() {
                 return Err(Error::SnapshotExpired);
             }
@@ -1674,8 +1682,13 @@ impl FeedReader {
             // A stream whose cursor stopped at a segment with no successor though a later
             // one is on disk looks again on the next poll, not only after a commit (#2279): a
             // chain broken there is an error, and an idle feed would otherwise never look.
-            self.read_through =
-                (!self.streams.iter().any(|st| st.cursor.rechecking())).then_some(frontier);
+            // `read_through`, which `position` follows, stays at the last pass that read
+            // every stream to its end: it never goes back (perf2 on #2287), and it doesn't
+            // cover the records past such a stop, which weren't read.
+            self.rechecking = self.streams.iter().any(|st| st.cursor.rechecking());
+            if !self.rechecking {
+                self.read_through = Some(frontier);
+            }
             // A feed of every table (D315): the catalog changes up to the frontier, after it was
             // loaded. In the writer's process, once the session's sidecar appends stopped no
             // later change can reach the feed: it expires (simp724 on #1493).
@@ -2075,6 +2088,10 @@ impl FeedReader {
             // #2279: a successor missing below the floor was recycled by retention, which
             // passed the feed (its own segment not yet reused). The floor never goes down, so
             // loaded after the cursor read the headers it covers what they showed.
+            // A writer restart (a reader process) rewrites the slots: no chain to judge.
+            Err(pigeonhole_wal::Error::ChainBroken { .. }) if self.shm.is_stale() => {
+                return Err(Error::SnapshotExpired);
+            }
             // (`floor` without `self.floor`: the step borrows the cursor.)
             Err(pigeonhole_wal::Error::ChainBroken { epoch })
                 if epoch < self.shm.feed_marks(s as u32).floor =>
