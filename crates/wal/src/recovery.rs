@@ -236,16 +236,11 @@ impl Recovery {
             // that stopped exactly at the checkpoint: a post-recovery successor chained
             // there continues the log; otherwise the log ends at the checkpoint, unless a
             // later segment exists that nothing reaches (lost synced data).
-            this.chain(checkpoint.epoch(), u64::from(checkpoint.offset()))?;
-            let grid = this.grid.as_ref().expect("checked above");
-            let orphaned = grid
-                .headers
-                .iter()
-                .flatten()
-                .any(|h| h.epoch > checkpoint.epoch());
-            if this.cur.is_none() && orphaned {
-                return Err(corrupt("wal checkpoint segment missing"));
-            }
+            this.chain_or(
+                checkpoint.epoch(),
+                u64::from(checkpoint.offset()),
+                "wal checkpoint segment missing",
+            )?;
         }
         Ok(this)
     }
@@ -274,6 +269,21 @@ impl Recovery {
 
     /// The segment with `epoch` stopped at `stop`: continue in its successor or end the log.
     fn chain(&mut self, epoch: u32, stop: u64) -> Result<()> {
+        self.chain_or(
+            epoch,
+            stop,
+            "wal segment chain: a later segment is unreachable",
+        )
+    }
+
+    /// [`Recovery::chain`], failing with `unreachable` where the log would end below a
+    /// segment that exists (#2283). A header is written only once its predecessor is synced
+    /// (FORMAT §10.1 rule 1), which makes every header before it in the chain durable, and a
+    /// recycled or retained slot's stale header has an epoch below the checkpoint's. So a
+    /// valid header above `epoch` that nothing chains to means a segment between was lost,
+    /// with synced records in it and after it: ending the log here would drop them. Frames
+    /// kept without their header (D209) are in no header, so they never count.
+    fn chain_or(&mut self, epoch: u32, stop: u64, unreachable: &'static str) -> Result<()> {
         let grid = self.grid.as_ref().expect("a segment was being replayed");
         let mut successors = grid
             .headers
@@ -282,6 +292,9 @@ impl Recovery {
             .filter_map(|(i, h)| h.filter(|h| h.prev_epoch == epoch).map(|h| (i, h)));
         match (successors.next(), successors.next()) {
             (None, _) => {
+                if grid.headers.iter().flatten().any(|h| h.epoch > epoch) {
+                    return Err(corrupt(unreachable));
+                }
                 self.end = Lsn::new(epoch, stop as u32);
                 self.cur = None;
             }

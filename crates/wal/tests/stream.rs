@@ -634,6 +634,65 @@ fn chain_mismatch_is_reported_not_dropped() {
     }
 }
 
+/// Three synced segments (epochs 1 to 3), then the header of the segment with `epoch`
+/// zeroed, as a lost write leaves it.
+fn three_segments_without_the_header_of(seed: u64, epoch: u32) -> (pigeonhole_io::VfsRef, u64) {
+    let vfs = sim(seed);
+    let opts = opts(4, 2);
+    let mut wal = WalStream::create(&vfs, db(), STREAM, DB_ID, opts).unwrap();
+    let mut seqno = 0;
+    while wal.written().epoch() < 3 {
+        seqno += 1;
+        wal.append(&batch(seqno, 20_000).record(), Durability::GroupSync)
+            .unwrap();
+        wal.sync().unwrap();
+    }
+    drop(wal);
+    let hs = headers(&vfs, opts.segment_size);
+    assert_eq!(hs.iter().flatten().map(|h| h.epoch).max(), Some(3));
+    let slot = hs
+        .iter()
+        .position(|h| h.is_some_and(|h| h.epoch == epoch))
+        .unwrap();
+    let f = vfs
+        .open(&path(), {
+            let mut o = pigeonhole_io::OpenOptions::read();
+            o.write = true;
+            o
+        })
+        .unwrap();
+    f.write_at(
+        &[0; pigeonhole_format::wal::SEGMENT_HEADER_LEN],
+        slot as u64 * opts.segment_size,
+    )
+    .unwrap();
+    f.sync_data().unwrap();
+    (vfs, seqno)
+}
+
+/// #2283 (found through #2279): a segment between the checkpoint and a later one lost its
+/// header. Nothing chains to the later segment, and recovery used to end the log at the
+/// one before the gap, without an error: the synced records of both were gone.
+#[test]
+fn a_later_segment_nothing_chains_to_is_reported_not_dropped() {
+    let (vfs, _) = three_segments_without_the_header_of(41, 2);
+    match replay(&vfs, Lsn::default()) {
+        Err(Error::Format(e)) => assert!(e.to_string().contains("unreachable"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The neighbouring case that must still recover: the newest segment's header is the lost
+/// one, so no header lies above the stop (a held header a power loss took, FORMAT §10.1
+/// rule 1; its frames stay, D209). The log ends at the segment before it.
+#[test]
+fn a_last_segment_without_its_header_ends_the_log_before_it() {
+    let (vfs, seqno) = three_segments_without_the_header_of(42, 3);
+    let (got, _) = replay(&vfs, Lsn::default()).unwrap();
+    assert_eq!(got.end.epoch(), 2);
+    assert!(got.max_seqno < seqno, "{} of {seqno}", got.max_seqno);
+}
+
 #[test]
 fn discover_and_remove_streams() {
     let vfs = sim(11);

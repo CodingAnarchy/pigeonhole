@@ -361,6 +361,73 @@ fn damage_before_a_successor_segment_is_corruption() {
     );
 }
 
+/// #2283 (found through #2279): a segment between the checkpoint's and the newest lost its
+/// header. The check calls the later segments unreachable, and an open fails instead of
+/// ending the log before the gap and dropping the rows after it without a word.
+#[test]
+fn a_segment_header_lost_before_a_later_segment_fails_the_open() {
+    let vfs = SimVfs::new(14);
+    let db = Engine::open(Path::new(DB), options(&vfs)).unwrap();
+    let t = db
+        .create_table("t", &[("f".into(), FamilyOptions::default())])
+        .unwrap();
+    // About 700 KiB of log after the checkpoint: three 256 KiB segments.
+    let value = vec![b'v'; 200];
+    for i in 0..3000u32 {
+        let mut wb = WriteBatch::new();
+        let row = format!("w-{i:05}");
+        wb.put(
+            t.id,
+            t.families[0].id,
+            row.as_bytes(),
+            b"q",
+            None,
+            ValueRef::Bytes(&value),
+        )
+        .unwrap();
+        db.commit(wb, Some(Durability::Buffered)).unwrap();
+    }
+    db.commit(WriteBatch::new(), Some(Durability::Sync)).ok();
+    vfs.crash(CrashKind::Process);
+    drop(db);
+    let r = check(&vfs, false);
+    assert!(r.is_ok(), "{:#?}", r.findings);
+    let w = &r.wal[0];
+    // The segments by epoch: the second is neither the one replay starts in nor the last.
+    let f = file(&vfs, w.path.to_str().unwrap());
+    let mut segments = Vec::new();
+    for slot in 0..w.len / w.segment_size {
+        let mut page = [0u8; pigeonhole_format::wal::SEGMENT_HEADER_LEN];
+        f.read_at(&mut page, slot * w.segment_size).unwrap();
+        if let Ok(h) = pigeonhole_format::wal::SegmentHeader::decode(&page) {
+            segments.push((h.epoch, slot));
+        }
+    }
+    segments.sort_unstable();
+    assert!(segments.len() >= 3, "{segments:?}");
+    assert!(w.checkpoint.0 <= segments[0].0, "{w:#?}");
+    f.write_at(
+        &[0; pigeonhole_format::wal::SEGMENT_HEADER_LEN],
+        segments[1].1 * w.segment_size,
+    )
+    .unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let r = check(&vfs, false);
+    corrupt_in(&r, Structure::Wal);
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| f.message.contains("not reachable")),
+        "{:#?}",
+        r.findings
+    );
+    let Err(e) = Engine::open(Path::new(DB), options(&vfs)) else {
+        panic!("the open succeeded");
+    };
+    assert!(e.to_string().contains("unreachable"), "{e}");
+}
+
 /// No crash leaves anything the check calls corruption: crashed at random points of a
 /// workload (commits at every durability, background flushes, separated values), by a
 /// process kill and by a power loss that drops unsynced writes whole, a database checks

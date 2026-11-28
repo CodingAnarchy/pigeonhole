@@ -495,7 +495,8 @@ An **LSN** is `(epoch << 32) | offset_within_segment`. LSNs increase monotonical
 2. After recovery, **never append to the last replayed segment**: start a new segment (epoch = max seen + 3, where max seen covers every segment header and the replayed end) with `prev_epoch`/`prev_end` = where replay ended. Max seen + 1 and + 2 are skipped: they may be the epochs of successors whose records lie, without their headers, in the recycled slot the new segment takes (rule 1), which would then replay as the new segment's (decision D209, #508). Files written before D209 used max seen + 1 and read the same way: chaining follows `prev_epoch`, never consecutive epochs.
 
 Replay starts at the segment whose epoch is the checkpoint's, at the checkpoint's offset, and reads until the segment's data stops (§10.2). It then looks for the segment whose header has `prev_epoch` = this epoch:
-- none: **end of log**; the stop point is the torn tail.
+- none, and no segment header has an epoch above this one: **end of log**; the stop point is the torn tail.
+- none, but a segment header with a higher epoch exists: a segment between was lost, with synced data in it (rule 1 writes a header only once every segment before it is durable, and a recycled or retained slot's stale header has an epoch below the checkpoint's); recovery fails with a corruption error instead of ending the log there (#2283). Frames kept without their header (rule 1) are in no header and never count.
 - one, with `prev_end` = the stop offset: **end of segment**; continue there.
 - one, with a different `prev_end`: synced data is missing; recovery fails with a corruption error instead of dropping it.
 
