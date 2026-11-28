@@ -247,9 +247,8 @@ fn push_mark_in(tx: &mut pigeonhole::Transaction, t: &pigeonhole::Table, h: u64,
     }
 }
 
-/// The tables an index or a memory store keeps, by what keeps them. A text index's and a
-/// memory store's commits are replayed through their own paths (PR 3b, [`routed`]); a
-/// vector index's are still refused whole (R1) until 3b's vector part.
+/// The tables an index or a memory store keeps, by what keeps them: their commits are
+/// replayed through their own paths (PR 3b, [`routed`]).
 fn derived_tables(map: &proto::ClusterMap) -> BTreeMap<String, &'static str> {
     let mut out = BTreeMap::new();
     for i in &map.indexes {
@@ -278,8 +277,6 @@ enum Verdict {
     },
     /// Nothing to apply: the mark alone moves.
     Skip(&'static str),
-    /// Refused whole (R1): the mark moves past it, and it's named.
-    Refuse(String),
 }
 
 /// What a tail commit's D329 side comes to (Amendment 5).
@@ -317,23 +314,6 @@ impl Judge<'_> {
         }
         if c.silent {
             return Verdict::Skip("silent");
-        }
-        // R1 before anything is kept, for a vector index only now: refused whole, never
-        // torn. A text index's or a memory store's go through [`routed`].
-        let mut vector: Vec<&str> = c
-            .changes
-            .iter()
-            .filter(|ch| self.derived.get(&ch.table) == Some(&"vector_index"))
-            .map(|ch| ch.table.as_str())
-            .collect();
-        vector.sort_unstable();
-        vector.dedup();
-        if !vector.is_empty() {
-            return Verdict::Refuse(format!(
-                "vector_index: it writes vector index table {}; put its vectors again through \
-                 the vector index API",
-                vector.join(", "),
-            ));
         }
         let mut kept = Vec::new();
         let mut passed = None;
@@ -632,16 +612,6 @@ impl Node {
             .judge(&c)
         };
         let (kept, passed) = match verdict {
-            Verdict::Refuse(why) => {
-                eprintln!(
-                    "phdb serve: partition {id}'s tail replay refused commit {} (history epoch \
-                     {h}): {why}",
-                    c.seqno
-                );
-                return self
-                    .pass_tail(id, run, cx, mark, next, "refused", Some(why))
-                    .await;
-            }
             // Catalog changes, range drops and feed-silent commits hold no D329 row.
             Verdict::Skip(why @ ("catalog" | "range_drop" | "silent")) => {
                 return self.pass_tail(id, run, cx, mark, next, why, None).await;
@@ -699,7 +669,13 @@ impl Node {
         // index's own rows aren't keyed by the partition's rows, and the store's are placed by
         // namespace (MemoryPlacement), not by D331's ranges.
         let sources = routed::text_sources(&map);
-        let plan = routed::plan(&c, &kept, &sources, &routed::store_tables(&map));
+        let plan = routed::plan(
+            &c,
+            &kept,
+            &sources,
+            &routed::store_tables(&map),
+            &routed::vector_indexes(&map),
+        );
         if plan.routed() && (drop_first || !rows.is_empty() || !xid.is_empty()) {
             // No transaction path writes an index or a memory store on a branch (D329): a
             // tail that says otherwise is refused rather than guessed at.
@@ -886,6 +862,19 @@ impl Node {
                 .map_err(|e| ApiError::internal(format!("open text index {name}: {e}")))??;
             texts.insert(name, index);
         }
+        // The vector indexes its client writes go through, likewise.
+        let mut vectors = BTreeMap::new();
+        for w in &plan.vector {
+            if vectors.contains_key(&w.index) {
+                continue;
+            }
+            let registry = Arc::clone(&cx.service.part()?.indexes);
+            let n = w.index.clone();
+            let index = tokio::task::spawn_blocking(move || registry.get(&n))
+                .await
+                .map_err(|e| ApiError::internal(format!("open vector index {}: {e}", w.index)))??;
+            vectors.insert(w.index.clone(), index);
+        }
         let core = if plan.memory.is_empty() {
             None
         } else {
@@ -906,6 +895,7 @@ impl Node {
                 plan: &plan,
                 sources: &sources,
                 texts: &texts,
+                vectors: &vectors,
                 store,
             }
             .commit(|tx, tables| {
