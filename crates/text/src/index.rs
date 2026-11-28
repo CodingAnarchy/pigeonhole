@@ -673,6 +673,16 @@ impl Index {
         &self.inner.source
     }
 
+    /// The document whose forward row (`F{doc}`) row `row` of the index's table is, if it
+    /// is one (D336 PR 3b, ICR 0147): a replayed tail commit writing it and the document's
+    /// source cell was an indexed write; one writing the source cell alone, a bypass. A
+    /// pure function of the layout. Hidden: not part of the API, outside the semver promise.
+    #[cfg(feature = "__unstable-tail-replay")]
+    #[doc(hidden)]
+    pub fn forward_doc(row: &[u8]) -> Option<&[u8]> {
+        row.strip_prefix(crate::layout::FWD_PREFIX)
+    }
+
     /// Writes `text` as the document `doc`'s source text, and indexes it, inside the
     /// caller's transaction: the source cell, its postings and the statistics commit
     /// together, with the caller's own writes.
