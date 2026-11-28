@@ -2860,8 +2860,15 @@ impl FeedReader {
                 continue;
             };
             let (id, own) = match c.step() {
-                // The stream logged nothing in the session: no key from it.
-                Ok(Step::End) => continue,
+                // The stream logged nothing in the session: no key from it. At a chain broken
+                // after the segment (#2279, audit120) its records may go on past it: unread,
+                // as below.
+                Ok(Step::End) => {
+                    if every && c.rechecking() {
+                        return None;
+                    }
+                    continue;
+                }
                 Ok(Step::Record {
                     session: of,
                     record,
@@ -2972,7 +2979,14 @@ impl FeedReader {
                             _ => {}
                         }
                     }
-                    Ok(Step::End) => break,
+                    // Read through, unless its chain is broken there (#2279, audit120): a
+                    // one-shot cursor stops at its first look, and the rest is unread.
+                    Ok(Step::End) => {
+                        if c.rechecking() {
+                            return None;
+                        }
+                        break;
+                    }
                     _ => return None,
                 }
             }
