@@ -1041,3 +1041,126 @@ fn a_memory_tail_replays_whole_or_is_refused_and_named() {
     assert!(store.get(&id(&refused)).unwrap().is_none(), "refused whole");
     store.verify().unwrap();
 }
+
+/// A vectors client of the node at `port`.
+async fn vectors(
+    port: u16,
+) -> crate::serve::proto::vectors_client::VectorsClient<tonic::transport::Channel> {
+    crate::serve::proto::vectors_client::VectorsClient::new(channel(port).await)
+}
+
+/// Inserts `id` at `v` into index `vi` through `port`, retried while the node reconciles.
+async fn insert_vector(port: u16, id: &str, v: [f32; 2]) {
+    let insert = crate::serve::proto::VectorInsertRequest {
+        index: "vi".into(),
+        id: id.as_bytes().to_vec().into(),
+        vector: Some(crate::serve::proto::Vector {
+            element: crate::serve::proto::Element::F32 as i32,
+            dim: 2,
+            data: v
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into(),
+        }),
+    };
+    let mut last = None;
+    for _ in 0..100 {
+        match vectors(port).await.insert(insert.clone()).await {
+            Ok(_) => return,
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("insert {id}: {last:?}");
+}
+
+/// The id index `vi` finds nearest `v` through `port`.
+async fn nearest(port: u16, v: [f32; 2]) -> Result<String, tonic::Status> {
+    let hits = vectors(port)
+        .await
+        .search(crate::serve::proto::VectorSearchRequest {
+            index: "vi".into(),
+            query: Some(crate::serve::proto::Vector {
+                element: crate::serve::proto::Element::F32 as i32,
+                dim: 2,
+                data: v
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<u8>>()
+                    .into(),
+            }),
+            k: 1,
+            nprobe: 64,
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .hits;
+    Ok(hits
+        .first()
+        .map(|h| String::from_utf8(h.id.to_vec()).unwrap())
+        .unwrap_or_default())
+}
+
+/// D336 Amendment 3 §4 (vector), with ai1249's V1 and the pairing rule: a tail's client
+/// write of a vector id replays through the index on the new owner. Tail inserts nobody
+/// touched since are found by `nearest`; the tail's rebalances (its lists' splits) are the
+/// index's own and skipped as derived; an id inserted again here since keeps the new
+/// vector, the tail's superseded. The index verifies after.
+#[test]
+fn a_vector_tail_replays_its_client_writes_and_skips_its_rebalances() {
+    let t = tail_rig_with(&["t0"], async |a| {
+        vectors(a)
+            .await
+            .create_index(crate::serve::proto::CreateVectorIndexRequest {
+                name: "vi".into(),
+                spec: Some(crate::serve::proto::VectorSpec {
+                    dim: 2,
+                    element: crate::serve::proto::Element::F32 as i32,
+                    metric: crate::serve::proto::Metric::L2 as i32,
+                }),
+                target_list_len: Some(4),
+                follows: "t0".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        insert_vector(a, "base", [-100.0, -100.0]).await;
+        eventually_within(Duration::from_secs(20), "vi to answer", async || {
+            nearest(a, [-100.0, -100.0])
+                .await
+                .is_ok_and(|id| id == "base")
+        })
+        .await;
+    });
+    let a = t.ports[0];
+    // c's tail: enough inserts to split lists of 4.
+    t.rt.block_on(async {
+        for i in 0..20u32 {
+            insert_vector(a, &format!("t{i}"), [i as f32 * 3.0, 7.0]).await;
+        }
+        insert_vector(a, "again", [50.0, 50.0]).await;
+    });
+    fail_over_to_b(&t);
+    t.rt.block_on(async {
+        // The new owner, since the fork: `again` inserted at another place.
+        insert_vector(a, "again", [-50.0, -50.0]).await;
+        let r = replay_until_done(a).await;
+        assert_eq!(r["refused"], 0, "{r:?}");
+        let named = reasons(&r);
+        assert!(named.iter().any(|n| n == "derived_only"), "{r:?}");
+        assert!(named.iter().any(|n| n == "superseded"), "{r:?}");
+        assert_eq!(nearest(a, [27.0, 7.0]).await.unwrap(), "t9");
+        assert_eq!(nearest(a, [0.0, 7.0]).await.unwrap(), "t0");
+        assert_eq!(nearest(a, [-50.0, -50.0]).await.unwrap(), "again");
+        assert_ne!(nearest(a, [50.0, 50.0]).await.unwrap(), "again");
+        let checked = vectors(a)
+            .await
+            .verify(crate::serve::proto::VectorVerifyRequest { index: "vi".into() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(checked.vectors, 1 + 20 + 1, "{checked:?}");
+    });
+}
