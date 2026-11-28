@@ -598,11 +598,16 @@ fn read_map_ts(tx: &mut Transaction, t: &Table, id: &[u8]) -> std::result::Resul
     Ok(tx.get(t, &map_row(id), MAP, LIST)?.map(|c| c.timestamp()))
 }
 
-/// A move's write of `id`'s mapping to `list`, at `at` ([`read_map_ts`]). A vector with no
-/// mapping (none in a well-formed index; [`Index::verify`] reports one) still moves, and gets
-/// one at the move's own timestamp, as every move wrote it before D336 V1: a move heals it,
-/// in split, reassign and merge alike (feed1248's nit on #2277).
-fn put_moved_map(tx: &mut Transaction, t: &Table, id: &[u8], at: Option<u64>, list: u32) {
+/// `id`'s mapping to `list`, at `at`, or at the commit's timestamp with `None`.
+///
+/// - A move writes it at the mapping's stored timestamp ([`read_map_ts`]). A vector with no
+///   mapping (none in a well-formed index; [`Index::verify`] reports one) still moves, and
+///   gets one at the move's own timestamp, as every move wrote it before D336 V1: a move
+///   heals it, in split, reassign and merge alike (feed1248's nit on #2277).
+/// - A client's write writes it at the commit's timestamp, and a tail replay of one
+///   ([`Index::replay_in`]) at the tail write's: it is that client's write, so `M{id}`
+///   keeps saying when the id was last written (ai1249 on D336 PR 3b).
+fn put_map(tx: &mut Transaction, t: &Table, id: &[u8], at: Option<u64>, list: u32) {
     match at {
         Some(at) => tx.put_u64_at(t, &map_row(id), MAP, LIST, at, u64::from(list)),
         None => tx.put_u64(t, &map_row(id), MAP, LIST, u64::from(list)),
@@ -613,7 +618,9 @@ fn put_moved_map(tx: &mut Transaction, t: &Table, id: &[u8], at: Option<u64>, li
 /// that's another list. The caller has read `l`'s version in `tx`. With `check_old` (`old`
 /// came from `M{id}` at `tx`'s snapshot) this reads `old`'s version, and a mapping to a
 /// list with no centroid is `Stale`; without it, `old` is the list this transaction itself
-/// wrote `id` to.
+/// wrote `id` to. The mapping is written at `map_at` ([`put_map`]): `None`, the commit's
+/// timestamp, but for a tail replay's.
+#[allow(clippy::too_many_arguments)]
 fn write_into(
     tx: &mut Transaction,
     t: &Table,
@@ -622,13 +629,14 @@ fn write_into(
     check_old: bool,
     id: &[u8],
     v: Input<'_>,
+    map_at: Option<u64>,
 ) -> std::result::Result<(), Tx> {
     match old {
         // An upsert within its list (M2): the vector, and the mapping again at this
         // commit's timestamp, so `M{id}`'s newest version is this write ([`read_map_ts`]).
         Some(o) if o == l => {
             v.put(tx, t, &list_row(l), id);
-            tx.put_u64(t, &map_row(id), MAP, LIST, u64::from(l));
+            put_map(tx, t, id, map_at, l);
         }
         Some(o) => {
             if check_old && read_version(tx, t, o)?.is_none() {
@@ -636,34 +644,36 @@ fn write_into(
             }
             tx.delete_column(t, &list_row(o), VEC, id);
             v.put(tx, t, &list_row(l), id);
-            tx.put_u64(t, &map_row(id), MAP, LIST, u64::from(l))
-                .incr(t, &count_row(o), CNT, b"", -1)
+            put_map(tx, t, id, map_at, l);
+            tx.incr(t, &count_row(o), CNT, b"", -1)
                 .incr(t, &count_row(l), CNT, b"", 1);
         }
         None => {
             v.put(tx, t, &list_row(l), id);
-            tx.put_u64(t, &map_row(id), MAP, LIST, u64::from(l)).incr(
-                t,
-                &count_row(l),
-                CNT,
-                b"",
-                1,
-            );
+            put_map(tx, t, id, map_at, l);
+            tx.incr(t, &count_row(l), CNT, b"", 1);
         }
     }
     Ok(())
 }
 
 /// The bootstrap's writes: list 0, centred on `centroid`, holding `id`. The caller has read
-/// `G:meta:next` as 0 in `tx`.
-fn write_bootstrap(tx: &mut Transaction, t: &Table, centroid: &Point, id: &[u8], v: Input<'_>) {
+/// `G:meta:next` as 0 in `tx`. The mapping is written at `map_at`, as in [`write_into`].
+fn write_bootstrap(
+    tx: &mut Transaction,
+    t: &Table,
+    centroid: &Point,
+    id: &[u8],
+    v: Input<'_>,
+    map_at: Option<u64>,
+) {
     put_centroid(tx, t, 0, centroid);
     tx.put_u64(t, &centroid_row(0), META, VERSION, 1)
         .put_u64(t, GLOBAL, META, NEXT, 1)
         .put_u64(t, GLOBAL, META, LAYOUT, 1);
     v.put(tx, t, &list_row(0), id);
-    tx.put_u64(t, &map_row(id), MAP, LIST, 0)
-        .incr(t, &count_row(0), CNT, b"", 1);
+    put_map(tx, t, id, map_at, 0);
+    tx.incr(t, &count_row(0), CNT, b"", 1);
 }
 
 fn put_centroid(tx: &mut Transaction, t: &Table, list: u32, c: &Point) {
@@ -1363,7 +1373,7 @@ impl Index {
         id: &[u8],
         vector: &[f32],
     ) -> Result<()> {
-        self.insert_in(tx, placed, id, Input::F32(vector))
+        self.insert_in(tx, placed, id, Input::F32(vector), None)
     }
 
     /// [`insert_f32_in`](Self::insert_f32_in) for an `i8` index.
@@ -1374,7 +1384,7 @@ impl Index {
         id: &[u8],
         vector: &[i8],
     ) -> Result<()> {
-        self.insert_in(tx, placed, id, Input::I8(vector))
+        self.insert_in(tx, placed, id, Input::I8(vector), None)
     }
 
     /// [`insert_f32_in`](Self::insert_f32_in) for a bit index.
@@ -1385,7 +1395,7 @@ impl Index {
         id: &[u8],
         vector: &[u8],
     ) -> Result<()> {
-        self.insert_in(tx, placed, id, Input::Bits(vector))
+        self.insert_in(tx, placed, id, Input::Bits(vector), None)
     }
 
     /// [`insert_f32_in`](Self::insert_f32_in) for an `f16` index (bit patterns).
@@ -1396,7 +1406,7 @@ impl Index {
         id: &[u8],
         vector: &[u16],
     ) -> Result<()> {
-        self.insert_in(tx, placed, id, Input::F16(vector))
+        self.insert_in(tx, placed, id, Input::F16(vector), None)
     }
 
     /// [`insert_f32_in`](Self::insert_f32_in) for a `bf16` index (bit patterns).
@@ -1407,7 +1417,7 @@ impl Index {
         id: &[u8],
         vector: &[u16],
     ) -> Result<()> {
-        self.insert_in(tx, placed, id, Input::BF16(vector))
+        self.insert_in(tx, placed, id, Input::BF16(vector), None)
     }
 
     /// [`delete`](Self::delete) inside the caller's transaction `tx`, recorded in `placed`
@@ -1416,6 +1426,20 @@ impl Index {
     /// as of its snapshot. Pass `placed` to [`after_commit`](Self::after_commit) once `tx`
     /// commits, so a list that shrank below its bound is merged.
     pub fn delete_in(&self, tx: &mut Transaction, placed: &mut Placed, id: &[u8]) -> Result<bool> {
+        self.delete_with(tx, placed, id, |tx, t, id| {
+            tx.delete_column(t, &map_row(id), MAP, LIST);
+        })
+    }
+
+    /// `delete_in`'s body, with the mapping's delete made by `delete_map` (`tx`, the table,
+    /// `id`): at the commit's timestamp, or a tail replay's ([`replay_in`](Self::replay_in)).
+    fn delete_with(
+        &self,
+        tx: &mut Transaction,
+        placed: &mut Placed,
+        id: &[u8],
+        delete_map: impl FnOnce(&mut Transaction, &Table, &[u8]),
+    ) -> Result<bool> {
         placed.bind(self)?;
         let t = &self.inner.table;
         let l = match placed.ids.get(id).copied() {
@@ -1432,8 +1456,8 @@ impl Index {
             }
         };
         tx.delete_column(t, &list_row(l), VEC, id)
-            .delete_column(t, &map_row(id), MAP, LIST)
             .incr(t, &count_row(l), CNT, b"", -1);
+        delete_map(tx, t, id);
         placed.wrote(id, None, [l]);
         Ok(true)
     }
@@ -1469,10 +1493,14 @@ impl Index {
     /// [`insert_f32_in`](Self::insert_f32_in)'s and [`delete_in`](Self::delete_in)'s paths,
     /// recorded in `placed` for [`after_commit`](Self::after_commit). Unless anything of
     /// `M{id}` here is newer than `ts`, read raw (a version, the row's or the column's delete
-    /// marker): a move rewrites the mapping at its own timestamp (V1), so that is a client's
-    /// write or delete since, and the tail's is superseded. The read is in `tx`'s read set,
-    /// so a write to the id racing the replay conflicts its commit. Hidden: not part of the
-    /// API, outside the semver promise.
+    /// marker): a move rewrites the mapping at its stored timestamp, never above it (V1), so
+    /// that is a client's write or delete since, and the tail's is superseded. The read is
+    /// in `tx`'s read set, so a write to the id racing the replay conflicts its commit.
+    ///
+    /// The mapping is written, or its column deleted, at `ts`: the replay is that client's
+    /// write, so a later tail write of the id (above `ts`, below this node's clock) still
+    /// replays. The vector takes this commit's timestamp, as a move's does (V1 rule 3).
+    /// Hidden: not part of the API, outside the semver promise.
     #[cfg(feature = "__unstable-tail-replay")]
     #[doc(hidden)]
     pub fn replay_in(
@@ -1492,13 +1520,27 @@ impl Index {
         {
             return Ok(TailReplayed::Superseded);
         }
+        // The mapping at the tail write's timestamp, not this commit's (ai1249's B1 on
+        // #2294): this is that client's write, and a later tail write of the id, below this
+        // node's clock, must still find nothing newer. The vector itself takes this commit's
+        // timestamp, as a move's does (V1 rule 3).
         match vector {
             Some(v) => {
                 let stored = Stored::of(v)?;
-                self.insert_in(tx, placed, id, stored.input())?;
+                self.insert_in(tx, placed, id, stored.input(), Some(ts))?;
             }
             None => {
-                self.delete_in(tx, placed, id)?;
+                self.delete_with(tx, placed, id, |tx, t, id| {
+                    tx.push_logged(
+                        t,
+                        &map_row(id),
+                        MAP,
+                        pigeonhole::ChangeKind::DeleteColumn,
+                        LIST,
+                        ts,
+                        &[],
+                    );
+                })?;
             }
         }
         Ok(TailReplayed::Applied)
@@ -1870,13 +1912,15 @@ impl Index {
         ))
     }
 
-    /// `insert_*_in`'s body: see [`insert_f32_in`](Self::insert_f32_in).
+    /// `insert_*_in`'s body: see [`insert_f32_in`](Self::insert_f32_in). The mapping is
+    /// written at `map_at` ([`put_map`]): `None` but for a tail replay.
     fn insert_in(
         &self,
         tx: &mut Transaction,
         placed: &mut Placed,
         id: &[u8],
         v: Input<'_>,
+        map_at: Option<u64>,
     ) -> Result<()> {
         let inn = &*self.inner;
         v.check(&inn.spec)?;
@@ -1894,7 +1938,14 @@ impl Index {
             loop {
                 if layout.lists.is_empty() {
                     if read_u64(tx, t, GLOBAL, META, NEXT)? == Some(0) {
-                        write_bootstrap(tx, t, &unit(inn.cen.metric(), point.clone()), id, v);
+                        write_bootstrap(
+                            tx,
+                            t,
+                            &unit(inn.cen.metric(), point.clone()),
+                            id,
+                            v,
+                            map_at,
+                        );
                         placed.bootstrapped = true;
                         placed.wrote(id, Some(0), [0]);
                         return Ok(());
@@ -1929,7 +1980,7 @@ impl Index {
             Some(now) => now,
             None => read_list_of(tx, t, id)?,
         };
-        match write_into(tx, t, l, old, tracked.is_none(), id, v) {
+        match write_into(tx, t, l, old, tracked.is_none(), id, v, map_at) {
             Ok(()) => {
                 placed.wrote(id, Some(l), std::iter::once(l).chain(old));
                 Ok(())
@@ -1954,7 +2005,7 @@ impl Index {
             if read_u64(tx, t, GLOBAL, META, NEXT)? != Some(0) {
                 return Err(Tx::Stale);
             }
-            write_bootstrap(tx, t, &centroid, id, v);
+            write_bootstrap(tx, t, &centroid, id, v, None);
             Ok(())
         })?;
         Ok(vec![0])
@@ -1980,7 +2031,7 @@ impl Index {
             if read_version(tx, t, l)? != Some(want) {
                 return Err(Tx::Stale);
             }
-            write_into(tx, t, l, old, true, id, v)?;
+            write_into(tx, t, l, old, true, id, v, None)?;
             #[cfg(feature = "__unstable-hooks")]
             crate::hooks::hold(crate::hooks::Hold::PlaceBeforeCommit);
             Ok(old)
@@ -2489,7 +2540,7 @@ impl Index {
                     let at = read_map_ts(tx, t, id)?;
                     stored.input().put(tx, t, &to, id);
                     tx.delete_column(t, &from, VEC, id);
-                    put_moved_map(tx, t, id, at, new);
+                    put_map(tx, t, id, at, new);
                     moved += 1;
                 }
                 if moved == 0 {
@@ -2609,7 +2660,7 @@ impl Index {
                     let at = read_map_ts(tx, t, id)?;
                     stored.input().put(tx, t, &list_row(*dest), id);
                     tx.delete_column(t, &row, VEC, id);
-                    put_moved_map(tx, t, id, at, *dest);
+                    put_map(tx, t, id, at, *dest);
                     *gained.entry(*dest).or_default() += 1;
                 }
                 let lost: i64 = gained.values().sum();
@@ -2683,7 +2734,7 @@ impl Index {
                     for (id, stored) in &moving {
                         stored.input().put(tx, t, &to, id);
                         let at = read_map_ts(tx, t, id)?;
-                        put_moved_map(tx, t, id, at, dst);
+                        put_map(tx, t, id, at, dst);
                     }
                     let layout = read_u64(tx, t, GLOBAL, META, LAYOUT)?.unwrap_or(0);
                     tx.delete_family(t, &from, VEC)
@@ -3466,7 +3517,7 @@ mod move_stamps {
 
     /// A vector with no mapping (a broken index, as `verify` reports it) gets one when a move
     /// takes it, at the move's timestamp, in a reassign's move and a merge alike
-    /// ([`put_moved_map`]).
+    /// ([`put_map`]).
     #[test]
     fn a_vector_without_a_mapping_gets_one_when_moved() {
         let f = fixture(8, 0);

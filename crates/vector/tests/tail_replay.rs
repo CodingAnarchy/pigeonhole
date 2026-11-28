@@ -139,3 +139,76 @@ fn a_tail_write_replays_unless_the_ids_mapping_is_newer_here() {
     assert_eq!(index.verify().unwrap().vectors, 1 + 1 + 39);
     db.close().unwrap();
 }
+
+/// Whether `id` has a mapping here.
+fn mapped(db: &pigeonhole::Pigeonhole, id: &[u8]) -> bool {
+    let t = db.table("idx").unwrap().open().unwrap();
+    let mut row = vec![b'M'];
+    row.extend_from_slice(id);
+    t.get(&row, "map", b"l").unwrap().is_some()
+}
+
+/// ai1249's B1 on #2294: a tail with two commits for one id. The replay writes `M{id}` at
+/// the tail write's timestamp, not its own commit's, so the second write, below this node's
+/// clock as every tail write is, still finds nothing newer and replays.
+#[test]
+fn a_second_tail_write_of_an_id_replays_after_the_first() {
+    let dir = pigeonhole::doc_support::temp_dir();
+    let db = open(&dir);
+    let index = Index::create(&db, "idx", spec(), IndexOptions::new().target_list_len(64)).unwrap();
+    // The tail's timestamps: below a write made now, so below every replay commit's.
+    index.insert_f32(b"clock", &[1000.0, 1000.0]).unwrap();
+    let base = map_ts(&db, b"clock") - 10_000;
+    let (t1, t2, t3) = (base + 1, base + 2, base + 3);
+
+    // A put, then a put: the second vector is the id's.
+    assert_eq!(
+        replay(&db, &index, b"pp", t1, Some(&[10.0, 0.0])),
+        TailReplayed::Applied
+    );
+    assert_eq!(
+        map_ts(&db, b"pp"),
+        t1,
+        "the mapping at the tail write's timestamp"
+    );
+    assert_eq!(
+        replay(&db, &index, b"pp", t2, Some(&[-10.0, 0.0])),
+        TailReplayed::Applied
+    );
+    assert_eq!(map_ts(&db, b"pp"), t2);
+    // The second write's vector, exactly: the first's isn't stored.
+    let hit = &index.search_f32(&[-10.0, 0.0], 1).run().unwrap()[0];
+    assert_eq!((hit.id.as_slice(), hit.distance), (&b"pp"[..], 0.0));
+
+    // A put, then a delete: the id is gone.
+    assert_eq!(
+        replay(&db, &index, b"pd", t1, Some(&[0.0, 30.0])),
+        TailReplayed::Applied
+    );
+    assert_eq!(replay(&db, &index, b"pd", t2, None), TailReplayed::Applied);
+    assert!(!mapped(&db, b"pd"), "the delete took the mapping");
+    assert_ne!(nearest(&index, &[0.0, 30.0]), b"pd");
+
+    // A put, a delete, then a put again: the id is back, with the last vector.
+    assert_eq!(
+        replay(&db, &index, b"dp", t1, Some(&[0.0, -30.0])),
+        TailReplayed::Applied
+    );
+    assert_eq!(replay(&db, &index, b"dp", t2, None), TailReplayed::Applied);
+    assert_eq!(
+        replay(&db, &index, b"dp", t3, Some(&[0.0, -60.0])),
+        TailReplayed::Applied
+    );
+    assert_eq!(map_ts(&db, b"dp"), t3);
+    assert_eq!(nearest(&index, &[0.0, -60.0]), b"dp");
+
+    // An older tail write after a newer one is still superseded.
+    assert_eq!(
+        replay(&db, &index, b"pp", t1, Some(&[10.0, 0.0])),
+        TailReplayed::Superseded
+    );
+    assert_eq!(nearest(&index, &[-10.0, 0.0]), b"pp");
+    // clock, pp and dp.
+    assert_eq!(index.verify().unwrap().vectors, 3);
+    db.close().unwrap();
+}
