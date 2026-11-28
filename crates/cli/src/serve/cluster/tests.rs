@@ -255,6 +255,31 @@ async fn stopped(port: u16) {
     .await;
 }
 
+/// The connection counts of the nodes [`data_node_served`] started, by port, newest last.
+static SERVED: std::sync::Mutex<Vec<(u16, Arc<crate::serve::listener::Connections>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// [`stopped`], and every connection the node had accepted has ended (#2278). A refusing
+/// port only shows the listener closed: a connection a peer already holds (a pooled one, or
+/// an idle stream connection kept for reuse) is served until the node's graceful shutdown
+/// reaches it, so a call on it can still be answered in full. For a node
+/// [`data_node_served`] started.
+async fn stopped_and_closed(port: u16) {
+    stopped(port).await;
+    let connections = SERVED
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(p, _)| *p == port)
+        .map(|(_, c)| Arc::clone(c))
+        .expect("a node data_node_served started");
+    eventually("the node's connections to end", async || {
+        connections.open() == 0
+    })
+    .await;
+}
+
 /// Waits for `cond` (a node's state settling after a background push or pull), 5 s at most.
 async fn eventually(what: &str, cond: impl AsyncFnMut() -> bool) {
     eventually_within(Duration::from_secs(5), what, cond).await;
@@ -1830,6 +1855,11 @@ fn data_node_served(
         .as_ref()
         .map(|c| Arc::clone(&c.range_follows));
     let app = crate::serve::http::router(shared);
+    let connections = crate::serve::listener::Connections::new(64);
+    SERVED.lock().unwrap().push((
+        listener.local_addr().unwrap().port(),
+        Arc::clone(&connections),
+    ));
     rt.spawn(async move {
         listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
@@ -1846,7 +1876,7 @@ fn data_node_served(
             Duration::from_millis(100),
             None,
             crate::serve::listener::Bounds {
-                connections: crate::serve::listener::Connections::new(64),
+                connections,
                 first_byte: Duration::from_secs(5),
             },
         )

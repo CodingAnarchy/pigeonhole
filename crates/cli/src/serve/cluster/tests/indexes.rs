@@ -581,14 +581,10 @@ fn a_vector_search_across_partitions_is_exact_with_every_list_probed() {
         // b (p2, below "k") stops: a search within p1's range goes on, one needing p2
         // fails, and so does a check, naming p2.
         stops.remove(1).send(()).unwrap();
-        // Once b refuses connections: a call that reached it while it shut down can answer
-        // otherwise (a forward reset after it was sent is OutcomeUnknown, rightly).
-        eventually("b to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", b))
-                .await
-                .is_err()
-        })
-        .await;
+        // Once b refuses connections and those it had are closed: a call that reached it
+        // while it shut down can answer otherwise (a forward reset after it was sent is
+        // OutcomeUnknown, rightly; one on a connection it still served, an answer: #2278).
+        stopped_and_closed(b).await;
         let mut api = VectorsClient::new(channel(a).await);
         let search = |prefix: &[u8]| VectorSearchRequest {
             index: "own".into(),
@@ -959,14 +955,10 @@ fn a_text_search_across_partitions_scores_as_one_index() {
         // b (p2, from "m") stops. A search needs every partition's statistics, so even one
         // whose prefix is in p1 fails, unless it allows a partial answer.
         stops.remove(1).send(()).unwrap();
-        // Once b refuses connections: a call that reached it while it shut down can answer
-        // otherwise (a forward reset after it was sent is OutcomeUnknown, rightly).
-        eventually("b to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", b))
-                .await
-                .is_err()
-        })
-        .await;
+        // Once b refuses connections and those it had are closed: a call that reached it
+        // while it shut down can answer otherwise (a forward reset after it was sent is
+        // OutcomeUnknown, rightly; one on a connection it still served, an answer: #2278).
+        stopped_and_closed(b).await;
         let mut api = TextClient::new(channel(a).await);
         let e = api.search(search("alpha", "a")).await.unwrap_err();
         assert_eq!(code(&e), "PartitionUnavailable", "{e}");
@@ -1144,14 +1136,10 @@ fn a_text_rebuild_runs_on_every_partition_of_its_index() {
 
         // b (p2) stops: ut's rebuild fails, naming p2.
         stops.remove(1).send(()).unwrap();
-        // Once b refuses connections: a call that reached it while it shut down can answer
-        // otherwise (a forward reset after it was sent is OutcomeUnknown, rightly).
-        eventually("b to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", b))
-                .await
-                .is_err()
-        })
-        .await;
+        // Once b refuses connections and those it had are closed: a call that reached it
+        // while it shut down can answer otherwise (a forward reset after it was sent is
+        // OutcomeUnknown, rightly; one on a connection it still served, an answer: #2278).
+        stopped_and_closed(b).await;
         let e = api
             .rebuild(TextIndexRequest { index: "ut".into() })
             .await
@@ -1282,12 +1270,10 @@ fn a_bulk_load_through_any_node_splits_by_id_across_partitions() {
         // OutcomeUnknown instead, rightly (a Linux CI race on #2087). One still queued for
         // a's pooled connection to b when b closed it was never sent: PartitionUnavailable
         // (#2212).
-        eventually("b to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", b))
-                .await
-                .is_err()
-        })
-        .await;
+        // And once the connections b had are closed: a's idle stream connection to b, kept
+        // from uv2's load, was served until b's shutdown reached it, and the load on it
+        // succeeded (#2278).
+        stopped_and_closed(b).await;
         let e = load(a, messages("uv4")).await.unwrap_err();
         assert_eq!(code(&e), "PartitionUnavailable", "{e}");
         assert!(e.message().contains("partition p2"), "{e}");
