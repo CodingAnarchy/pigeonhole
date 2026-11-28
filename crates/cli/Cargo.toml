@@ -70,6 +70,7 @@ serve = [
     # their own paths.
     "pigeonhole-text/__unstable-tail-replay",
     "pigeonhole-memory/__unstable-tail-replay",
+    "pigeonhole-vector/__unstable-tail-replay",
     # D317 ticket 8a: a node's compaction default from the physical cores this process may
     # run on, counted as the library counts them.
     "dep:pigeonhole-io",

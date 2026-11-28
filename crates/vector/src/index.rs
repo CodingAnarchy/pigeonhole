@@ -197,6 +197,32 @@ pub struct Hit {
     pub distance: f64,
 }
 
+/// What a cell of a vector index's table is to a tail replay
+/// ([`Index::tail_cell`]). Hidden: not part of the API, outside the semver promise.
+#[cfg(feature = "__unstable-tail-replay")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailCell<'a> {
+    /// `L{list}:vec:{id}`: a list's vector of `id`.
+    Vector(&'a [u8]),
+    /// `M{id}:map:l`: `id`'s mapping.
+    Mapping(&'a [u8]),
+    /// A cell the index's own writes make.
+    Other,
+}
+
+/// What [`Index::replay_in`] came to. Hidden: not part of the API, outside the semver
+/// promise.
+#[cfg(feature = "__unstable-tail-replay")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailReplayed {
+    /// Written through the index's path.
+    Applied,
+    /// `M{id}` here has something newer: nothing written.
+    Superseded,
+}
+
 /// One transaction's writes to an index ([`Index::insert_f32_in`] and its forms,
 /// [`Index::delete_in`]): make one per transaction with [`Placed::new`], pass it to each
 /// write, and to [`Index::after_commit`] once the transaction commits.
@@ -1421,6 +1447,61 @@ impl Index {
     pub fn after_commit(&self, mut placed: Placed) -> Result<()> {
         placed.bind(self)?;
         self.after_write(placed.lists)
+    }
+
+    /// What the cell `row`/`family`/`qualifier` of a vector index's table is, to a
+    /// partition's new owner replaying an old owner's tail (D336 PR 3b, ICR 0147): a list's
+    /// vector of an id, an id's mapping, or anything else (centroids, versions, counts, the
+    /// global row, markers), which the index's own writes make. Hidden: not part of the
+    /// API, outside the semver promise.
+    #[cfg(feature = "__unstable-tail-replay")]
+    #[doc(hidden)]
+    pub fn tail_cell<'a>(row: &'a [u8], family: &str, qualifier: &'a [u8]) -> TailCell<'a> {
+        match row.first() {
+            Some(b'L') if row.len() == 5 && family == VEC => TailCell::Vector(qualifier),
+            Some(b'M') if family == MAP && qualifier == LIST => TailCell::Mapping(&row[1..]),
+            _ => TailCell::Other,
+        }
+    }
+
+    /// A client's write of `id` from an old owner's tail at `ts`, replayed in `tx` (D336
+    /// PR 3b, ICR 0147): its vector, or its delete (`None`), through
+    /// [`insert_f32_in`](Self::insert_f32_in)'s and [`delete_in`](Self::delete_in)'s paths,
+    /// recorded in `placed` for [`after_commit`](Self::after_commit). Unless anything of
+    /// `M{id}` here is newer than `ts`, read raw (a version, the row's or the column's delete
+    /// marker): a move rewrites the mapping at its own timestamp (V1), so that is a client's
+    /// write or delete since, and the tail's is superseded. The read is in `tx`'s read set,
+    /// so a write to the id racing the replay conflicts its commit. Hidden: not part of the
+    /// API, outside the semver promise.
+    #[cfg(feature = "__unstable-tail-replay")]
+    #[doc(hidden)]
+    pub fn replay_in(
+        &self,
+        tx: &mut Transaction,
+        placed: &mut Placed,
+        id: &[u8],
+        ts: u64,
+        vector: Option<pigeonhole::VectorRef<'_>>,
+    ) -> Result<TailReplayed> {
+        placed.bind(self)?;
+        let t = &self.inner.table;
+        if tx
+            .read_row_logged(t, &map_row(id))?
+            .iter()
+            .any(|c| c.ts > ts)
+        {
+            return Ok(TailReplayed::Superseded);
+        }
+        match vector {
+            Some(v) => {
+                let stored = Stored::of(v)?;
+                self.insert_in(tx, placed, id, stored.input())?;
+            }
+            None => {
+                self.delete_in(tx, placed, id)?;
+            }
+        }
+        Ok(TailReplayed::Applied)
     }
 
     /// The `k` vectors nearest the `f32` vector `query`, as a [`Search`] to run.
