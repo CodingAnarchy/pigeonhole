@@ -125,20 +125,20 @@ fn external_prepares_decides_and_crashes_with_shares_in_doubt() {
     let mut read_only = 0;
     let (mut held, mut released_held, mut released_lost) = (0, 0, 0);
     let (mut stale, mut undecided) = (0, 0);
-    for shards in [1, 2, 4] {
-        let mut quiet = Config::quiet(300);
-        let mut crashes = Config::standard(300);
-        let mut moving = Config::standard(300);
-        moving.tablet_ops_ppm = 20_000;
-        moving.balance_fast = true;
-        for cfg in [&mut quiet, &mut crashes, &mut moving] {
-            cfg.shards = shards;
-            cfg.tablet_changes = true;
-            cfg.external_ppm = 150_000;
-            cfg.hold_ppm = 40_000;
-        }
-        for cfg in [&quiet, &crashes, &moving] {
-            for seed in seeds() {
+    let mut one = |seed: u64| {
+        for shards in [1, 2, 4] {
+            let mut quiet = Config::quiet(300);
+            let mut crashes = Config::standard(300);
+            let mut moving = Config::standard(300);
+            moving.tablet_ops_ppm = 20_000;
+            moving.balance_fast = true;
+            for cfg in [&mut quiet, &mut crashes, &mut moving] {
+                cfg.shards = shards;
+                cfg.tablet_changes = true;
+                cfg.external_ppm = 150_000;
+                cfg.hold_ppm = 40_000;
+            }
+            for cfg in [&quiet, &crashes, &moving] {
                 match run(seed, cfg) {
                     Ok(stats) => {
                         eprintln!("shards {shards} seed {seed}: {stats:?}");
@@ -166,6 +166,22 @@ fn external_prepares_decides_and_crashes_with_shares_in_doubt() {
                 }
             }
         }
+        (adopted, stale)
+    };
+    let seeds = seeds();
+    let mut rare = (0, 0);
+    for &seed in &seeds {
+        rare = one(seed);
+    }
+    // A share found in doubt after a reopen and a hold submitted over a stale read are rare
+    // per seed (7 and 22 of seeds 1 to 24 meet them), and both were only printed (#2271).
+    // When the seeds asked for don't meet both, more are run until they are met, so the
+    // test checks them whatever seeds it was given.
+    for seed in (1..=64).filter(|s| !seeds.contains(s)) {
+        if rare.0 > 0 && rare.1 > 0 {
+            break;
+        }
+        rare = one(seed);
     }
     eprintln!(
         "external: {prepared} in doubt, {committed} committed, {aborted} aborted, {adopted} found in doubt after a reopen, {read_only} read-only branches"
@@ -184,6 +200,14 @@ fn external_prepares_decides_and_crashes_with_shares_in_doubt() {
     assert!(
         held > 0 && released_held > 0 && released_lost > 0,
         "holds didn't run every way: {held} taken, {released_held} held, {released_lost} lost"
+    );
+    // The cases the test is named for, which were only printed (#2271). A hold over an
+    // undecided write is met on every seed (20 times or more on each of seeds 1 to 24).
+    assert!(adopted > 0, "no share was found in doubt after a reopen");
+    assert!(
+        stale > 0 && undecided > 0,
+        "holds were never submitted over a stale read ({stale}) and an undecided write \
+         ({undecided})"
     );
 }
 
