@@ -373,17 +373,21 @@ fn operations_wait_for_the_swap_bounded_by_the_stall_timeout() {
     );
     // Not given up: the recovery is still running.
     assert!(!db.recovery_stats().gave_up);
-    // A snapshot asked for during the pause: the failed engine serves it from its last view
-    // while that stands (it then expires at the swap, as any snapshot from before), or, had
-    // the engine refused it, it is retried on the new engine and tagged with that one's
-    // generation (perf287's R2 on #836), so it is usable. Either way a snapshot taken after
-    // the swap is usable.
+    // A snapshot asked for during the pause. Either the failed engine serves it from its
+    // last view while that stands, and it then expires at the swap as any snapshot from
+    // before; or the engine refuses it, and it is retried on the new engine and tagged with
+    // that one's generation (perf287's R2 on #836), so it reads. Which one it is shows
+    // before the recovery is let go: a served call has returned, a refused one waits. Each
+    // then has one right answer (#2271: either answer used to pass for either case, and an
+    // expired snapshot is also what a retried, mis-tagged one gives). The retried case is
+    // pinned on its own in `db.rs`'s tests.
     let (stx, srx) = mpsc::channel();
     let db2 = db.clone();
     std::thread::spawn(move || {
         let _ = stx.send(db2.snapshot());
     });
-    std::thread::sleep(Duration::from_millis(50));
+    let served = srx.recv_timeout(Duration::from_secs(5)).ok();
+    assert!(db.is_failed(), "the recovery finished while it was held");
     gate.release_writes();
     assert!(
         wait_until(20, || !db.is_failed()
@@ -391,16 +395,24 @@ fn operations_wait_for_the_swap_bounded_by_the_stall_timeout() {
         "{:?}",
         db.recovery_stats()
     );
-    let snap = srx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the snapshot call returned")
-        .expect("a snapshot retried on the recovered engine");
-    let got = t.get_at(&snap, b"a", "f", b"q");
-    assert!(
-        matches!(&got, Ok(Some(_)))
-            || matches!(&got, Err(e) if e.code() == ErrorCode::SnapshotExpired),
-        "{got:?}"
-    );
+    match served {
+        Some(snap) => {
+            let snap = snap.expect("a snapshot from the failed engine's last view");
+            let got = t.get_at(&snap, b"a", "f", b"q");
+            assert!(
+                matches!(&got, Err(e) if e.code() == ErrorCode::SnapshotExpired),
+                "a snapshot from before the swap: {got:?}"
+            );
+        }
+        None => {
+            let snap = srx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the snapshot call returned")
+                .expect("a snapshot retried on the recovered engine");
+            let got = t.get_at(&snap, b"a", "f", b"q");
+            assert!(matches!(&got, Ok(Some(_))), "a retried snapshot: {got:?}");
+        }
+    }
     let snap = db.snapshot().unwrap();
     assert!(t.get_at(&snap, b"a", "f", b"q").unwrap().is_some());
     put(&t, "during").unwrap();
