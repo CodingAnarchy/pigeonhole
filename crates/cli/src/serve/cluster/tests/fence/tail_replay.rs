@@ -100,6 +100,12 @@ fn p3_event(m: &crate::serve::proto::ClusterMap) -> Option<crate::serve::proto::
 /// The rig with `tail_replay` adopted, tables `names` made on p3, and b's copy caught up
 /// with c and then holding its applies: whatever c commits from here is its tail.
 fn tail_rig(names: &[&str]) -> Rig {
+    tail_rig_with(names, async |_| {})
+}
+
+/// [`tail_rig`], running `setup` with a's port once the tables are made, before b's copy
+/// catches up and holds.
+fn tail_rig_with(names: &[&str], setup: impl AsyncFnOnce(u16)) -> Rig {
     // Every node keeps a feed: a promoted copy too, which the crash tests subscribe to.
     let t = failover_rig_from(Rig::start_feed(16 << 20), true, &["b"]);
     let [a, b, _] = t.ports;
@@ -116,6 +122,10 @@ fn tail_rig(names: &[&str]) -> Rig {
         for name in names {
             create_on_p3(a, name).await;
             last = put_in(a, name, "base", "v0").await;
+        }
+        setup(a).await;
+        if let Some(name) = names.first() {
+            last = put_in(a, name, "synced", "v0").await;
         }
         // Caught up: b's copy has applied the last of them (with the tables' schema before).
         eventually_within(
@@ -192,11 +202,12 @@ fn fail_over_to_b(t: &Rig) -> crate::serve::proto::FailoverEvent {
     e
 }
 
-/// `phdb cluster replay-tail p3` through a, with `dry_run`: the report's summary.
-async fn replay_tail(
-    a: u16,
-    dry_run: bool,
-) -> Result<std::collections::BTreeMap<&'static str, serde_json::Value>, String> {
+/// A replay report's JSON document: its summary's fields, and `replay` (the progress, with
+/// its named `skips`).
+type ReplayReport = std::collections::BTreeMap<String, serde_json::Value>;
+
+/// `phdb cluster replay-tail p3` through a, with `dry_run`: the report.
+async fn replay_tail(a: u16, dry_run: bool) -> Result<ReplayReport, String> {
     let args = super::super::super::cli::NodeArgs {
         own: None,
         node: format!("http://127.0.0.1:{a}"),
@@ -212,13 +223,13 @@ async fn replay_tail(
         Some(Duration::from_secs(20)),
     )
     .await
-    .map(|r| r.summary.into_iter().collect())
+    .map(|r| r.document.into_iter().collect())
     .map_err(|f| format!("{f:?}"))
 }
 
 /// Replays p3's tail through a until the command sets it DONE (c's file may take a moment
 /// to close once c is back): the last report.
-async fn replay_until_done(a: u16) -> std::collections::BTreeMap<&'static str, serde_json::Value> {
+async fn replay_until_done(a: u16) -> ReplayReport {
     let mut last = None;
     for _ in 0..60 {
         match replay_tail(a, false).await {
@@ -734,5 +745,178 @@ fn a_commit_point_whose_branch_owner_cant_be_asked_stops_the_replay_with_its_mar
         let r = replay_until_done(a).await;
         assert_eq!(r["refused"], 0, "{r:?}");
         assert_eq!(get_in(b, "t0", "kx").await.unwrap(), Some(b"vx".to_vec()));
+    });
+}
+
+/// A channel to the node at `port`.
+async fn channel(port: u16) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// A text client of the node at `port`.
+async fn text(
+    port: u16,
+) -> crate::serve::proto::text_client::TextClient<tonic::transport::Channel> {
+    crate::serve::proto::text_client::TextClient::new(channel(port).await)
+}
+
+/// Puts document `id` in index `dt` through `port`, retried while the node reconciles.
+async fn put_doc(port: u16, id: &str, body: &str) {
+    let put = crate::serve::proto::TextPutRequest {
+        index: "dt".into(),
+        id: id.as_bytes().to_vec().into(),
+        text: body.into(),
+    };
+    let mut last = None;
+    for _ in 0..100 {
+        match text(port).await.put(put.clone()).await {
+            Ok(_) => return,
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("put {id}: {last:?}");
+}
+
+/// Deletes document `id` from index `dt` through `port`, retried as [`put_doc`].
+async fn delete_doc(port: u16, id: &str) {
+    let delete = crate::serve::proto::TextDeleteRequest {
+        index: "dt".into(),
+        id: id.as_bytes().to_vec().into(),
+    };
+    let mut last = None;
+    for _ in 0..100 {
+        match text(port).await.delete(delete.clone()).await {
+            Ok(_) => return,
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("delete {id}: {last:?}");
+}
+
+/// The ids index `dt` finds for `query` through `port`, sorted; an error while the index
+/// isn't searchable yet (still filling, or a node reconciling).
+async fn hits(port: u16, query: &str) -> Result<Vec<String>, tonic::Status> {
+    let reply = text(port)
+        .await
+        .search(crate::serve::proto::TextSearchRequest {
+            index: "dt".into(),
+            k: 10,
+            query: Some(crate::serve::proto::text_search_request::Query::Syntax(
+                query.into(),
+            )),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let mut ids: Vec<String> = reply
+        .hits
+        .iter()
+        .map(|h| String::from_utf8(h.id.to_vec()).unwrap())
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// The named reasons in a replay report, in order.
+fn reasons(r: &ReplayReport) -> Vec<String> {
+    r["replay"]["skips"]
+        .as_array()
+        .map(|s| {
+            s.iter()
+                .map(|k| k["reason"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// D336 Amendment 3 §4 (text), simp724's and ai1249's additions: a tail commit to a text
+/// index replays through the index on the new owner, as one transaction, unless the
+/// document's source cell changed there since (T1). A tail put of a document nobody
+/// touched since is searchable for its terms; one rewritten since keeps the new terms
+/// only; one deleted since stays deleted; a tail delete of a document rewritten since
+/// leaves it. A write to the source cell without the index (D309's bypass) replays raw,
+/// unindexed as on the old owner, and is named `text_bypass`.
+#[test]
+fn a_text_tail_replays_through_the_index_unless_the_document_changed_since() {
+    let t = tail_rig_with(&["docs"], async |a| {
+        text(a)
+            .await
+            .create_index(crate::serve::proto::CreateTextIndexRequest {
+                name: "dt".into(),
+                source_table: "docs".into(),
+                source_family: "f".into(),
+                source_qualifier: b"q".to_vec().into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        put_doc(a, "rewritten", "first words").await;
+        put_doc(a, "deleted_since", "zeta words").await;
+        put_doc(a, "tail_deleted", "delta words").await;
+        eventually_within(Duration::from_secs(20), "dt to answer", async || {
+            hits(a, "zeta").await.is_ok_and(|h| h == ["deleted_since"])
+        })
+        .await;
+    });
+    let a = t.ports[0];
+    // c's tail.
+    t.rt.block_on(async {
+        put_doc(a, "fresh", "alpha tailone").await;
+        put_doc(a, "rewritten", "beta tailtwo").await;
+        put_doc(a, "deleted_since", "eta tailthree").await;
+        delete_doc(a, "tail_deleted").await;
+        // The bypass: the source cell written as a plain cell.
+        put_in(a, "docs", "bypassed", "bypassword").await;
+    });
+    fail_over_to_b(&t);
+    t.rt.block_on(async {
+        // The new owner, since the fork.
+        put_doc(a, "rewritten", "gamma newer").await;
+        delete_doc(a, "deleted_since").await;
+        put_doc(a, "tail_deleted", "epsilon back").await;
+        let r = replay_until_done(a).await;
+        assert_eq!(r["refused"], 0, "{r:?}");
+        let named = reasons(&r);
+        assert_eq!(
+            named.iter().filter(|n| *n == "superseded").count(),
+            3,
+            "{r:?}"
+        );
+        assert_eq!(
+            named.iter().filter(|n| *n == "text_bypass").count(),
+            1,
+            "{r:?}"
+        );
+        let found = async |q: &str| hits(a, q).await.unwrap();
+        assert_eq!(
+            found("tailone").await,
+            ["fresh"],
+            "untouched since: replayed"
+        );
+        assert_eq!(found("alpha").await, ["fresh"]);
+        assert!(found("tailtwo").await.is_empty(), "rewritten since");
+        assert_eq!(found("newer").await, ["rewritten"]);
+        assert!(found("tailthree").await.is_empty(), "deleted since");
+        assert!(found("zeta").await.is_empty(), "deleted since");
+        assert_eq!(found("epsilon").await, ["tail_deleted"], "rewritten since");
+        // Raw, as the old owner wrote it: the cell is there, and the index doesn't have it.
+        assert_eq!(
+            get_in(a, "docs", "bypassed").await.unwrap(),
+            Some(b"bypassword".to_vec())
+        );
+        assert!(found("bypassword").await.is_empty());
+        let checked = text(a)
+            .await
+            .verify(crate::serve::proto::TextIndexRequest { index: "dt".into() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(checked.forward_mismatch, 0, "{checked:?}");
     });
 }

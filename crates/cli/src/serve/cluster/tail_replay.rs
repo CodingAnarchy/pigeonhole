@@ -723,6 +723,9 @@ impl Node {
                 .replay_routed(id, run, cx, mark, next, c, plan, sources, origin, other)
                 .await;
         }
+        // A commit with a bypass write and nothing index-routed (Amendment 3's T2) is a plain
+        // commit, pushed raw as below: named all the same.
+        let (bypass, seqno) = (plan.bypass, c.seqno);
         if drop_first {
             let (db, x) = (cx.db.clone(), xid.clone());
             let held = cx.gate.enter()?;
@@ -827,6 +830,9 @@ impl Node {
         .await
         .map_err(|e| ApiError::internal(format!("a tail replay's commit: {e}")))??;
         held.committed()?;
+        if bypass {
+            run.named(seqno, "text_bypass");
+        }
         run.progress().applied += 1;
         self.replays.count(id, "applied");
         *mark = next;
