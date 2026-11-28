@@ -489,10 +489,10 @@ impl StoreStats {
 #[derive(Clone)]
 pub struct Store {
     db: Pigeonhole,
-    table: Table,
-    index: Index,
+    pub(crate) table: Table,
+    pub(crate) index: Index,
     /// The IVF index, for a store created with [`StoreOptions::ivf`] (D311 T8).
-    ivf: Option<Ivf>,
+    pub(crate) ivf: Option<Ivf>,
     /// The store's pinned model.
     model: Option<EmbeddingModel>,
     /// Whether this handle was opened with the store's model (always so for a store
@@ -1298,7 +1298,7 @@ impl Store {
         Ok(())
     }
 
-    fn park(&self, placed: pigeonhole_vector::Placed) {
+    pub(crate) fn park(&self, placed: pigeonhole_vector::Placed) {
         let mut q = self
             .shared
             .ivf_pending

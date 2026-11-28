@@ -28,6 +28,9 @@ async = ["pigeonhole/async", "pigeonhole-text/async", "pigeonhole-vector/async",
 # Hold seams for this crate's tests (`hooks`, as ICR 0085's): hidden, outside the semver
 # promise; never turn it on in an application.
 __unstable-hooks = ["pigeonhole-vector/__unstable-hooks"]
+# `Store::replay_in` (D336 PR 3b, ICR 0147): a partition's new owner replays an old owner's
+# tail commit to the store. Hidden, outside the semver promise.
+__unstable-tail-replay = ["pigeonhole/__unstable-tail-replay", "pigeonhole-text/__unstable-tail-replay"]
 
 [dev-dependencies]
 pigeonhole-memory = { path = ".", features = ["__unstable-hooks"] }
