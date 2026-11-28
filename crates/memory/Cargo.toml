@@ -33,10 +33,10 @@ __unstable-hooks = ["pigeonhole-vector/__unstable-hooks"]
 __unstable-tail-replay = ["pigeonhole/__unstable-tail-replay", "pigeonhole-text/__unstable-tail-replay"]
 
 [dev-dependencies]
-pigeonhole-memory = { path = ".", features = ["__unstable-hooks"] }
+pigeonhole-memory = { path = ".", features = ["__unstable-hooks", "__unstable-tail-replay"] }
 # The async recall's tests run on the simulated device with deferred I/O (#1560), which
 # `Options::vfs` (a test hook, ICR 0085) puts the store on.
-pigeonhole = { workspace = true, features = ["__unstable-hooks"] }
+pigeonhole = { workspace = true, features = ["__unstable-hooks", "__unstable-tail-replay"] }
 pigeonhole-io = { workspace = true }
 
 [lints]

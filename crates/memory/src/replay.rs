@@ -199,6 +199,22 @@ impl Store {
                 continue;
             }
             let oldest = cs.iter().map(|c| c.ts).min().expect("a row's changes");
+            // M4: a memory the commit deletes that was used here since was wanted here. Its
+            // use marks are a counter and a max aggregate, at the fixed counter timestamp, so
+            // no version's timestamp says when: `peak:last_used` holds the use's own time.
+            if deleted.contains(row)
+                && let Some(c) = txn.get(&self.table, row, PEAK, LAST_USED)?
+                && let Some(used) = c.as_i64()
+                && u64::try_from(used).is_ok_and(|u| u > oldest)
+            {
+                return Ok(Some(Replayed::Refused {
+                    reason: "memory_newer",
+                    detail: format!(
+                        "{} (it was used here at {used}, after the tail's delete at {oldest})",
+                        show(row)
+                    ),
+                }));
+            }
             let stored = txn.read_row_logged(&self.table, row)?;
             let newer = stored.iter().find(|s| {
                 s.ts > oldest
