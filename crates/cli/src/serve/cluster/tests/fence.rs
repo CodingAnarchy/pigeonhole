@@ -427,6 +427,8 @@ struct Rig {
     tokens: String,
     /// A stopped node's port, held for its restart ([`HeldPort`]).
     held: [Option<HeldPort>; 3],
+    /// Every node's `--change-feed` (none: partitions it opens keep no feed).
+    feed: Option<u64>,
 }
 
 const NODES: [(&str, &str); 3] = [("a", "p1"), ("b", "p2"), ("c", "p3")];
@@ -441,8 +443,17 @@ impl Rig {
         Self::start_p1(tokens, None)
     }
 
+    /// [`Rig::start`] with every node's `--change-feed` at `bytes`.
+    fn start_feed(bytes: u64) -> Self {
+        Self::start_all("", None, Some(bytes))
+    }
+
     /// [`Rig::start_with`], p1's database created with `p1` if given (small tablets, say).
     fn start_p1(tokens: &str, p1: Option<pigeonhole::Options>) -> Self {
+        Self::start_all(tokens, p1, None)
+    }
+
+    fn start_all(tokens: &str, p1: Option<pigeonhole::Options>, feed: Option<u64>) -> Self {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
@@ -460,7 +471,8 @@ impl Rig {
                 .take()
                 .filter(|_| p == "p1")
                 .map(|o| test_partition_with(dir, p, o));
-            let (stop, db) = data_node_full(&rt, dir, id, Some(p), l, tokens, limits, given, false);
+            let (stop, db) =
+                data_node_feed(&rt, dir, id, Some(p), l, tokens, limits, given, false, feed);
             stops.push(Some(stop));
             dbs.push(db);
         }
@@ -472,6 +484,7 @@ impl Rig {
             dbs,
             tokens: tokens.to_owned(),
             held: [None, None, None],
+            feed,
         }
     }
 
@@ -495,7 +508,7 @@ impl Rig {
             .take()
             .unwrap_or_else(|| HeldPort::take(self.ports[i]))
             .listen();
-        let (stop, _) = data_node_full(
+        let (stop, _) = data_node_feed(
             &self.rt,
             &self.dirs[i],
             NODES[i].0,
@@ -505,6 +518,7 @@ impl Rig {
             crate::serve::server_tests::limits(),
             self.dbs[i].clone(),
             true,
+            self.feed,
         );
         self.stops[i] = Some(stop);
     }
@@ -1450,6 +1464,90 @@ fn a_lease_request_answers_while_the_nodes_control_lane_is_full() {
 }
 
 #[test]
+fn a_forward_past_max_concurrent_is_refused_at_once_and_a_nodes_arm_still_takes_a_place() {
+    // #2258's follow-up: b holds `--max-concurrent` of other nodes' client forwards; one more
+    // answers `Overloaded` at once rather than queueing into its deadline. A node's own arm
+    // (the balancer's tablets ask) isn't in that lane: it still takes a place.
+    let t = Rig::start();
+    let b = t.ports[1];
+    let dir = t.dirs[1].clone();
+    let max = crate::serve::server_tests::limits().max_concurrent;
+    struct LetGo(PathBuf);
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            super::super::HOLD_FORWARDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|d| *d != self.0);
+        }
+    }
+    let held_on = |dir: &PathBuf| {
+        super::super::HELD_FORWARDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| *d == dir)
+            .count()
+    };
+    super::super::HOLD_FORWARDS
+        .lock()
+        .unwrap()
+        .push(dir.clone());
+    let let_go = LetGo(dir.clone());
+    t.rt.block_on(async {
+        let c = client(b).await;
+        let forward = |op| {
+            let mut c = c.clone();
+            tokio::spawn(async move {
+                c.forward(crate::serve::proto::ForwardRequest {
+                    partition: "p2".into(),
+                    op,
+                    ..Default::default()
+                })
+                .await
+            })
+        };
+        let mut calls: Vec<_> = (0..max).map(|_| forward(None)).collect();
+        eventually("b's clients' lane to be full", async || {
+            held_on(&dir) == max
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let e = tokio::time::timeout(Duration::from_secs(2), forward(None))
+            .await
+            .expect("a forward past the limit answers within 2 s")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(e.code(), tonic::Code::Unavailable, "{e:?}");
+        assert!(e.message().contains("forwarded calls"), "{e:?}");
+        // The balancer's ask is a node's arm: held too, so it took a place in its own lane.
+        calls.push(forward(Some(
+            crate::serve::proto::forward_request::Op::Tablets(
+                crate::serve::proto::TabletsRequest {
+                    partition: "p2".into(),
+                },
+            ),
+        )));
+        eventually("the node's arm to take a place", async || {
+            held_on(&dir) == max + 1
+        })
+        .await;
+        drop(let_go);
+        for c in calls {
+            let _ = tokio::time::timeout(Duration::from_secs(5), c)
+                .await
+                .expect("a forward let go answers within 5 s")
+                .unwrap();
+        }
+    });
+}
+
+#[test]
 fn in_a_rolling_upgrade_a_node_beside_builds_without_leases_serves_and_still_lapses_when_cut_off() {
     // #2047: b and c act as 1.2 (no `Cluster.Lease`: `Unimplemented`), and a restarts as
     // the first node upgraded. Each of them holds the round's map, so a counts it as
@@ -2143,7 +2241,11 @@ async fn replica_row(port: u16, p: &str) -> Option<LocalPartition> {
 /// A leased rig with p3's replica copies on `replicas` (b first) following c past a write of
 /// "zed", and failover `on`.
 fn failover_rig_with(on: bool, replicas: &[&str]) -> Rig {
-    let mut t = Rig::start();
+    failover_rig_from(Rig::start(), on, replicas)
+}
+
+/// [`failover_rig_with`] on rig `t`, as started.
+fn failover_rig_from(mut t: Rig, on: bool, replicas: &[&str]) -> Rig {
     writer_leased(&mut t);
     let [a, b, c] = t.ports;
     t.rt.block_on(async {
@@ -4565,3 +4667,5 @@ fn an_earlier_writers_split_past_its_hand_over_is_finished() {
         }
     });
 }
+
+mod tail_replay;
