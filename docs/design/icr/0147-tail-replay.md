@@ -49,6 +49,7 @@ D336 (#2148) replays an old owner's unreplicated tail into the partition's new o
 2. A client insert or upsert writes it at the commit's fresh timestamp, in the same commit as its `L…:vec:{id}` write. That includes an upsert within the id's own list, and a bulk load's repeat of an id.
 3. `L…:vec:{id}` cells take the move's fresh timestamp. A move leaves a delete marker in the old list, and a marker hides every version at or below its timestamp whatever the commit order (FORMAT.md §2), so a vector moved back into that list at its old timestamp would stay hidden.
 4. D336's replay checks "nothing newer" for a vector id by reading `M{id}` raw: its newest version, the row tombstone and the `map:l` column delete. Anything strictly above the tail change's timestamp supersedes it.
+5. **A client write is told from a move by its timestamps** (PR 3b, agreed with ai1249). A client write of `id` is an `L…:vec:{id}` change with an `M{id}:map:l` change at the same timestamp, in the same commit. By 1 and 2, a move never writes that pair, except for 1's exception: there, a move reads as a client upsert of the id with its stored vector. The design note's first rule, "an `L` write with no `C{list}:meta:v` in its commit", would have lost an index's first insert, which writes list 0's version in its own commit (`write_bootstrap`). ai1249's follow-up writes the healed mapping at the moved cell's stored timestamp too, which closes the exception.
 
 The index's own reads (searches, `verify`, the moves' reads) are at seqno snapshots, never bounded by timestamp, so a mapping a move rewrote at an older timestamp is seen by every read after the move's commit (simp724).
 
@@ -114,6 +115,69 @@ impl Feed {
   - **When D335 PR 4 lands,** a replicated prepare can be in doubt on the new owner, and "a branch keeps no record of a share it decided" stops being enough: deciding a replicated prepare that a PENDING tail names must then go through the replay's gate and write the mark in the same commit. Whichever of D336 and D335 PR 4 lands second wires it.
     - **The race it closes** (simp724's N2 on #2265): the resolver can decide X between the replay's in-doubt check and its drop. The drop then fails, and the rerun takes (a), finds COMMITTED, and applies the share a second time. In 3a a copy holds no replicated prepare, so nothing reaches it.
 
+## D336 PR 3b: index-aware and memory replay (Amendment 3)
+
+Hidden calls in four crates, each behind its own `__unstable-tail-replay` feature, which `phdb serve` turns on. All additive.
+
+```rust
+// pigeonhole
+impl replication::CopiedCell {
+    /// The cell's value, typed (a text's bytes, a vector).
+    pub fn value(&self) -> Option<Value<'_>>;
+}
+
+// pigeonhole-text
+impl Index {
+    /// `put_in`, with the source cell written at `ts`: the index's rows take the
+    /// transaction's own timestamps. Text already indexed writes the source cell only.
+    pub fn put_in_at(&self, tx: &mut Transaction, doc: &[u8], text: &str, ts: u64) -> Result<()>;
+    /// `delete_in`, with the source column deleted at `ts`, so a newer version survives.
+    pub fn delete_in_at(&self, tx: &mut Transaction, doc: &[u8], ts: u64) -> Result<bool>;
+    /// The document of an index's `F{doc}` row.
+    pub fn forward_doc(row: &[u8]) -> Option<&[u8]>;
+}
+
+// pigeonhole-memory
+pub mod replay {
+    pub enum Replayed { Applied, Skipped(&'static str), Refused { reason: &'static str, detail: String } }
+}
+impl Store {
+    /// A tail commit's changes to the store, applied whole in `tx` or refused whole.
+    pub fn replay_in(&self, tx: &mut Transaction, changes: &[(&str, &CopiedCell)]) -> Result<Replayed>;
+}
+
+// pigeonhole-vector
+pub enum TailCell<'a> { Vector(&'a [u8]), Mapping(&'a [u8]), Other }
+pub enum TailReplayed { Applied, Superseded }
+impl Index {
+    /// A cell of the index's table: a list's vector of an id, an id's mapping, or the index's own.
+    pub fn tail_cell<'a>(row: &'a [u8], family: &str, qualifier: &'a [u8]) -> TailCell<'a>;
+    /// A tail's client write of `id` at `ts` (its vector, or a delete), through
+    /// `insert_*_in` / `delete_in`, unless `M{id}` has anything newer than `ts`.
+    pub fn replay_in(&self, tx: &mut Transaction, placed: &mut Placed, id: &[u8], ts: u64,
+        vector: Option<VectorRef<'_>>) -> Result<TailReplayed>;
+}
+```
+
+- **One transaction per tail commit,** at `GroupSync`, with the replay's mark (`push_logged`) and its tag (`tag_xid`). A `Conflict` or `Busy` attempt (a text index repairing) runs again, up to 32 times, then the replay stops, and a rerun resumes from the mark.
+- **Text:**
+  - A document the old owner indexed (its source cell and its `F{doc}` row in one commit) goes through `put_in_at` / `delete_in_at`. It's skipped as `superseded` when the source cell here has anything newer, read raw: its newest version, or a row, family or column delete covering it (ai1249's T1).
+  - A source cell written without `F{doc}` (D309 §3's bypass) goes in raw, as the old owner wrote it, and is named `text_bypass`.
+  - The index's own rows are never replayed.
+  - The source cell carries the tail's timestamp, and `F{doc}` and the postings carry the replay's. A search at a snapshot between the two sees the text without its postings.
+- **Memory:** `Store::replay_in` applies a commit's store changes whole or refuses them whole, with ai1249's M1–M4:
+  - The commutative cells (`stats:uses`, `peak:*`, `sources:*`) and the namespace counter go in raw.
+  - The consolidation loop's state is skipped (`loop_state`), and a configuration change is refused (`memory_config`).
+  - A delete is refused when the memory was used since (`peak:last_used`, read by value, since the store's counters take a fixed timestamp).
+  - A write is refused when anything it touches is newer (`memory_newer`), or when its dedup key is held by a memory made since (`memory_dedup_taken`).
+  - The store's text and IVF entries are recomputed through their `*_in` paths.
+- **Vector:**
+  - Each id's client write (rule 5 above, grouped by id) goes through `replay_in`. A cross-list upsert's delete and put are one write, the put.
+  - The index's other rows (centroids, versions, counts, the global row, a move's cells) are skipped, and a commit with only those is skipped as `derived_only`.
+  - `after_commit` runs once the commit lands. A failure there only delays a rebalance.
+- **The range gate** checks the raw rows and the text sources' rows. An index's and a store's rows aren't the partition's rows.
+- **A tail commit with a D329 share** that writes an index or the store is refused: no cluster transaction writes one.
+
 ## Not in this ICR
 
 - **`promoted_from`** (D336 §3) is dropped (Amendment 4). The fork token lives in the promote intent's sibling file, in a `__phdb_cluster` row written with the identity, and in the map. It's cli-only, with no format change.
@@ -121,4 +185,4 @@ impl Feed {
 
 ## Callers
 
-`phdb serve`'s tail replay (D336 PR 3). Tests: `crates/pigeonhole/tests/tail_replay.rs`, `crates/engine/tests/it/logged_beside.rs`, and the cluster's `tests/fence/tail_replay.rs` and `tests/spanning.rs` (the read-only resolve). The `delete_row` tie (a logged cell at exactly the commit's timestamp) has no test, because a test can't pin the commit's timestamp.
+`phdb serve`'s tail replay (D336 PR 3). Tests: `crates/pigeonhole/tests/tail_replay.rs`, `crates/engine/tests/it/logged_beside.rs`, `crates/memory/tests/tail_replay.rs`, `crates/vector/tests/tail_replay.rs`, and the cluster's `tests/fence/tail_replay.rs` (with PR 3b's text, memory and vector tails) and `tests/spanning.rs` (the read-only resolve). The `delete_row` tie (a logged cell at exactly the commit's timestamp) has no test, because a test can't pin the commit's timestamp.
