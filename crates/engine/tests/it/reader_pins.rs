@@ -178,6 +178,17 @@ fn the_pin_is_the_oldest_live_snapshot_and_rises_as_it_drops() {
     db.close().unwrap();
 }
 
+/// Lets held file syncs go when dropped, and completes them.
+struct ReleaseSyncs(Arc<SimVfs>);
+
+impl Drop for ReleaseSyncs {
+    fn drop(&mut self) {
+        self.0.hold_file_syncs(false);
+        self.0.set_deferred_io(false);
+        self.0.complete_all_io();
+    }
+}
+
 #[test]
 fn a_durable_snapshot_below_the_pin_lowers_it_until_dropped() {
     let (vfs, db, t, reader) = open(6932);
@@ -201,6 +212,9 @@ fn a_durable_snapshot_below_the_pin_lowers_it_until_dropped() {
     // completes everything else the commit submits.
     vfs.set_deferred_io(true);
     vfs.hold_file_syncs(true);
+    // Declared after `db`, so a panic under the hold releases the sync before the engine's
+    // drop waits on it: a failure fails instead of hanging.
+    let release = ReleaseSyncs(Arc::clone(&vfs));
     let mut wb = WriteBatch::new();
     wb.put(
         t.id,
@@ -223,16 +237,13 @@ fn a_durable_snapshot_below_the_pin_lowers_it_until_dropped() {
     }
     let visible = snap(&vfs, &reader, false);
     let durable = snap(&vfs, &reader, true);
-    // Look while the sync is held and judge after it is released: a failed assertion under
-    // the hold would unwind into a close that waits on the held sync.
+    // Look while the sync is held and judge after it is released.
     let below = durable.seqno();
     let lowered = pin(&vfs, &db).unwrap().0;
     vfs.enter_process(READER);
     drop(durable);
     let raised = pin(&vfs, &db).unwrap().0;
-    vfs.hold_file_syncs(false);
-    vfs.set_deferred_io(false);
-    vfs.complete_all_io();
+    drop(release);
     held.wait().unwrap();
     assert!(
         below < visible.seqno(),
