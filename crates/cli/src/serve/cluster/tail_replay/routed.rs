@@ -159,12 +159,15 @@ fn vector_writes(
     }
     let mut out = Vec::new();
     for ((index, id), e) in ids {
-        let write = e.maps.iter().find_map(|&(ts, deleted)| {
+        // The last of each: within one commit the last change of a cell wins (an insert then
+        // a delete in one transaction, a bulk load's repeat of an id; ai1249's S1 on #2294).
+        let write = e.maps.iter().rev().find_map(|&(ts, deleted)| {
             if deleted {
                 e.deletes.contains(&ts).then_some((ts, None))
             } else {
                 e.puts
                     .iter()
+                    .rev()
                     .find(|&&(_, t)| t == ts)
                     .map(|&(i, _)| (ts, Some(i)))
             }
@@ -346,12 +349,7 @@ impl Routed<'_> {
         &self,
         mut finish: impl FnMut(&mut Transaction, &mut BTreeMap<String, Table>) -> Result<(), ApiError>,
     ) -> Result<Outcome, ApiError> {
-        let cells = self
-            .plan
-            .memory
-            .iter()
-            .map(|&i| Ok((self.changes[i].table.as_str(), cell(&self.changes[i])?)))
-            .collect::<Result<Vec<_>, ApiError>>()?;
+        let cells = self.cells()?;
         let mut tables: BTreeMap<String, Table> = BTreeMap::new();
         for attempt in 1..=ATTEMPTS {
             let mut tx = self.db.transaction()?;
@@ -393,6 +391,41 @@ impl Routed<'_> {
             "a tail commit's transaction conflicted, or found its text index repairing, {ATTEMPTS} \
              times: the replay stops, and a rerun resumes from the mark"
         )))
+    }
+
+    /// What [`commit`](Self::commit) would come to, for a dry run (simp724's S1 on #2294):
+    /// the same attempt, with its checks (superseded, refused, the store's skips), in a
+    /// transaction that's dropped. Nothing is written.
+    pub(super) fn dry(&self) -> Result<Outcome, ApiError> {
+        let cells = self.cells()?;
+        let mut tables: BTreeMap<String, Table> = BTreeMap::new();
+        for attempt in 1..=ATTEMPTS {
+            let mut tx = self.db.transaction()?;
+            match self.attempt(&mut tx, &cells, &mut tables) {
+                // The `Placed`s go with the transaction: nothing committed to rebalance.
+                Ok((o, _)) => return Ok(o),
+                Err(Failed::Stop(e)) => return Err(e),
+                Err(Failed::Again) if attempt < ATTEMPTS => {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        u64::from(attempt.min(10)) * 10,
+                    ));
+                }
+                Err(Failed::Again) => {}
+            }
+        }
+        Err(ApiError::unavailable(format!(
+            "a tail commit's checks conflicted, or found its text index repairing, {ATTEMPTS} \
+             times: the dry run stops"
+        )))
+    }
+
+    /// The commit's memory store changes, as the store's replay reads them.
+    fn cells(&self) -> Result<Vec<(&str, CopiedCell)>, ApiError> {
+        self.plan
+            .memory
+            .iter()
+            .map(|&i| Ok((self.changes[i].table.as_str(), cell(&self.changes[i])?)))
+            .collect()
     }
 
     fn table(&self, tables: &mut BTreeMap<String, Table>, name: &str) -> Result<Table, ApiError> {
@@ -440,6 +473,9 @@ impl Routed<'_> {
             }
         }
         // T1: each indexed document's source cell, raw, against the tail change's timestamp.
+        // Strictly newer: the new owner's clock is floored above the old owner's (D331's
+        // stamp), so a version here at the same timestamp is the same write, copied before
+        // the fork (simp724's N1).
         let mut superseded = 0;
         let mut through = Vec::new();
         for &(i, s) in &self.plan.text {
@@ -618,6 +654,26 @@ mod tests {
                 ch(b"Ma", "map", b"l", PUT, 9),
             ]),
             [(b"a".to_vec(), 9, Some(1))]
+        );
+        // A bulk load's repeat of an id: its last put.
+        assert_eq!(
+            writes(vec![
+                ch(l0, "vec", b"a", PUT, 9),
+                ch(b"Ma", "map", b"l", PUT, 9),
+                ch(l1, "vec", b"a", PUT, 9),
+                ch(b"Ma", "map", b"l", PUT, 9),
+            ]),
+            [(b"a".to_vec(), 9, Some(2))]
+        );
+        // An insert then a delete in one transaction: the delete.
+        assert_eq!(
+            writes(vec![
+                ch(l0, "vec", b"a", PUT, 9),
+                ch(b"Ma", "map", b"l", PUT, 9),
+                ch(l0, "vec", b"a", DELETE_COLUMN, 9),
+                ch(b"Ma", "map", b"l", DELETE_COLUMN, 9),
+            ]),
+            [(b"a".to_vec(), 9, None)]
         );
         // A delete.
         assert_eq!(

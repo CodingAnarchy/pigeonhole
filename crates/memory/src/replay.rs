@@ -198,7 +198,19 @@ impl Store {
             if !matches!(kind, RowKind::Memory | RowKind::Dedup) {
                 continue;
             }
-            let oldest = cs.iter().map(|c| c.ts).min().expect("a row's changes");
+            // The tail's own time for this row: its non-commutative changes' and its deletes'.
+            // The counters and max aggregates take the fixed counter timestamp, which says
+            // nothing of when (ai1249's S2 on #2294): with them, an insert's `peak` beside its
+            // fields would make any commit to an existing memory look older than everything.
+            let Some(oldest) = cs
+                .iter()
+                .filter(|c| c.kind.is_delete() || !commutative(&c.family, &c.qualifier))
+                .map(|c| c.ts)
+                .min()
+            else {
+                // Only commutative cells (M1): they merge, nothing to judge.
+                continue;
+            };
             // M4: a memory the commit deletes that was used here since was wanted here. Its
             // use marks are a counter and a max aggregate, at the fixed counter timestamp, so
             // no version's timestamp says when: `peak:last_used` holds the use's own time.

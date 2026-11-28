@@ -168,14 +168,16 @@ impl Index {
 - **Memory:** `Store::replay_in` applies a commit's store changes whole or refuses them whole, with ai1249's M1–M4:
   - The commutative cells (`stats:uses`, `peak:*`, `sources:*`) and the namespace counter go in raw.
   - The consolidation loop's state is skipped (`loop_state`), and a configuration change is refused (`memory_config`).
-  - A delete is refused when the memory was used since (`peak:last_used`, read by value, since the store's counters take a fixed timestamp).
+  - A delete is refused when the memory was used since (`peak:last_used`, read by value, since the store's counters take a fixed timestamp). That value is the clock of whoever marked the use (the caller's, when it passes the time), so a skewed caller can move it either way (ai1249).
+  - The tail's time for a row is its non-commutative changes' and its deletes' oldest timestamp, never the counters' fixed one (ai1249's S2 on #2294).
   - A write is refused when anything it touches is newer (`memory_newer`), or when its dedup key is held by a memory made since (`memory_dedup_taken`).
   - The store's text and IVF entries are recomputed through their `*_in` paths.
 - **Vector:**
   - Each id's client write (rule 5 above, grouped by id) goes through `replay_in`. A cross-list upsert's delete and put are one write, the put.
   - The index's other rows (centroids, versions, counts, the global row, a move's cells) are skipped, and a commit with only those is skipped as `derived_only`.
   - `after_commit` runs once the commit lands. A failure there only delays a rebalance.
-- **The range gate** checks the raw rows and the text sources' rows. An index's and a store's rows aren't the partition's rows.
+- **The range gate** checks the raw rows and the text sources' rows. An index's and a store's rows aren't the partition's rows. No range move carries a store's rows: a move names a table the map places, and the map refuses to place the store's own tables as tables (they follow `MemoryPlacement`, by namespace). An index that follows a table stops a move of that table's ranges (D331 PR 5's plan), so its rows don't move either (simp724's S2 on #2294).
+- **A dry run** runs each routed commit's attempt, checks included, in a transaction it drops: it reports `superseded`, the store's refusals and `text_bypass` as the replay would (simp724's S1 on #2294).
 - **A tail commit with a D329 share** that writes an index or the store is refused: no cluster transaction writes one.
 
 ## Not in this ICR

@@ -885,6 +885,30 @@ fn a_text_tail_replays_through_the_index_unless_the_document_changed_since() {
         put_doc(a, "rewritten", "gamma newer").await;
         delete_doc(a, "deleted_since").await;
         put_doc(a, "tail_deleted", "epsilon back").await;
+        // A dry run runs the checks and writes nothing (simp724's S1 on #2294).
+        let mut dry = None;
+        for _ in 0..60 {
+            match replay_tail(a, true).await {
+                Ok(r) if r["running"] == false && r["note"] == "" => {
+                    dry = Some(r);
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+        let dry = dry.expect("a dry run to finish");
+        assert_eq!(dry["tail_state"], "PENDING", "{dry:?}");
+        let named = reasons(&dry);
+        assert_eq!(
+            named.iter().filter(|n| *n == "superseded").count(),
+            3,
+            "{dry:?}"
+        );
+        assert!(named.iter().any(|n| n == "text_bypass"), "{dry:?}");
+        assert!(
+            hits(a, "tailone").await.unwrap().is_empty(),
+            "a dry run writes nothing"
+        );
         let r = replay_until_done(a).await;
         assert_eq!(r["refused"], 0, "{r:?}");
         let named = reasons(&r);

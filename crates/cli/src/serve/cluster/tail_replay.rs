@@ -653,11 +653,6 @@ impl Node {
         if let Some(why) = passed {
             run.named(c.seqno, why);
         }
-        if run.dry_run {
-            run.progress().applied += 1;
-            *mark = next;
-            return Ok(());
-        }
         // (b), simp724's and the coordinator's shape: the copy's prepare of the share is
         // dropped first, writing no data, no decision and no feed event; the share then
         // lands below with the mark, in one commit. A crash between the two finds the share
@@ -685,6 +680,16 @@ impl Node {
             return self
                 .pass_tail(id, run, cx, mark, next, "refused", Some(why))
                 .await;
+        }
+        // A dry run of a plain commit counts it applied; a routed one runs its checks
+        // (simp724's S1 on #2294).
+        if run.dry_run && !plan.routed() {
+            if plan.bypass {
+                run.named(c.seqno, "text_bypass");
+            }
+            run.progress().applied += 1;
+            *mark = next;
+            return Ok(());
         }
         if let Some(ranges) = &*cx.gate.ranges().load() {
             ranges.check_rows(
@@ -882,14 +887,18 @@ impl Node {
         };
         let seqno = c.seqno;
         let (db, m, om) = (cx.db.clone(), next.clone(), other_mark);
-        let held = cx.gate.enter()?;
+        let dry = run.dry_run;
+        // The gate counts a write while it runs, and keeps out nothing but a fence: client
+        // writes aren't serialized behind the attempts, though a fence draining the gate
+        // waits for them (simp724's N2). A dry run writes nothing, so takes no hold.
+        let held = if dry { None } else { Some(cx.gate.enter()?) };
         let outcome = tokio::task::spawn_blocking(move || -> Result<routed::Outcome, ApiError> {
             let store = match &core {
                 Some(core) => Some(core.store().map_err(ApiError::from)?),
                 None => None,
             };
             let marks = marks_table(&db)?;
-            routed::Routed {
+            let routed = routed::Routed {
                 db: &db,
                 changes: &c.changes,
                 plan: &plan,
@@ -897,8 +906,11 @@ impl Node {
                 texts: &texts,
                 vectors: &vectors,
                 store,
+            };
+            if dry {
+                return routed.dry();
             }
-            .commit(|tx, tables| {
+            routed.commit(|tx, tables| {
                 // cli692's S-a, as the batch path: each map-made table written is still the
                 // one the judge matched by `created`.
                 if !tables.is_empty() {
@@ -925,7 +937,9 @@ impl Node {
         .map_err(|e| ApiError::internal(format!("a tail replay's commit: {e}")))??;
         match outcome {
             routed::Outcome::Applied { superseded, bypass } => {
-                held.committed()?;
+                if let Some(held) = held {
+                    held.committed()?;
+                }
                 if superseded > 0 {
                     run.named(seqno, "superseded");
                 }
@@ -933,8 +947,11 @@ impl Node {
                     run.named(seqno, "text_bypass");
                 }
                 run.progress().applied += 1;
-                self.replays.count(id, "applied");
                 *mark = next;
+                if dry {
+                    return Ok(());
+                }
+                self.replays.count(id, "applied");
                 run.progress().mark = mark.seqno;
                 #[cfg(test)]
                 seams::after_apply(&self.dir)?;

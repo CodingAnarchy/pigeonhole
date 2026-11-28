@@ -255,3 +255,26 @@ fn the_loops_state_is_skipped_and_a_configuration_change_refused() {
     assert_eq!(outcomes[0], Replayed::Skipped("loop_state"));
     assert!(refused(&outcomes[1], "memory_config"), "{:?}", outcomes[1]);
 }
+
+/// ai1249's S2 on #2294: one client transaction through the store's public `*_in` calls
+/// supersedes a memory from before the fork and marks it used, so the commit writes the
+/// memory's `META` at its own timestamp and its counter and max aggregate at the fixed
+/// counter timestamp. With nothing of it changed here, it replays: the tail's time for the
+/// row is its non-commutative change's, not the counters' fixed one.
+#[test]
+fn a_tail_commit_writing_an_existing_memory_beside_its_counters_replays() {
+    let (mut f, ids) = fork(|s| vec![remember(s, "the old plan")]);
+    let new = remember(&f.old, "the new plan");
+    let mut tx = f.old_db.transaction().unwrap();
+    f.old.supersede_in(&mut tx, &ids[0], &new).unwrap();
+    f.old
+        .mark_used_in(&mut tx, std::slice::from_ref(&ids[0]))
+        .unwrap();
+    tx.commit().unwrap();
+    let out = f.replay_all();
+    assert!(out.iter().all(|r| *r == Replayed::Applied), "{out:?}");
+    let got = f.new.get(&ids[0]).unwrap().unwrap();
+    assert_eq!(got.superseded_by.as_ref(), Some(&new));
+    assert_eq!(got.uses, 1);
+    f.new.verify().unwrap();
+}
