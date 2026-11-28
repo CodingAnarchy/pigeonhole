@@ -35,6 +35,11 @@ pub(super) const HOUR_NS: u64 = 3_600_000_000_000;
 pub(super) static ORPHANED_HAND_OVER: std::sync::Mutex<Vec<(PathBuf, Duration)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// The replica run size (`--replica-run`) for nodes over these directories, where a test
+/// sets one; every other node takes 256.
+pub(super) static REPLICA_RUN: std::sync::Mutex<Vec<(PathBuf, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// A node over `dir` (its persisted map loaded, as `run` loads it), without tokens or TLS.
 pub(super) fn node(dir: &Path, id: &str) -> Arc<Node> {
     node_with(dir, id, "")
@@ -1802,7 +1807,12 @@ fn data_node_served(
             engine_memory,
             change_feed,
             reserved: None,
-            replica_run: 256,
+            replica_run: REPLICA_RUN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find(|(d, _)| d == dir)
+                .map_or(256, |(_, n)| *n),
         },
     );
     // A restart with a map: the node takes its peers' newer maps, as `run` has it. D329's

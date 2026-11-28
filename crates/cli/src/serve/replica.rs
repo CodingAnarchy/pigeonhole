@@ -620,10 +620,21 @@ pub(crate) static FAIL_PROMOTE: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// The tests' inspection seam: each apply of a run, with its copy's database path and how
-/// many events it held, so a test can tell a queued backlog applied as one run.
+/// The tests' inspection seam (D335): for each node directory a test lists, what its
+/// cluster replica copies did. Only a listed directory records, until the test removes it.
 #[cfg(test)]
-pub(crate) static APPLIED_RUNS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+pub(crate) static WATCHED: Mutex<Vec<Watched>> = Mutex::new(Vec::new());
+
+/// What [`WATCHED`] holds for one node directory.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Watched {
+    pub dir: PathBuf,
+    /// Each run applied, by how many events it held: a queued backlog applied as one run.
+    pub runs: Vec<usize>,
+    /// Each acknowledgement noted, and the position applied when it was: none may pass it.
+    pub acks: Vec<(u64, u64)>,
+}
 
 /// The tests' inspection seam: the served database's path for each bootstrap that swapped
 /// its copy in (a failed attempt isn't one), so a test can tell a follower that resumed from
@@ -1557,8 +1568,25 @@ impl Replica {
         if let Some(a) = acker {
             let applied = self.status().applied;
             if applied > 0 {
+                #[cfg(test)]
+                self.watched(|w| w.acks.push((applied, self.status().applied)));
                 a.note(super::acks::Pos::commit(applied));
             }
+        }
+    }
+
+    /// Records into [`WATCHED`]'s entry for this copy's node, if a test listed it.
+    #[cfg(test)]
+    fn watched(&self, record: impl FnOnce(&mut Watched)) {
+        let Upstream::Owner { node, .. } = &self.upstream else {
+            return;
+        };
+        let Some(node) = node.upgrade() else {
+            return;
+        };
+        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(w) = watched.iter_mut().find(|w| node.dir() == w.dir) {
+            record(w);
         }
     }
 
@@ -1588,7 +1616,7 @@ impl Replica {
         let events = std::mem::take(&mut run.events);
         run.bytes = 0;
         #[cfg(test)]
-        let seen = (db.path().to_path_buf(), events.len());
+        let seen = events.len();
         let db = db.clone();
         let rearm = self.ranges.pending().then(|| db.clone());
         tokio::task::spawn_blocking(move || {
@@ -1603,10 +1631,7 @@ impl Replica {
         .map_err(|e| applying("applying a run", &e))?;
         self.set_applied(applied);
         #[cfg(test)]
-        APPLIED_RUNS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(seen);
+        self.watched(|w| w.runs.push(seen));
         // D331 PR 3: a gate waiting for a row (a target's serving row, a source's moved-away
         // one) looks again once the run that may have brought it is in.
         if let Some(db) = rearm {

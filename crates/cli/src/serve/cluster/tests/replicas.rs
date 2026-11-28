@@ -2266,15 +2266,6 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
     use crate::serve::proto::{Durability, ReplicationMode};
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (dirs, ports, _stops, _dbs) = following(&rt);
-    let runs_of_a = || {
-        crate::serve::replica::APPLIED_RUNS
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(path, _)| path.starts_with(&dirs[0]))
-            .map(|(_, events)| *events)
-            .collect::<Vec<_>>()
-    };
     rt.block_on(async {
         set_acks(ports[0], "p3", 1).await.unwrap();
         let c = write_acked(
@@ -2289,7 +2280,7 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
         assert_eq!(c.replica_acks, 1, "{c:?}");
         let before = owned_row(ports[2], "p3").await.unwrap();
         let acked_before = before.acked_position.unwrap().seqno;
-        let runs_before = runs_of_a().len();
+        watch(&dirs[0]);
         crate::serve::replica::HOLD_APPLIES
             .lock()
             .unwrap()
@@ -2336,8 +2327,14 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
             assert_eq!(c.replica_acks, 1, "{c:?}");
             last = last.max(c.seqno);
         }
-        let runs: Vec<usize> = runs_of_a()[runs_before..].to_vec();
+        let w = unwatch(&dirs[0]);
+        let runs = w.runs;
         assert_eq!(runs.iter().sum::<usize>(), 5, "{runs:?}");
+        assert!(
+            w.acks.iter().all(|(noted, applied)| noted <= applied),
+            "{:?}",
+            w.acks
+        );
         assert!(
             runs.len() < 5 && runs.iter().any(|n| *n >= 2),
             "the queued groups applied one at a time: {runs:?}"
@@ -2357,6 +2354,119 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
         .lock()
         .unwrap()
         .retain(|d| *d != dirs[0]);
+    unwatch(&dirs[0]);
+}
+
+/// Starts recording what the replica copies of the node over `dir` apply and acknowledge.
+fn watch(dir: &Path) {
+    crate::serve::replica::WATCHED
+        .lock()
+        .unwrap()
+        .push(crate::serve::replica::Watched {
+            dir: dir.to_path_buf(),
+            ..Default::default()
+        });
+}
+
+/// Stops recording for `dir`, with what it recorded.
+fn unwatch(dir: &Path) -> crate::serve::replica::Watched {
+    let mut watched = crate::serve::replica::WATCHED.lock().unwrap();
+    let i = watched.iter().position(|w| w.dir == dir);
+    i.map(|i| watched.remove(i)).unwrap_or_default()
+}
+
+/// simp724's S1 on #2293: a copy whose run is cut partway through a message (`--replica-run`
+/// 2 here) acknowledges what it applied, never the message's frontier, which it has heard
+/// but not yet stored. a's copy of p3 holds its applies while large writes fill the stream
+/// to it, so the owner's follower stops sending and later writes gather in its feed: let go,
+/// they arrive as one message, which the copy applies two events at a time. Every
+/// acknowledgement it noted was at most what it had applied, and every write is answered.
+#[test]
+fn a_copy_cut_partway_through_a_message_never_acknowledges_past_what_it_applied() {
+    use crate::serve::proto::{Durability, ReplicationMode};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    super::REPLICA_RUN
+        .lock()
+        .unwrap()
+        .push((dirs[0].clone(), 2));
+    let (_stops, ports, _dbs) = three_nodes_in(&rt, &dirs);
+    let write = async |port: u16, row: String, value: String| {
+        let mut w = put_row(&row, &value);
+        w.row.as_mut().unwrap().table = "r".into();
+        data(port)
+            .await
+            .mutate(tonic::Request::new(crate::serve::proto::MutateRequest {
+                writes: Some(w),
+                durability: Durability::Unspecified as i32,
+                replication: ReplicationMode::Default as i32,
+            }))
+            .await
+            .map(|r| r.into_inner().commit.unwrap())
+    };
+    rt.block_on(async {
+        table_on_p3(ports[0]).await;
+        let first = put_in(ports[1], "r", "k1").await;
+        set_replicas(ports[0], "p3", &["a"]).await;
+        eventually_why(FOLLOW, "a's replica of p3 to follow c", async || {
+            let lp = copy_of(ports[0], "p3").await;
+            if lp.as_ref().is_some_and(|lp| {
+                lp.replica_state() == ReplicaState::Following && lp.replica_applied_seqno >= first
+            }) {
+                return Ok(());
+            }
+            Err(format!("past {first}: {}", copy_why(lp.as_ref())))
+        })
+        .await;
+        set_acks(ports[0], "p3", 1).await.unwrap();
+        watch(&dirs[0]);
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .push(dirs[0].clone());
+        let mut writes = Vec::new();
+        // About 3.6 MB the held copy doesn't read (each value under the 1 MiB message
+        // limit): past the stream's window and the follower's queue, so the follower waits
+        // to send.
+        for i in 0..4 {
+            let port = ports[2];
+            let big = "x".repeat(900_000);
+            writes.push(tokio::spawn(write(port, format!("big{i}"), big)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // These gather in the owner's feed meanwhile.
+        for i in 0..8 {
+            writes.push(tokio::spawn(write(ports[2], format!("s{i}"), "v".into())));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .retain(|d| *d != dirs[0]);
+        for w in writes {
+            let c = w.await.unwrap().unwrap();
+            assert_eq!(c.replica_acks, 1, "{c:?}");
+        }
+        let w = unwatch(&dirs[0]);
+        assert!(!w.acks.is_empty());
+        assert!(
+            w.acks.iter().all(|(noted, applied)| noted <= applied),
+            "an acknowledgement past what was applied: {:?}",
+            w.acks
+        );
+        assert!(w.runs.iter().all(|n| *n <= 2), "{:?}", w.runs);
+        assert_eq!(w.runs.iter().sum::<usize>(), 12, "{:?}", w.runs);
+    });
+    crate::serve::replica::HOLD_APPLIES
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[0]);
+    unwatch(&dirs[0]);
+    super::REPLICA_RUN
+        .lock()
+        .unwrap()
+        .retain(|(d, _)| *d != dirs[0]);
 }
 
 #[test]
