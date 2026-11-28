@@ -2255,6 +2255,110 @@ pub(super) fn code_of(s: &tonic::Status) -> String {
     crate::serve::errors::ApiError::from_status(s).map_or_else(|| format!("{s:?}"), |e| e.code)
 }
 
+/// D335 (cli692's k1 profile on #2256): a replica copy behind its owner applies the groups
+/// already queued as one run, not one apply and sync each, and still acknowledges a write
+/// only once the apply that stored it returned. a's copy of p3 holds its applies (the seam)
+/// while five writes, each its own group, wait for it; it has heard them, but the owner
+/// counts none acknowledged. Let go, the backlog applies in fewer runs than writes, and
+/// every write is answered as acknowledged, none timed out.
+#[test]
+fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_applied() {
+    use crate::serve::proto::{Durability, ReplicationMode};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    let runs_of_a = || {
+        crate::serve::replica::APPLIED_RUNS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.starts_with(&dirs[0]))
+            .map(|(_, events)| *events)
+            .collect::<Vec<_>>()
+    };
+    rt.block_on(async {
+        set_acks(ports[0], "p3", 1).await.unwrap();
+        let c = write_acked(
+            ports[2],
+            "k0",
+            ReplicationMode::Default,
+            Durability::Unspecified,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.replica_acks, 1, "{c:?}");
+        let before = owned_row(ports[2], "p3").await.unwrap();
+        let acked_before = before.acked_position.unwrap().seqno;
+        let runs_before = runs_of_a().len();
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .push(dirs[0].clone());
+        let mut writes = Vec::new();
+        for i in 1..=5 {
+            let port = ports[2];
+            writes.push(tokio::spawn(async move {
+                write_acked(
+                    port,
+                    &format!("k{i}"),
+                    ReplicationMode::Default,
+                    Durability::Unspecified,
+                    None,
+                )
+                .await
+            }));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Heard but not applied: nothing acknowledged past what the copy stored.
+        let copy = copy_of(ports[0], "p3").await.unwrap();
+        let owner = owned_row(ports[2], "p3").await.unwrap();
+        assert!(
+            copy.replica_primary_seqno > copy.replica_applied_seqno,
+            "{copy:?}"
+        );
+        assert_eq!(
+            owner.acked_position.unwrap().seqno,
+            acked_before,
+            "{owner:?} {copy:?}"
+        );
+        assert!(
+            writes.iter().all(|w| !w.is_finished()),
+            "a write answered early"
+        );
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .retain(|d| *d != dirs[0]);
+        let mut last = 0;
+        for w in writes {
+            let c = w.await.unwrap().unwrap();
+            assert_eq!(c.replica_acks, 1, "{c:?}");
+            last = last.max(c.seqno);
+        }
+        let runs: Vec<usize> = runs_of_a()[runs_before..].to_vec();
+        assert_eq!(runs.iter().sum::<usize>(), 5, "{runs:?}");
+        assert!(
+            runs.len() < 5 && runs.iter().any(|n| *n >= 2),
+            "the queued groups applied one at a time: {runs:?}"
+        );
+        let owner = owned_row(ports[2], "p3").await.unwrap();
+        let copy = copy_of(ports[0], "p3").await.unwrap();
+        let acked = owner.acked_position.unwrap().seqno;
+        assert!(acked >= last, "{owner:?}");
+        assert!(acked <= copy.replica_applied_seqno, "{owner:?} {copy:?}");
+        let text = metrics_at(ports[2]).await;
+        assert!(
+            text.contains("pigeonhole_cluster_replica_ack_timeouts_total{partition=\"p3\"} 0"),
+            "{text}"
+        );
+    });
+    crate::serve::replica::HOLD_APPLIES
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[0]);
+}
+
 #[test]
 fn a_write_on_a_partition_with_replica_acks_answers_once_its_replica_acknowledged_it() {
     use crate::serve::proto::{Durability, ReplicationMode};

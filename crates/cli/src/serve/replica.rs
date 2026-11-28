@@ -359,8 +359,19 @@ fn pump(
     }
 }
 
-/// How long a follower waits between tries while its replica's buffer is full.
+/// The longest a follower waits between tries while its replica's buffer is full.
 const SEND_RETRY: Duration = Duration::from_millis(5);
+
+/// The first wait while the replica's buffer is full; each later one doubles, up to
+/// [`SEND_RETRY`]. A replica that keeps up frees room within microseconds, and with
+/// acknowledgements (D335) every write in the batch waits out the sleep: a fixed
+/// `SEND_RETRY` was most of t256's p99 at `replica_acks` 1 (cli692's k1 profile, #2256).
+const SEND_RETRY_FIRST: Duration = Duration::from_micros(50);
+
+/// The wait after `retry`: twice as long, at most [`SEND_RETRY`].
+fn next_retry(retry: Duration) -> Duration {
+    (retry * 2).min(SEND_RETRY)
+}
 
 /// Sends `batch`, waiting at most `idle` for room: `false` if the replica went away,
 /// `DeadlineExceeded` if it took nothing for `idle`. On this thread alone, with no runtime
@@ -373,6 +384,7 @@ fn send_within(
 ) -> Result<bool, ApiError> {
     let deadline = Instant::now() + idle;
     let mut item = Ok(batch);
+    let mut retry = SEND_RETRY_FIRST;
     loop {
         match tx.try_send(item) {
             Ok(()) => return Ok(true),
@@ -385,7 +397,8 @@ fn send_within(
                     ));
                 }
                 item = back;
-                std::thread::sleep(SEND_RETRY);
+                std::thread::sleep(retry);
+                retry = next_retry(retry);
             }
         }
     }
@@ -606,6 +619,11 @@ pub(crate) static FAIL_PROMOTE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// promote while it's listed drops what it held unapplied.
 #[cfg(test)]
 pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The tests' inspection seam: each apply of a run, with its copy's database path and how
+/// many events it held, so a test can tell a queued backlog applied as one run.
+#[cfg(test)]
+pub(crate) static APPLIED_RUNS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
 
 /// The tests' inspection seam: the served database's path for each bootstrap that swapped
 /// its copy in (a failed attempt isn't one), so a test can tell a follower that resumed from
@@ -1425,20 +1443,15 @@ impl Replica {
                     self.ack(&mut acker);
                 }
             }
-            // D335 (feed1248's A3): with acknowledgements, a run is also cut where the
-            // owner's sync group ends (the batch's last event reaches its durable frontier),
-            // so each group is applied and acknowledged without waiting for the next one.
-            // A copy far behind still merges groups: its owner's waiters are late anyway.
-            let group_end = acker.is_some()
-                && run
-                    .events
-                    .last()
-                    .is_some_and(|e| e.primary_seqno() >= batch.primary_seqno);
             // The latency bound: no further message ready, so what arrived is applied now.
+            // A message already queued joins the run, past the end of an owner's sync group
+            // too (D335): a copy behind its owner syncs once for every group queued, not
+            // once for each, while nothing waits for a message that hasn't arrived and each
+            // acknowledgement still follows the apply that stored it. Cut at each group's
+            // end (feed1248's A3), a copy behind applied one group at a time and fell further
+            // behind: t256 at `replica_acks` 1 ran at 0.21x its k0 (cli692's k1 profile, #2256).
             if !run.events.is_empty() {
-                if !group_end {
-                    peeked = ready(&mut stream);
-                }
+                peeked = ready(&mut stream);
                 if peeked.is_none() {
                     if let Err(halt) = self.apply_run(&db, &mut run).await {
                         return halt;
@@ -1574,6 +1587,8 @@ impl Replica {
         let applied = last.primary_seqno();
         let events = std::mem::take(&mut run.events);
         run.bytes = 0;
+        #[cfg(test)]
+        let seen = (db.path().to_path_buf(), events.len());
         let db = db.clone();
         let rearm = self.ranges.pending().then(|| db.clone());
         tokio::task::spawn_blocking(move || {
@@ -1587,6 +1602,11 @@ impl Replica {
         .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
         .map_err(|e| applying("applying a run", &e))?;
         self.set_applied(applied);
+        #[cfg(test)]
+        APPLIED_RUNS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(seen);
         // D331 PR 3: a gate waiting for a row (a target's serving row, a source's moved-away
         // one) looks again once the run that may have brought it is in.
         if let Some(db) = rearm {
@@ -1978,6 +1998,57 @@ fn side_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_buffers_retries_start_short_and_never_wait_past_send_retry() {
+        let mut retry = SEND_RETRY_FIRST;
+        let mut waits = Vec::new();
+        for _ in 0..16 {
+            waits.push(retry);
+            retry = next_retry(retry);
+        }
+        assert_eq!(waits[0], Duration::from_micros(50));
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+        assert!(waits.iter().all(|w| *w <= SEND_RETRY), "{waits:?}");
+        assert_eq!(waits.last(), Some(&SEND_RETRY), "{waits:?}");
+
+        // A buffer that stays full: the follower gives up at its idle limit, no more than
+        // one SEND_RETRY late (plus a busy CI runner's slack).
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Ok(proto::ReplicationBatch::default())).unwrap();
+        let idle = Duration::from_millis(40);
+        let t = Instant::now();
+        let e = send_within(&tx, proto::ReplicationBatch::default(), idle).unwrap_err();
+        let took = t.elapsed();
+        assert_eq!(e.code, "DeadlineExceeded", "{e:?}");
+        assert!(took >= idle, "{took:?}");
+        assert!(
+            took < idle + SEND_RETRY + Duration::from_millis(250),
+            "{took:?}"
+        );
+
+        // Room made while it waits: the batch goes.
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Ok(proto::ReplicationBatch::default())).unwrap();
+        let taker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let first = rx.blocking_recv();
+            (first, rx)
+        });
+        let sent = send_within(
+            &tx,
+            proto::ReplicationBatch {
+                primary_seqno: 7,
+                ..Default::default()
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(sent);
+        let (first, mut rx) = taker.join().unwrap();
+        assert!(first.is_some());
+        assert_eq!(rx.blocking_recv().unwrap().unwrap().primary_seqno, 7);
+    }
 
     fn status() -> Status {
         Status {
