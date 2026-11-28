@@ -181,7 +181,7 @@ fn the_pin_is_the_oldest_live_snapshot_and_rises_as_it_drops() {
 #[test]
 fn a_durable_snapshot_below_the_pin_lowers_it_until_dropped() {
     let (vfs, db, t, reader) = open(6932);
-    // A synced commit, then a Buffered one that is visible but not durable.
+    // A synced commit, then one that is visible but not durable.
     let mut wb = WriteBatch::new();
     wb.put(
         t.id,
@@ -193,27 +193,54 @@ fn a_durable_snapshot_below_the_pin_lowers_it_until_dropped() {
     )
     .unwrap();
     db.commit(wb, Some(Durability::Sync)).unwrap();
-    put(&db, &t, b"k", b"b");
+    // A GroupSync commit whose sync is held in flight: applied, so visible, and not durable
+    // (#2271: the Buffered commit this used was durable at its level as soon as it was
+    // written, so the test took its other arm every time and checked nothing).
+    let before = db.snapshot().unwrap().seqno();
+    // Deferred, so the sync is submitted and stays in flight while held; this thread
+    // completes everything else the commit submits.
+    vfs.set_deferred_io(true);
+    vfs.hold_file_syncs(true);
+    let mut wb = WriteBatch::new();
+    wb.put(
+        t.id,
+        t.families[0].id,
+        b"k",
+        b"q",
+        None,
+        ValueRef::Bytes(b"g"),
+    )
+    .unwrap();
+    let held = db.submit(wb, Some(Durability::GroupSync)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while db.snapshot().unwrap().seqno() == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the commit was never applied"
+        );
+        vfs.complete_all_io();
+        std::thread::yield_now();
+    }
     let visible = snap(&vfs, &reader, false);
     let durable = snap(&vfs, &reader, true);
-    if durable.seqno() < visible.seqno() {
-        assert_eq!(
-            pin(&vfs, &db).unwrap().0,
-            durable.seqno(),
-            "a durable snapshot lowers the pin"
-        );
-        vfs.enter_process(READER);
-        drop(durable);
-        assert_eq!(
-            pin(&vfs, &db).unwrap().0,
-            visible.seqno(),
-            "dropping it raises the pin back"
-        );
-    } else {
-        // The Buffered commit was already durable: nothing to lower.
-        vfs.enter_process(READER);
-        drop(durable);
-    }
+    // Look while the sync is held and judge after it is released: a failed assertion under
+    // the hold would unwind into a close that waits on the held sync.
+    let below = durable.seqno();
+    let lowered = pin(&vfs, &db).unwrap().0;
+    vfs.enter_process(READER);
+    drop(durable);
+    let raised = pin(&vfs, &db).unwrap().0;
+    vfs.hold_file_syncs(false);
+    vfs.set_deferred_io(false);
+    vfs.complete_all_io();
+    held.wait().unwrap();
+    assert!(
+        below < visible.seqno(),
+        "the held commit is durable: {below} and {}",
+        visible.seqno()
+    );
+    assert_eq!(lowered, below, "a durable snapshot lowers the pin");
+    assert_eq!(raised, visible.seqno(), "dropping it raises the pin back");
     vfs.enter_process(READER);
     drop(visible);
     assert_eq!(pin(&vfs, &db), None);
