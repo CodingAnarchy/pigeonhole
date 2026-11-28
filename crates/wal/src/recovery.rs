@@ -277,8 +277,8 @@ impl Recovery {
     }
 
     /// [`Recovery::chain`], failing with `unreachable` where the log would end below a
-    /// segment that exists (#2283). A header is written only once its predecessor is synced
-    /// (FORMAT §10.1 rule 1), which makes every header before it in the chain durable, and a
+    /// segment that exists (D337, #2283). A header is written only once its predecessor is
+    /// synced (FORMAT §10.1 rule 1), which makes every header before it in the chain durable, and a
     /// recycled or retained slot's stale header has an epoch below the checkpoint's. So a
     /// valid header above `epoch` that nothing chains to means a segment between was lost,
     /// with synced records in it and after it: ending the log here would drop them. Frames
