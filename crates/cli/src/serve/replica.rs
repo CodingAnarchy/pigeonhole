@@ -59,6 +59,11 @@ pub(crate) const RUN_EVENTS: usize = 256;
 /// #2293 (64 and 1 ms got about half the p99 back).
 const COALESCE_EVENTS: usize = 128;
 
+thread_local! {
+    /// Set on a replica loop's own thread ([`Replica::start`]): its applies run inline.
+    static OWN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// At `replica_acks` 0, the longest a cluster replica copy holds a run for more events (see
 /// [`COALESCE_EVENTS`]): how much staler the copy may be than it would have been.
 const COALESCE_WAIT: Duration = Duration::from_millis(2);
@@ -691,6 +696,10 @@ pub(crate) struct Watched {
     pub runs: Vec<usize>,
     /// Each acknowledgement noted, and the position applied when it was: none may pass it.
     pub acks: Vec<(u64, u64)>,
+    /// Whether each run applied inline, on the loop's own thread ([`Replica::start`]).
+    pub inline: Vec<bool>,
+    /// Set when the loop on its own thread returned.
+    pub ended: bool,
 }
 
 /// The tests' inspection seam: the served database's path for each bootstrap that swapped
@@ -1089,30 +1098,100 @@ impl Replica {
         );
     }
 
-    /// Starts the loop on the current runtime.
+    /// Starts the loop ([`start`](Self::start)).
     pub(crate) fn spawn(self: &Arc<Self>, shared: Arc<Shared>) {
-        let me = Arc::clone(self);
-        let task = tokio::spawn(async move {
+        self.start(move |me| async move {
             let on = On {
                 service: &shared.router.service,
                 idle: shared.limits.stream_idle,
             };
             me.run(&on).await;
         });
-        *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }
 
-    /// Starts the loop on the current runtime for a cluster node's replica copy (D328):
+    /// Starts the loop ([`start`](Self::start)) for a cluster node's replica copy (D328):
     /// `service` is the copy's, and `idle` the node's `--stream-idle-ms`.
     pub(crate) fn spawn_on(self: &Arc<Self>, service: Arc<Service>, idle: Duration) {
-        let me = Arc::clone(self);
-        let task = tokio::spawn(async move {
+        self.start(move |me| async move {
             let on = On {
                 service: &service,
                 idle,
             };
             me.run(&on).await;
         });
+    }
+
+    /// Runs the loop on a thread of its own with a single-threaded runtime, where each
+    /// apply runs inline (D335 item 3 (b)): on the request runtime, an apply's return waited
+    /// about 52 µs for a busy worker to take the loop up again (spawn_blocking's wake),
+    /// once per apply. The thread inherits its creator's CPUs, a runtime thread's, so it
+    /// stays off the shards' cores. A task on the current runtime stands for it: [`stop`]
+    /// awaits that, and that runtime's shutdown, which drops the task, stops the loop as it
+    /// did when the loop was the task (an apply in flight finishes). A thread that can't
+    /// start leaves the loop on the current runtime, applying through its blocking pool.
+    ///
+    /// [`stop`]: Self::stop
+    fn start<F, Fut>(self: &Arc<Self>, run: F)
+    where
+        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        struct StopOnDrop(Arc<Replica>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.stop.send_replace(true);
+            }
+        }
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let me = Arc::clone(self);
+        let run = Arc::new(Mutex::new(Some(run)));
+        let on_thread = Arc::clone(&run);
+        let spawned = std::thread::Builder::new()
+            .name("phdb-serve-replica".into())
+            .spawn(move || {
+                let Some(run) = on_thread
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                else {
+                    return;
+                };
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        OWN_THREAD.set(true);
+                        rt.block_on(run(Arc::clone(&me)));
+                        rt.shutdown_background();
+                        #[cfg(test)]
+                        me.watched(|w| w.ended = true);
+                    }
+                    Err(e) => {
+                        me.status().last_error = format!("starting the replica's runtime: {e}")
+                    }
+                }
+                let _ = done_tx.send(());
+            });
+        let task = match spawned {
+            Ok(_) => {
+                let guard = StopOnDrop(Arc::clone(self));
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let _ = done_rx.await;
+                })
+            }
+            Err(e) => {
+                self.status().last_error = format!("starting the replica's thread: {e}");
+                let me = Arc::clone(self);
+                let run = run.lock().unwrap_or_else(PoisonError::into_inner).take();
+                tokio::spawn(async move {
+                    if let Some(run) = run {
+                        run(me).await;
+                    }
+                })
+            }
+        };
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }
 
@@ -1793,19 +1872,28 @@ impl Replica {
         let seen = events.len();
         let db = db.clone();
         let rearm = self.ranges.pending().then(|| db.clone());
-        tokio::task::spawn_blocking(move || {
+        let apply = move || {
             let token = events.last().map(|e| e.token().clone());
             match token {
                 Some(t) => db.apply_replicated(&events, &t),
                 None => Ok(()),
             }
-        })
-        .await
-        .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
-        .map_err(|e| applying("applying a run", &e))?;
+        };
+        // On the loop's own thread, inline ([`start`](Self::start)).
+        let applied_run = if OWN_THREAD.get() {
+            apply()
+        } else {
+            tokio::task::spawn_blocking(apply)
+                .await
+                .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
+        };
+        applied_run.map_err(|e| applying("applying a run", &e))?;
         self.set_applied(applied);
         #[cfg(test)]
-        self.watched(|w| w.runs.push(seen));
+        self.watched(|w| {
+            w.runs.push(seen);
+            w.inline.push(OWN_THREAD.get());
+        });
         // D331 PR 3: a gate waiting for a row (a target's serving row, a source's moved-away
         // one) looks again once the run that may have brought it is in.
         if let Some(db) = rearm {
