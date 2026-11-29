@@ -2379,6 +2379,36 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
     unwatch(&dirs[0]);
 }
 
+/// D335 item 3 (b): a copy's loop runs on a thread of its own, and the runtime that started
+/// it stands for it: that runtime's shutdown stops the loop, as it did when the loop was its
+/// task. Here the owner goes with the same runtime, so without the stop the loop would retry
+/// it for as long as the process lives.
+#[test]
+fn a_copys_loop_on_its_own_thread_stops_with_the_runtime_that_started_it() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, _ports, _stops, _dbs) = following(&rt);
+    watch(&dirs[0]);
+    let ended = || {
+        crate::serve::replica::WATCHED
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.dir == dirs[0])
+            .is_some_and(|w| w.ended)
+    };
+    assert!(!ended());
+    rt.shutdown_timeout(Duration::from_secs(5));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !ended() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a's copy of p3 still runs its loop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    unwatch(&dirs[0]);
+}
+
 /// Item 3 on #2267: at `replica_acks` 0 a cluster replica copy holds a run that's ready to
 /// apply for more, until it has `COALESCE_EVENTS` events or its first is `COALESCE_WAIT` old,
 /// so a loaded copy makes fewer, larger applies on the shard threads it shares with its
@@ -2447,6 +2477,15 @@ fn a_copy_at_replica_acks_0_holds_a_ready_run_for_more_and_at_1_applies_it_at_on
         )
         .await;
         assert_eq!(runs(), vec![4]);
+        // D335 item 3 (b): on the loop's own thread, inline.
+        let inline = crate::serve::replica::WATCHED
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.dir == dirs[0])
+            .map(|w| w.inline.clone())
+            .unwrap_or_default();
+        assert_eq!(inline, vec![true]);
 
         set_acks(ports[0], "p3", 1).await.unwrap();
         for port in [ports[0], ports[2]] {
