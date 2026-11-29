@@ -909,12 +909,7 @@ fn an_open_past_the_engine_memory_is_refused_and_a_restart_serves_it() {
     drop(node);
     let _ = stop.send(());
     rt.block_on(async {
-        eventually("the node to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err()
-        })
-        .await;
+        stopped(port).await;
     });
     let listener = HeldPort::take(port).listen();
     let (_stop, dbs, _node) = start(listener, vec![("p1", Some(p1)), ("p3", None)], true);
