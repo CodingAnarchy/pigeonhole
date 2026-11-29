@@ -326,6 +326,17 @@ Pigeonhole 1.3.0 grows `phdb serve`'s clusters. Files stay in format 4; read "Up
 ### Security
 - **`Transactions.Outcome` on a spanning transaction answers only its own client** (#2077). While the transaction's session or its record lasts, another token's `Outcome` on its id gets `NotFound`. The home reads nothing further for it and records nothing: before this, it could read the outcome and parts, or make the home record an abort over a live transaction. A client's id dated in the future is `NotFound`, with nothing recorded. Once the record is gone, the decided outcome is read by id alone, as before.
 
+## [1.2.4] - 2026-11-28
+
+One storage fix, for data loss without a crash. Upgrade if you run on macOS or Windows, or on Linux on a filesystem without `fallocate`: two growths of one file could truncate the WAL or the data file. The internal crates move to 3.0.3 (`pigeonhole-io` changed). The file format, the shared-memory layout and the feed token layout are unchanged, so 1.2.x processes work together, and files move freely between them.
+
+### Fixed
+- **A file's growth could truncate data another growth had just added, on macOS, Windows and Linux without `fallocate`** (#2279, backported as #2288). Since 1.0.0, `File::allocate` read the file's length and then set it, so two growths of one file on two threads could set the length back down after the larger one had been written to. Linux with `fallocate` was never affected. Two places in the engine grow a file from two threads:
+  - **The WAL:** a spare-segment preparation could cut off a segment the shard thread had just grown inline and synced. Its acknowledged commits were lost from the log. Recovery from a checkpoint before them ended the log early without an error, and a change feed reading the retained history stopped there for good.
+  - **The data file:** a growth ahead of need could cut the file under an extent that an inline growth had just handed out.
+
+  Now `allocate` never shrinks a file: where the platform must read the length and then set it, a handle orders those steps with its other length changes. The simulator does both in one step.
+
 ## [1.2.3] - 2026-11-15
 
 One cluster fix. Upgrade if you run `phdb serve` nodes in a cluster and close partitions with `phdb cluster close`. Only the public crates move to 1.2.3: the internal crates are unchanged and stay at 3.0.2. The file format, the shared-memory layout and the feed token layout are unchanged, so 1.2.x processes work together, and files move freely between them.
@@ -561,6 +572,17 @@ Pigeonhole 1.2.0 serves a database over the network. Files stay in format 4; rea
 - **An unknown WAL segment feature bit now fails the open** (#1735). A segment header from a newer build that sets a `features` bit this build doesn't know is refused with `UnsupportedFeature`, as `phdb check` already did, so the open no longer skips that segment and its records as a blank slot. No build sets such a bit yet.
 - `shrink` called right after `compact` could leave the file at its pre-compaction length (#1765). The compaction reported itself done while it still pinned the input SSTs it had just retired, so `shrink` could not reclaim them or move the manifest below them. A compaction now releases its inputs before `compact` returns.
 - **With `Options::auto_recover`, `commit_returning_async` reported a failed engine's refusal as its raw error** (#1847). Every other commit form, `commit_if_returning_async` included, reports a commit the failed engine refused before logging anything as `Busy` ("not committed, retry on the recovered one") once the recovery swapped the engine in. `commit_returning_async` returned the engine's own error instead (an I/O error telling the caller to reopen the database, or `Closed`), so a caller couldn't tell whether its increment landed. It now reports it as the other forms do. Present since 1.1.0.
+
+## [1.1.4] - 2026-11-28
+
+One storage fix, for data loss without a crash. Upgrade if you run on macOS or Windows, or on Linux on a filesystem without `fallocate`: two growths of one file could truncate the WAL or the data file. The internal crates move to 2.0.4 (`pigeonhole-io` changed). The file format and the shared-memory layout are unchanged, so a 1.1.4 writer and 1.1.0 to 1.1.3 reader processes work together, and files move freely between 1.1.x releases.
+
+### Fixed
+- **A file's growth could truncate data another growth had just added, on macOS, Windows and Linux without `fallocate`** (#2279, backported as #2289). Since 1.0.0, `File::allocate` read the file's length and then set it, so two growths of one file on two threads could set the length back down after the larger one had been written to. Linux with `fallocate` was never affected. Two places in the engine grow a file from two threads:
+  - **The WAL:** a spare-segment preparation could cut off a segment the shard thread had just grown inline and synced. Its acknowledged commits were lost from the log. Recovery from a checkpoint before them ended the log early without an error, and a change feed reading the retained history stopped there for good.
+  - **The data file:** a growth ahead of need could cut the file under an extent that an inline growth had just handed out.
+
+  Now `allocate` never shrinks a file: where the platform must read the length and then set it, a handle orders those steps with its other length changes. The simulator does both in one step.
 
 ## [1.1.3] - 2026-11-13
 
@@ -1333,10 +1355,12 @@ The first release: the **Phase 1 core engine** of an embedded, single-file, wide
 [1.3.2]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.0...v1.3.0
+[1.2.4]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.1.0...v1.2.0
+[1.1.4]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.1.3...v1.1.4
 [1.1.3]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.1.0...v1.1.1
