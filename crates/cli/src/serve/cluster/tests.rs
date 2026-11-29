@@ -96,6 +96,11 @@ fn serve(
 ) -> tokio::sync::oneshot::Sender<()> {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let app = routes(Arc::clone(node), None, 16 << 20);
+    let connections = crate::serve::listener::Connections::new(64);
+    SERVED.lock().unwrap().push((
+        listener.local_addr().unwrap().port(),
+        Arc::clone(&connections),
+    ));
     rt.spawn(async move {
         listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
@@ -109,7 +114,7 @@ fn serve(
             Duration::from_millis(100),
             None,
             crate::serve::listener::Bounds {
-                connections: crate::serve::listener::Connections::new(64),
+                connections,
                 first_byte: Duration::from_secs(5),
             },
         )
@@ -249,29 +254,19 @@ impl HeldPort {
     }
 }
 
-/// Waits until a stopped node's port refuses connections (#2105): a call before then can
-/// reach the node mid-shutdown and be reset after it was sent (`OutcomeUnknown`, not the
-/// `PartitionUnavailable` a stopped node gets).
+/// Waits until a stopped node can serve nothing more: its port refuses connections, and
+/// every connection it had accepted has ended.
+///
+/// The port (#2105): a call before it refuses can reach the node mid-shutdown and be reset
+/// after it was sent (`OutcomeUnknown`, not the `PartitionUnavailable` a stopped node gets).
+///
+/// The connections (#2278, #2301): a refusing port only shows the listener closed. A
+/// connection a peer already holds (a pooled one, or an idle stream connection kept for
+/// reuse) is served until the node's graceful shutdown reaches it, and `serve` returns
+/// after its grace without ending the tasks it spawned, so in a test, where the runtime
+/// outlives the node, a call on such a connection can still be answered in full.
 async fn stopped(port: u16) {
-    eventually("the node to stop", async || {
-        tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_err()
-    })
-    .await;
-}
-
-/// The connection counts of the nodes [`data_node_served`] started, by port, newest last.
-static SERVED: std::sync::Mutex<Vec<(u16, Arc<crate::serve::listener::Connections>)>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// [`stopped`], and every connection the node had accepted has ended (#2278). A refusing
-/// port only shows the listener closed: a connection a peer already holds (a pooled one, or
-/// an idle stream connection kept for reuse) is served until the node's graceful shutdown
-/// reaches it, so a call on it can still be answered in full. For a node
-/// [`data_node_served`] started.
-async fn stopped_and_closed(port: u16) {
-    stopped(port).await;
+    stopped_listening(port).await;
     let connections = SERVED
         .lock()
         .unwrap()
@@ -279,12 +274,29 @@ async fn stopped_and_closed(port: u16) {
         .rev()
         .find(|(p, _)| *p == port)
         .map(|(_, c)| Arc::clone(c))
-        .expect("a node data_node_served started");
+        .expect("a node this module's `serve` or `data_node_served` started");
     eventually("the node's connections to end", async || {
         connections.open() == 0
     })
     .await;
 }
+
+/// The port half of [`stopped`] alone, for a rig where a connection to the stopped node is
+/// meant to stay open, or can't be ended: say which at the call. A call on a connection a
+/// peer still holds can be answered after this returns (#2278).
+async fn stopped_listening(port: u16) {
+    eventually("the node to stop listening", async || {
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+    })
+    .await;
+}
+
+/// The connection counts of the nodes [`serve`] and [`data_node_served`] started, by port,
+/// newest last: what [`stopped`] waits on.
+static SERVED: std::sync::Mutex<Vec<(u16, Arc<crate::serve::listener::Connections>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Waits for `cond` (a node's state settling after a background push or pull), 5 s at most.
 async fn eventually(what: &str, cond: impl AsyncFnMut() -> bool) {
@@ -1215,12 +1227,7 @@ fn a_forward_from_a_newer_peer_that_cant_give_its_map_writes_nothing() {
     let [a, _, c] = t.ports;
     drop(t.stops.remove(2));
     t.rt.block_on(async {
-        eventually("c to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", c))
-                .await
-                .is_err()
-        })
-        .await;
+        stopped(c).await;
         let caller =
             super::forward::forwarded_caller(&crate::serve::auth::Caller::anonymous()).unwrap();
         let mut req = tonic::Request::new(ForwardRequest {
@@ -3896,12 +3903,7 @@ fn a_partition_that_cant_be_reached_fails_a_fan_out_read_unless_it_may_be_skippe
     // Node b, holding p2 (["g", "m")), stops.
     let _ = stops.remove(1).send(());
     rt.block_on(async {
-        eventually("node b to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", ports[1]))
-                .await
-                .is_err()
-        })
-        .await;
+        stopped(ports[1]).await;
         let scan = |allow_partial| ScanRequest {
             table: "users".into(),
             allow_partial,
@@ -5412,12 +5414,7 @@ fn a_forced_map_replaces_a_writer_thats_down_and_the_old_writer_follows_it() {
     let _ = stops[0].take().unwrap().send(());
     let a_db = dbs[0].take();
     rt.block_on(async {
-        eventually("node a to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", ports[0]))
-                .await
-                .is_err()
-        })
-        .await;
+        stopped(ports[0]).await;
         let e = schema(ports[2])
             .await
             .create_table(create("t1", "p3"))
