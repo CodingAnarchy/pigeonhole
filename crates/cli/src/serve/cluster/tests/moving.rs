@@ -411,7 +411,7 @@ fn a_promote_before_a_moves_commit_point_ends_the_move_in_its_map() {
             .expect("stopped after the stamp");
         assert_eq!(record(b).await.map(|r| r.1), Some(MovePhase::HandingOver));
         within(super::super::promote::promote(
-            &t.args, "p1", "b", false, None,
+            &t.args, "p1", "b", false, false, None,
         ))
         .await
         .unwrap_or_else(|e| panic!("the promote: {}", e.message()));

@@ -7326,6 +7326,86 @@ impl<'de> serde::Deserialize<'de> for ErrorDetail {
         deserializer.deserialize_struct("pigeonhole.v1.ErrorDetail", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for FailoverCoverage {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::Unspecified => "FAILOVER_COVERAGE_UNSPECIFIED",
+            Self::Covered => "FAILOVER_COVERAGE_COVERED",
+            Self::NotCovered => "FAILOVER_COVERAGE_NOT_COVERED",
+            Self::Unknown => "FAILOVER_COVERAGE_UNKNOWN",
+            Self::ForcedLoss => "FAILOVER_COVERAGE_FORCED_LOSS",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for FailoverCoverage {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "FAILOVER_COVERAGE_UNSPECIFIED",
+            "FAILOVER_COVERAGE_COVERED",
+            "FAILOVER_COVERAGE_NOT_COVERED",
+            "FAILOVER_COVERAGE_UNKNOWN",
+            "FAILOVER_COVERAGE_FORCED_LOSS",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl serde::de::Visitor<'_> for GeneratedVisitor {
+            type Value = FailoverCoverage;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "FAILOVER_COVERAGE_UNSPECIFIED" => Ok(FailoverCoverage::Unspecified),
+                    "FAILOVER_COVERAGE_COVERED" => Ok(FailoverCoverage::Covered),
+                    "FAILOVER_COVERAGE_NOT_COVERED" => Ok(FailoverCoverage::NotCovered),
+                    "FAILOVER_COVERAGE_UNKNOWN" => Ok(FailoverCoverage::Unknown),
+                    "FAILOVER_COVERAGE_FORCED_LOSS" => Ok(FailoverCoverage::ForcedLoss),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
 impl serde::Serialize for FailoverEvent {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -7386,6 +7466,15 @@ impl serde::Serialize for FailoverEvent {
             len += 1;
         }
         if self.replayed_through != 0 {
+            len += 1;
+        }
+        if self.replica_acks != 0 {
+            len += 1;
+        }
+        if self.coverage != 0 {
+            len += 1;
+        }
+        if self.lost_from.is_some() {
             len += 1;
         }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.FailoverEvent", len)?;
@@ -7469,6 +7558,17 @@ impl serde::Serialize for FailoverEvent {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("replayed_through", ToString::to_string(&self.replayed_through).as_str())?;
         }
+        if self.replica_acks != 0 {
+            struct_ser.serialize_field("replica_acks", &self.replica_acks)?;
+        }
+        if self.coverage != 0 {
+            let v = FailoverCoverage::try_from(self.coverage)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.coverage)))?;
+            struct_ser.serialize_field("coverage", &v)?;
+        }
+        if let Some(v) = self.lost_from.as_ref() {
+            struct_ser.serialize_field("lost_from", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -7509,6 +7609,11 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
             "fromEpoch",
             "replayed_through",
             "replayedThrough",
+            "replica_acks",
+            "replicaAcks",
+            "coverage",
+            "lost_from",
+            "lostFrom",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -7531,6 +7636,9 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
             FromHistoryEpoch,
             FromEpoch,
             ReplayedThrough,
+            ReplicaAcks,
+            Coverage,
+            LostFrom,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -7570,6 +7678,9 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
                             "fromHistoryEpoch" | "from_history_epoch" => Ok(GeneratedField::FromHistoryEpoch),
                             "fromEpoch" | "from_epoch" => Ok(GeneratedField::FromEpoch),
                             "replayedThrough" | "replayed_through" => Ok(GeneratedField::ReplayedThrough),
+                            "replicaAcks" | "replica_acks" => Ok(GeneratedField::ReplicaAcks),
+                            "coverage" => Ok(GeneratedField::Coverage),
+                            "lostFrom" | "lost_from" => Ok(GeneratedField::LostFrom),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -7607,6 +7718,9 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
                 let mut from_history_epoch__ = None;
                 let mut from_epoch__ = None;
                 let mut replayed_through__ = None;
+                let mut replica_acks__ = None;
+                let mut coverage__ = None;
+                let mut lost_from__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Kind => {
@@ -7737,6 +7851,26 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::ReplicaAcks => {
+                            if replica_acks__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("replicaAcks"));
+                            }
+                            replica_acks__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Coverage => {
+                            if coverage__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("coverage"));
+                            }
+                            coverage__ = Some(map_.next_value::<FailoverCoverage>()? as i32);
+                        }
+                        GeneratedField::LostFrom => {
+                            if lost_from__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("lostFrom"));
+                            }
+                            lost_from__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(FailoverEvent {
@@ -7758,6 +7892,9 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
                     from_history_epoch: from_history_epoch__.unwrap_or_default(),
                     from_epoch: from_epoch__.unwrap_or_default(),
                     replayed_through: replayed_through__.unwrap_or_default(),
+                    replica_acks: replica_acks__.unwrap_or_default(),
+                    coverage: coverage__.unwrap_or_default(),
+                    lost_from: lost_from__,
                 })
             }
         }

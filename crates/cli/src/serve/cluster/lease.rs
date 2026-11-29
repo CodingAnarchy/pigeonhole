@@ -299,6 +299,11 @@ impl Grants {
         self.lease
     }
 
+    /// When this node started, on its lease clock.
+    pub(crate) fn started(&self) -> u64 {
+        self.started
+    }
+
     /// The node's lease clock.
     pub(crate) fn clock(&self) -> &Arc<LeaseClock> {
         &self.clock

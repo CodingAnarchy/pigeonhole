@@ -1039,6 +1039,33 @@ fn validate_failover_fields(map: &ClusterMap) -> Result<(), Refusal> {
                 e.in_doubt_count
             ));
         }
+        // D335 PR 3a: a promote's claim about acknowledged writes is a partition's, made
+        // under `replica_acks`, and names where a loss begins only for a loss.
+        {
+            use crate::serve::proto::FailoverCoverage as C;
+            let claims = e.coverage() != C::Unspecified || e.replica_acks > 0;
+            if claims && e.kind() != K::Partition {
+                return Err(format!(
+                    "a failover event of kind {:?} can't carry replica_acks or a coverage",
+                    e.kind()
+                ));
+            }
+            if e.coverage() != C::Unspecified && e.replica_acks == 0 {
+                return Err(format!(
+                    "a failover event of partition {:?} claims coverage {:?} with replica_acks 0",
+                    e.partition,
+                    e.coverage()
+                ));
+            }
+            if e.lost_from.is_some() && !matches!(e.coverage(), C::NotCovered | C::ForcedLoss) {
+                return Err(format!(
+                    "a failover event of partition {:?} names lost_from with coverage {:?}: \
+                     only NOT_COVERED or FORCED_LOSS loses writes",
+                    e.partition,
+                    e.coverage()
+                ));
+            }
+        }
         match (e.kind(), e.state()) {
             (K::Partition, S::Pending) => {
                 if !pending.insert((e.partition.as_str(), e.to_epoch)) {
@@ -3256,6 +3283,47 @@ mod tests {
         e.in_doubt_count = 1;
         m.failovers.push(e);
         refused(validate(&m, true), "in-doubt xids");
+
+        // D335 PR 3a's coverage fields.
+        use crate::serve::proto::{FailoverCoverage as C, FailoverKind, Position};
+        let with = |f: &dyn Fn(&mut crate::serve::proto::FailoverEvent)| {
+            let mut m = map();
+            let mut e = pending("p3", "a", 2);
+            f(&mut e);
+            m.failovers.push(e);
+            validate(&m, true)
+        };
+        with(&|e| {
+            e.replica_acks = 1;
+            e.set_coverage(C::NotCovered);
+            e.lost_from = Some(Position { seqno: 7, n: 0 });
+        })
+        .unwrap();
+        with(&|e| {
+            e.replica_acks = 1;
+            e.set_coverage(C::Covered);
+        })
+        .unwrap();
+        refused(
+            with(&|e| e.set_coverage(C::Covered)),
+            "claims coverage Covered with replica_acks 0",
+        );
+        refused(
+            with(&|e| {
+                e.replica_acks = 1;
+                e.set_coverage(C::Covered);
+                e.lost_from = Some(Position { seqno: 7, n: 0 });
+            }),
+            "names lost_from",
+        );
+        refused(
+            with(&|e| {
+                e.set_kind(FailoverKind::Writer);
+                e.set_state(crate::serve::proto::FailoverState::Done);
+                e.replica_acks = 1;
+            }),
+            "can't carry replica_acks",
+        );
     }
 
     #[test]
