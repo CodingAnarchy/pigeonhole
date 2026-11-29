@@ -2472,6 +2472,136 @@ fn a_copy_at_replica_acks_0_holds_a_ready_run_for_more_and_at_1_applies_it_at_on
     unwatch(&dirs[0]);
 }
 
+/// Item 3 (f) on #2267: three writes `a`'s copy of p3 heard, held for more at
+/// `replica_acks` 0 under the tests' seam of `most` events and `wait`, with its applies
+/// watched: the copy's applied seqno before them, and the last write's seqno.
+fn three_held(
+    rt: &tokio::runtime::Runtime,
+    dirs: &[PathBuf; 3],
+    ports: &[u16],
+    most: usize,
+    wait: Duration,
+) -> (u64, u64) {
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .push((dirs[0].clone(), most, wait));
+    watch(&dirs[0]);
+    rt.block_on(async {
+        let before = copy_of(ports[0], "p3").await.unwrap().replica_applied_seqno;
+        let mut last = 0;
+        for i in 1..=3 {
+            last = put_in(ports[2], "r", &format!("h{i}")).await;
+        }
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to hear the three writes",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_primary_seqno >= last)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+        (before, last)
+    })
+}
+
+/// The runs the watched copies on the node over `dir` applied, by events each.
+fn runs_of(dir: &Path) -> Vec<usize> {
+    crate::serve::replica::WATCHED
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|w| w.dir == dir)
+        .map(|w| w.runs.clone())
+        .unwrap_or_default()
+}
+
+/// Item 3 (f) on #2267 (feed1248's N3 on #2313): a run held for more applies once its first
+/// event is the wait old, with nothing more arriving.
+#[test]
+fn a_held_run_applies_once_its_first_event_is_the_wait_old() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    let wait = Duration::from_millis(50);
+    let (_, last) = three_held(&rt, &dirs, &ports, 100, wait);
+    rt.block_on(async {
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to apply the three writes",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy.as_ref().is_some_and(|c| {
+                    c.replica_applied_seqno >= last
+                        && c.replica_state() == crate::serve::proto::ReplicaState::Following
+                }) {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+    });
+    // One run of the three: held until its wait, not applied as each arrived.
+    assert_eq!(runs_of(&dirs[0]), vec![3]);
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .retain(|(d, _, _)| *d != dirs[0]);
+    unwatch(&dirs[0]);
+}
+
+/// Item 3 (f) on #2267 (feed1248's S1 on #2313): a run held for more applies when the
+/// owner's stream ends (the fault seam's dropped connection), so a copy whose owner died
+/// or was cut off still has every write it had received, as it did before holding.
+#[test]
+fn a_held_run_applies_when_the_owners_stream_ends() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    let (before, last) = three_held(&rt, &dirs, &ports, 4, Duration::from_secs(60));
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let copy = copy_of(ports[0], "p3").await.unwrap();
+        assert_eq!(copy.replica_applied_seqno, before, "held: {copy:?}");
+        // c's stream to a's copy ends.
+        crate::serve::replica::END_STREAM
+            .lock()
+            .unwrap()
+            .push(dirs[0].clone());
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to apply the three writes it held",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_applied_seqno >= last)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+    });
+    assert_eq!(runs_of(&dirs[0]), vec![3]);
+    crate::serve::replica::END_STREAM
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[0]);
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .retain(|(d, _, _)| *d != dirs[0]);
+    unwatch(&dirs[0]);
+}
+
 /// Starts recording what the replica copies of the node over `dir` apply and acknowledge.
 fn watch(dir: &Path) {
     crate::serve::replica::WATCHED

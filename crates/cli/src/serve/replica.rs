@@ -664,8 +664,16 @@ pub(crate) static FAIL_PROMOTE: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// The tests' seam: a replica copy on the node over one of these directories gathers runs at `replica_acks` 0 with these events and wait in place of
-/// [`COALESCE_EVENTS`] and [`COALESCE_WAIT`].
+/// The tests' fault seam: a replica copy on the node over one of these directories finds
+/// its owner's stream ended while it waits for the next message, as when the owner's
+/// connection drops (the owner died or was cut off). A test rig's stopped node keeps its
+/// served streams open while its process lives, so nothing else ends one there.
+#[cfg(test)]
+pub(crate) static END_STREAM: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The tests' seam: a replica copy on the node over one of these directories gathers runs
+/// at `replica_acks` 0 with these events and wait in place of [`COALESCE_EVENTS`] and
+/// [`COALESCE_WAIT`].
 #[cfg(test)]
 pub(crate) static COALESCE: Mutex<Vec<(PathBuf, usize, Duration)>> = Mutex::new(Vec::new());
 
@@ -1435,7 +1443,7 @@ impl Replica {
                         let waiting = room.is_some();
                         let until = held.as_ref().map_or_else(Instant::now, |h| h.until);
                         tokio::select! {
-                            m = stream.message() => break m,
+                            m = self.message(&mut stream) => break m,
                             () = tokio::time::sleep_until(until.into()), if held.is_some() => {
                                 // Nothing more came in time: the held run applies now.
                                 let Some(h) = held.take() else { continue };
@@ -1472,10 +1480,23 @@ impl Replica {
             };
             let batch = match next {
                 Ok(Some(b)) => b,
-                Ok(None) => {
-                    return Halt::Failed(format!("{} ended the stream", self.primary()));
+                end => {
+                    let halt = match end {
+                        Err(status) => halt_of(&status),
+                        _ => Halt::Failed(format!("{} ended the stream", self.primary())),
+                    };
+                    // A run held for more applies before the stream's end returns, as every
+                    // run it heard did before holding: an owner that died or was fenced
+                    // leaves this copy, promoted say, with every write it had received
+                    // (feed1248's S1 on #2313).
+                    if held.take().is_some() {
+                        if let Err(halt) = self.apply_run(&db, &mut run).await {
+                            return halt;
+                        }
+                        self.ack(&mut acker);
+                    }
+                    return halt;
                 }
-                Err(status) => return halt_of(&status),
             };
             {
                 let mut s = self.status();
@@ -1694,6 +1715,36 @@ impl Replica {
         }
         let (most, wait) = coalesce(&node);
         held_until(run.events.len(), run.since?, Instant::now(), most, wait)
+    }
+
+    /// The owner's next message, or the stream's end. In tests, also its end once the
+    /// copy's node is listed in [`END_STREAM`].
+    async fn message(
+        &self,
+        stream: &mut tonic::Streaming<proto::ReplicationBatch>,
+    ) -> Result<Option<proto::ReplicationBatch>, tonic::Status> {
+        #[cfg(test)]
+        loop {
+            let ended = match &self.upstream {
+                Upstream::Owner { node, .. } => node.upgrade().is_some_and(|n| {
+                    END_STREAM
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter()
+                        .any(|d| n.dir() == d)
+                }),
+                Upstream::Url => false,
+            };
+            if ended {
+                return Ok(None);
+            }
+            tokio::select! {
+                m = stream.message() => return m,
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        #[cfg(not(test))]
+        stream.message().await
     }
 
     /// Records into [`WATCHED`]'s entry for this copy's node, if a test listed it.
