@@ -1056,25 +1056,29 @@ fn the_feed_matches_the_model() {
     // loses no commit on about half the seeds without deferred I/O), so when the seeds asked
     // for don't meet them all, more are run until they do: the test checks them whatever
     // seeds it was given.
+    let mut extra = Vec::new();
     for seed in (1..=32).filter(|s| !seeds.contains(s)) {
         if met.all(deferred) {
             break;
         }
         met.add(run(seed));
+        extra.push(seed);
     }
-    assert!(met.lost > 0, "no power loss undid a commit: {met:?}");
+    // The seeds that ran, to reproduce a failure: those asked for, then the extra ones.
+    let ran = format!("seeds {seeds:?}, then {extra:?} (deferred I/O: {deferred}): {met:?}");
+    assert!(met.lost > 0, "no power loss undid a commit: {ran}");
     assert!(
         met.external[0] > 0 && met.external[1] > 0,
-        "external rounds weren't both committed and aborted: {met:?}"
+        "external rounds weren't both committed and aborted: {ran}"
     );
     if deferred {
         assert!(
             met.window_expiries > 0,
-            "no durable feed expired by a power loss inside the window: {met:?}"
+            "no durable feed expired by a power loss inside the window: {ran}"
         );
         assert!(
             met.window_round_expiries > 0,
-            "no feed expired by a window round's commit: {met:?}"
+            "no feed expired by a window round's commit: {ran}"
         );
     }
 }
