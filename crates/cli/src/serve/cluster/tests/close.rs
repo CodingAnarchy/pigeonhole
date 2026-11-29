@@ -493,8 +493,11 @@ fn a_close_again_after_a_failed_hash_hashes_again() {
             return;
         }
         close(a, "p1").await.unwrap();
+        // The hash's own failure, not any error: Status's read of the unreadable file fills
+        // `error` as soon as the database closed, before the hash has tried the file, and a
+        // hash that started after the mode came back would succeed with no retry (#2306).
         eventually("p1's hash to fail", async || {
-            !local(a, "p1").await.error.is_empty()
+            local(a, "p1").await.error.contains("hash failed")
         })
         .await;
         drop(unreadable);

@@ -1679,6 +1679,16 @@ fn a_restarted_node_grants_nothing_in_its_start_grace_and_a_majority_still_serve
         })
         .await;
         try_put(b, "hank", "1").await.unwrap();
+        // Still inside b's own grace: it serves on a's and c's grants alone. Without this,
+        // a p2 that served only once the grace ended would pass (#2306).
+        let grace = client(b)
+            .await
+            .status(StatusRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .grace_remaining_ms;
+        assert!(grace > 0, "p2 served only after b's own grace: {grace}");
         eventually("b's grace to end", async || {
             client(b)
                 .await
