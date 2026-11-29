@@ -30,6 +30,9 @@ pub mod hooks;
 mod ivf;
 mod layout;
 mod recall;
+#[cfg(feature = "__unstable-tail-replay")]
+#[doc(hidden)]
+pub mod replay;
 mod store;
 mod watch;
 

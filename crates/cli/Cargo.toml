@@ -66,6 +66,11 @@ serve = [
     "pigeonhole/__unstable-txn-prepare",
     # D336: an old owner's tail, replayed into the partition's new owner.
     "pigeonhole/__unstable-tail-replay",
+    # D336 PR 3b: a text index's documents and a memory store's commits, replayed through
+    # their own paths.
+    "pigeonhole-text/__unstable-tail-replay",
+    "pigeonhole-memory/__unstable-tail-replay",
+    "pigeonhole-vector/__unstable-tail-replay",
     # D317 ticket 8a: a node's compaction default from the physical cores this process may
     # run on, counted as the library counts them.
     "dep:pigeonhole-io",
