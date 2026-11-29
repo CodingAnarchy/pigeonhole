@@ -35,6 +35,8 @@ use crate::serve::errors::ApiError;
 use crate::serve::gate::WriteGate;
 use crate::serve::proto::{self, read_tail_event::Event};
 
+mod routed;
+
 /// The marks' family in `__phdb_cluster` (the coordinator, PR 3 numbers).
 pub(crate) const FAMILY: &str = "replay";
 
@@ -233,11 +235,28 @@ fn push_mark(
     put(b, t, &row, b"token", m.seqno, &m.token);
 }
 
-/// The tables an index or a memory store keeps (R1): derived data, refused whole in PR 3a.
+/// [`push_mark`] in a transaction (PR 3b's routed commits).
+fn push_mark_in(tx: &mut pigeonhole::Transaction, t: &pigeonhole::Table, h: u64, m: &Mark) {
+    let row = mark_row(h);
+    for (q, value) in [
+        (&b"seqno"[..], m.seqno.to_string().into_bytes()),
+        (&b"token"[..], m.token.clone()),
+    ] {
+        let stored = [&[0u8][..], &value].concat();
+        tx.push_logged(t, &row, FAMILY, ChangeKind::Put, q, m.seqno, &stored);
+    }
+}
+
+/// The tables an index or a memory store keeps, by what keeps them: their commits are
+/// replayed through their own paths (PR 3b, [`routed`]).
 fn derived_tables(map: &proto::ClusterMap) -> BTreeMap<String, &'static str> {
     let mut out = BTreeMap::new();
     for i in &map.indexes {
-        out.insert(i.name.clone(), "index");
+        let kind = match i.kind {
+            Some(proto::index_placement::Kind::Text(_)) => "text_index",
+            _ => "vector_index",
+        };
+        out.insert(i.name.clone(), kind);
     }
     if let Some(m) = &map.memory {
         for suffix in ["", "_text", "_ivf"] {
@@ -258,8 +277,6 @@ enum Verdict {
     },
     /// Nothing to apply: the mark alone moves.
     Skip(&'static str),
-    /// Refused whole (R1): the mark moves past it, and it's named.
-    Refuse(String),
 }
 
 /// What a tail commit's D329 side comes to (Amendment 5).
@@ -298,27 +315,16 @@ impl Judge<'_> {
         if c.silent {
             return Verdict::Skip("silent");
         }
-        // R1 before anything is kept: the commit is refused whole, never torn.
-        let mut derived: Vec<&str> = c
-            .changes
-            .iter()
-            .filter(|ch| self.derived.contains_key(&ch.table))
-            .map(|ch| ch.table.as_str())
-            .collect();
-        derived.sort_unstable();
-        derived.dedup();
-        if let Some(t) = derived.first() {
-            return Verdict::Refuse(format!(
-                "{}: it writes {}'s table {}; put its rows again through the {} API",
-                self.derived[*t],
-                self.derived[*t].replace('_', " "),
-                derived.join(", "),
-                self.derived[*t].replace('_', " "),
-            ));
-        }
         let mut kept = Vec::new();
         let mut passed = None;
         for (i, ch) in c.changes.iter().enumerate() {
+            // An index's or a store's rows: kept for [`routed`], which decides what each comes
+            // to (an index's own rows are never written raw). They aren't map-made tables,
+            // and their keys aren't the partition's rows.
+            if self.derived.contains_key(&ch.table) {
+                kept.push(i);
+                continue;
+            }
             let why = if ch.table.starts_with("__phdb") {
                 Some("internal")
             } else if c
@@ -606,16 +612,6 @@ impl Node {
             .judge(&c)
         };
         let (kept, passed) = match verdict {
-            Verdict::Refuse(why) => {
-                eprintln!(
-                    "phdb serve: partition {id}'s tail replay refused commit {} (history epoch \
-                     {h}): {why}",
-                    c.seqno
-                );
-                return self
-                    .pass_tail(id, run, cx, mark, next, "refused", Some(why))
-                    .await;
-            }
             // Catalog changes, range drops and feed-silent commits hold no D329 row.
             Verdict::Skip(why @ ("catalog" | "range_drop" | "silent")) => {
                 return self.pass_tail(id, run, cx, mark, next, why, None).await;
@@ -657,11 +653,6 @@ impl Node {
         if let Some(why) = passed {
             run.named(c.seqno, why);
         }
-        if run.dry_run {
-            run.progress().applied += 1;
-            *mark = next;
-            return Ok(());
-        }
         // (b), simp724's and the coordinator's shape: the copy's prepare of the share is
         // dropped first, writing no data, no decision and no feed event; the share then
         // lands below with the mark, in one commit. A crash between the two finds the share
@@ -669,12 +660,53 @@ impl Node {
         // D331's range gate (ICR 0147): a row a move fences, moved away or doesn't serve here
         // yet stops the run before anything is dropped or written; a rerun resumes from the
         // mark.
+        // PR 3b: how the kept changes go in. Only rows written as rows pass the gate: an
+        // index's own rows aren't keyed by the partition's rows, and the store's are placed by
+        // namespace (MemoryPlacement), not by D331's ranges.
+        let sources = routed::text_sources(&map);
+        let plan = routed::plan(
+            &c,
+            &kept,
+            &sources,
+            &routed::store_tables(&map),
+            &routed::vector_indexes(&map),
+        );
+        if plan.routed() && (drop_first || !rows.is_empty() || !xid.is_empty()) {
+            // No transaction path writes an index or a memory store on a branch (D329): a
+            // tail that says otherwise is refused rather than guessed at.
+            let why = "a spanning transaction's share writes a text index or the memory store, \
+                       which no cluster transaction does: put its rows again"
+                .to_owned();
+            return self
+                .pass_tail(id, run, cx, mark, next, "refused", Some(why))
+                .await;
+        }
+        // A dry run of a plain commit counts it applied; a routed one runs its checks
+        // (simp724's S1 on #2294).
+        if run.dry_run && !plan.routed() {
+            if plan.bypass {
+                run.named(c.seqno, "text_bypass");
+            }
+            run.progress().applied += 1;
+            *mark = next;
+            return Ok(());
+        }
         if let Some(ranges) = &*cx.gate.ranges().load() {
             ranges.check_rows(
-                kept.iter()
+                plan.raw
+                    .iter()
+                    .chain(plan.text.iter().map(|(i, _)| i))
                     .map(|&i| (c.changes[i].table.as_str(), &c.changes[i].row[..])),
             )?;
         }
+        if plan.routed() {
+            return self
+                .replay_routed(id, run, cx, mark, next, c, plan, sources, origin, other)
+                .await;
+        }
+        // A commit with a bypass write and nothing index-routed (Amendment 3's T2) is a plain
+        // commit, pushed raw as below: named all the same.
+        let (bypass, seqno) = (plan.bypass, c.seqno);
         if drop_first {
             let (db, x) = (cx.db.clone(), xid.clone());
             let held = cx.gate.enter()?;
@@ -779,6 +811,9 @@ impl Node {
         .await
         .map_err(|e| ApiError::internal(format!("a tail replay's commit: {e}")))??;
         held.committed()?;
+        if bypass {
+            run.named(seqno, "text_bypass");
+        }
         run.progress().applied += 1;
         self.replays.count(id, "applied");
         *mark = next;
@@ -786,6 +821,156 @@ impl Node {
         #[cfg(test)]
         seams::after_apply(&self.dir)?;
         Ok(())
+    }
+
+    /// PR 3b: tail commit `c`, which wrote a text index's documents or the memory store, as
+    /// one transaction ([`routed`]), with the mark (and another history's) and the origin tag
+    /// in it, at `GroupSync`. A skip or a refusal moves the mark alone, as any other.
+    #[allow(clippy::too_many_arguments)]
+    async fn replay_routed(
+        &self,
+        id: &str,
+        run: &Run,
+        cx: &Ctx,
+        mark: &mut Mark,
+        next: Mark,
+        c: proto::TailCommit,
+        plan: routed::Plan,
+        sources: Vec<routed::TextSource>,
+        origin: Origin,
+        other: Option<Mark>,
+    ) -> Result<(), ApiError> {
+        let h = run.from_history_epoch;
+        let other_mark = (origin.history_epoch != h).then(|| Mark {
+            seqno: origin.seqno,
+            token: carried_token(&c, origin.history_epoch)
+                .or_else(|| other.map(|m| m.token))
+                .unwrap_or_default(),
+        });
+        let tag = replay_tag::encode(origin, b"").ok_or_else(|| {
+            ApiError::internal(format!(
+                "tail commit {}'s replay tag passes 255 bytes",
+                c.seqno
+            ))
+        })?;
+        // The text indexes its documents go through, opened on the blocking pool.
+        let mut texts = BTreeMap::new();
+        for &(_, s) in &plan.text {
+            let name = sources[s].index.clone();
+            if texts.contains_key(&name) {
+                continue;
+            }
+            let registry = Arc::clone(&cx.service.part()?.texts);
+            let n = name.clone();
+            let index = tokio::task::spawn_blocking(move || registry.get(&n))
+                .await
+                .map_err(|e| ApiError::internal(format!("open text index {name}: {e}")))??;
+            texts.insert(name, index);
+        }
+        // The vector indexes its client writes go through, likewise.
+        let mut vectors = BTreeMap::new();
+        for w in &plan.vector {
+            if vectors.contains_key(&w.index) {
+                continue;
+            }
+            let registry = Arc::clone(&cx.service.part()?.indexes);
+            let n = w.index.clone();
+            let index = tokio::task::spawn_blocking(move || registry.get(&n))
+                .await
+                .map_err(|e| ApiError::internal(format!("open vector index {}: {e}", w.index)))??;
+            vectors.insert(w.index.clone(), index);
+        }
+        let core = if plan.memory.is_empty() {
+            None
+        } else {
+            Some(cx.service.memory_core().await?)
+        };
+        let seqno = c.seqno;
+        let (db, m, om) = (cx.db.clone(), next.clone(), other_mark);
+        let dry = run.dry_run;
+        // The gate counts a write while it runs, and keeps out nothing but a fence: client
+        // writes aren't serialized behind the attempts, though a fence draining the gate
+        // waits for them (simp724's N2). A dry run writes nothing, so takes no hold.
+        let held = if dry { None } else { Some(cx.gate.enter()?) };
+        let outcome = tokio::task::spawn_blocking(move || -> Result<routed::Outcome, ApiError> {
+            let store = match &core {
+                Some(core) => Some(core.store().map_err(ApiError::from)?),
+                None => None,
+            };
+            let marks = marks_table(&db)?;
+            let routed = routed::Routed {
+                db: &db,
+                changes: &c.changes,
+                plan: &plan,
+                sources: &sources,
+                texts: &texts,
+                vectors: &vectors,
+                store,
+            };
+            if dry {
+                return routed.dry();
+            }
+            routed.commit(|tx, tables| {
+                // cli692's S-a, as the batch path: each map-made table written is still the
+                // one the judge matched by `created`.
+                if !tables.is_empty() {
+                    let now = super::schema::records(&db).map_err(ApiError::internal)?;
+                    for name in tables.keys() {
+                        if c.created.contains_key(name) && now.get(name) != c.created.get(name) {
+                            return Err(ApiError::failed_precondition(format!(
+                                "table {name} here changed while the replay judged its commit \
+                                 (a drop or a make again): the replay stops, and a rerun \
+                                 judges it again"
+                            )));
+                        }
+                    }
+                }
+                push_mark_in(tx, &marks, h, &m);
+                if let Some(om) = &om {
+                    push_mark_in(tx, &marks, origin.history_epoch, om);
+                }
+                tx.tag_xid(&tag);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("a tail replay's commit: {e}")))??;
+        match outcome {
+            routed::Outcome::Applied { superseded, bypass } => {
+                if let Some(held) = held {
+                    held.committed()?;
+                }
+                if superseded > 0 {
+                    run.named(seqno, "superseded");
+                }
+                if bypass {
+                    run.named(seqno, "text_bypass");
+                }
+                run.progress().applied += 1;
+                *mark = next;
+                if dry {
+                    return Ok(());
+                }
+                self.replays.count(id, "applied");
+                run.progress().mark = mark.seqno;
+                #[cfg(test)]
+                seams::after_apply(&self.dir)?;
+                Ok(())
+            }
+            routed::Outcome::Skipped(why) => {
+                drop(held);
+                self.pass_tail(id, run, cx, mark, next, why, None).await
+            }
+            routed::Outcome::Refused(why) => {
+                drop(held);
+                eprintln!(
+                    "phdb serve: partition {id}'s tail replay refused commit {seqno} (history \
+                     epoch {h}): {why}"
+                );
+                self.pass_tail(id, run, cx, mark, next, "refused", Some(why))
+                    .await
+            }
+        }
     }
 
     /// Amendment 5's rules for tail commit `c` of partition `id`, whose tag's xid is `xid`
@@ -1177,7 +1362,7 @@ impl Stream for Remote {
 impl Node {
     /// Partition `partition`'s line in node `id`'s `Status` (this node's own, or a peer's
     /// within the push timeout).
-    async fn row_of(
+    pub(super) async fn row_of(
         &self,
         id: &str,
         partition: &str,

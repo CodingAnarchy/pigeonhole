@@ -424,6 +424,8 @@ struct Rig {
     held: [Option<HeldPort>; 3],
     /// Every node's `--change-feed` (none: partitions it opens keep no feed).
     feed: Option<u64>,
+    /// Every node's `--memory` (none: no store), the map placing its store on p3.
+    memory: Option<fn() -> crate::serve::memslot::Recipe>,
 }
 
 const NODES: [(&str, &str); 3] = [("a", "p1"), ("b", "p2"), ("c", "p3")];
@@ -471,12 +473,34 @@ impl Rig {
     }
 
     fn start_all(tokens: &str, p1: Option<pigeonhole::Options>, feed: Option<u64>) -> Self {
+        Self::start_full(tokens, p1, feed, None)
+    }
+
+    /// [`Rig::start_feed`], every node with `--memory` as `memory` gives it, and the map
+    /// placing the store wholly on p3.
+    fn start_memory(bytes: u64, memory: fn() -> crate::serve::memslot::Recipe) -> Self {
+        Self::start_full("", None, Some(bytes), Some(memory))
+    }
+
+    fn start_full(
+        tokens: &str,
+        p1: Option<pigeonhole::Options>,
+        feed: Option<u64>,
+        memory: Option<fn() -> crate::serve::memslot::Recipe>,
+    ) -> Self {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let ports: [u16; 3] = std::array::from_fn(|i| listeners[i].local_addr().unwrap().port());
-        let map = three_way(&ports);
+        let mut map = three_way(&ports);
+        if let Some(recipe) = memory {
+            map.memory = Some(crate::serve::proto::MemoryPlacement {
+                store: recipe().name,
+                splits: Vec::new(),
+                partitions: vec!["p3".into()],
+            });
+        }
         let dirs = [test_dir(), test_dir(), test_dir()];
         let limits = crate::serve::server_tests::limits();
         let mut stops = Vec::new();
@@ -488,8 +512,19 @@ impl Rig {
                 .take()
                 .filter(|_| p == "p1")
                 .map(|o| test_partition_with(dir, p, o));
-            let (stop, db) =
-                data_node_feed(&rt, dir, id, Some(p), l, tokens, limits, given, false, feed);
+            let (stop, db) = data_node_feed_memory(
+                &rt,
+                dir,
+                id,
+                Some(p),
+                l,
+                tokens,
+                limits,
+                given,
+                false,
+                feed,
+                memory.map(|m| m()),
+            );
             stops.push(Some(stop));
             dbs.push(db);
         }
@@ -502,6 +537,7 @@ impl Rig {
             tokens: tokens.to_owned(),
             held: [None, None, None],
             feed,
+            memory,
         }
     }
 
@@ -521,7 +557,7 @@ impl Rig {
             .take()
             .unwrap_or_else(|| HeldPort::take(self.ports[i]))
             .listen();
-        let (stop, _) = data_node_feed(
+        let (stop, _) = data_node_feed_memory(
             &self.rt,
             &self.dirs[i],
             NODES[i].0,
@@ -532,6 +568,7 @@ impl Rig {
             self.dbs[i].clone(),
             true,
             self.feed,
+            self.memory.map(|m| m()),
         );
         self.stops[i] = Some(stop);
     }

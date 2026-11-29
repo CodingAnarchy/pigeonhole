@@ -45,6 +45,7 @@ pub(crate) mod replay_tag;
 mod restore;
 pub(crate) mod route;
 pub(crate) mod schema;
+mod settle;
 pub(crate) mod spanning;
 pub(crate) mod stamp;
 pub(crate) mod tail_replay;
@@ -458,6 +459,17 @@ impl Node {
             .iter()
             .find(|p| p.id == id)
             .map(|p| p.history_epoch)
+    }
+
+    /// Partition `id`'s `replica_acks` in this node's map, without copying the map: a replica
+    /// copy's follower reads it once a message (item 3 on #2267).
+    pub(crate) fn replica_acks(&self, id: &str) -> Option<u32> {
+        let state = self.state();
+        let (map, _) = state.map.as_ref()?;
+        map.partitions
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.replica_acks)
     }
 
     /// Partition `id`'s owner in this node's map and its address, for a replica copy's

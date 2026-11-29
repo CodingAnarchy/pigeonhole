@@ -673,6 +673,16 @@ impl Index {
         &self.inner.source
     }
 
+    /// The document whose forward row (`F{doc}`) row `row` of the index's table is, if it
+    /// is one (D336 PR 3b, ICR 0147): a replayed tail commit writing it and the document's
+    /// source cell was an indexed write; one writing the source cell alone, a bypass. A
+    /// pure function of the layout. Hidden: not part of the API, outside the semver promise.
+    #[cfg(feature = "__unstable-tail-replay")]
+    #[doc(hidden)]
+    pub fn forward_doc(row: &[u8]) -> Option<&[u8]> {
+        row.strip_prefix(crate::layout::FWD_PREFIX)
+    }
+
     /// Writes `text` as the document `doc`'s source text, and indexes it, inside the
     /// caller's transaction: the source cell, its postings and the statistics commit
     /// together, with the caller's own writes.
@@ -691,6 +701,29 @@ impl Index {
     /// written. It fails with `Busy` while a [`repair`](Self::repair) runs: retry after it
     /// finishes.
     pub fn put_in(&self, txn: &mut Transaction, doc: &[u8], text: &str) -> Result<()> {
+        self.put_source(txn, doc, text, None)
+    }
+
+    /// [`put_in`](Self::put_in) with the source cell written at `ts` (D336 PR 3b, ICR
+    /// 0147): a partition's new owner replays an old owner's `Text.Put` with the source
+    /// cell's timestamp kept, once it found nothing newer there. `F{doc}`, the postings and
+    /// the statistics keep their own stamping. With the text already indexed, only the
+    /// source cell is written. Hidden: not part of the API, outside the semver promise.
+    #[cfg(feature = "__unstable-tail-replay")]
+    #[doc(hidden)]
+    pub fn put_in_at(&self, txn: &mut Transaction, doc: &[u8], text: &str, ts: u64) -> Result<()> {
+        self.put_source(txn, doc, text, Some(ts))
+    }
+
+    /// `put_in`, with the source cell at `ts` if given (always written then, even when the
+    /// index holds the text already).
+    fn put_source(
+        &self,
+        txn: &mut Transaction,
+        doc: &[u8],
+        text: &str,
+        ts: Option<u64>,
+    ) -> Result<()> {
         let packed = self.state_in(txn)?;
         let inn = &*self.inner;
         let w = self.w();
@@ -698,18 +731,24 @@ impl Index {
             .get(&w.src, doc, &inn.source.family, &inn.source.qualifier)?
             .map(|c| c.value() == text.as_bytes());
         let old = self.read_forward(txn, doc)?;
-        if old.present && stored == Some(true) {
+        let same = old.present && stored == Some(true);
+        if same && ts.is_none() {
             return Ok(());
         }
-        let new = self.analyse(text)?;
-        txn.put(
-            &w.src,
-            doc,
-            &inn.source.family,
-            &inn.source.qualifier,
-            text.as_bytes(),
-        );
-        self.apply(txn, doc, &old, &new, Mode::Put, packed)?;
+        // Analysed before anything is written: over `max_terms` writes nothing.
+        let new = if same {
+            None
+        } else {
+            Some(self.analyse(text)?)
+        };
+        let (f, q) = (&inn.source.family, &inn.source.qualifier);
+        match ts {
+            Some(ts) => txn.put_at(&w.src, doc, f, q, ts, text.as_bytes()),
+            None => txn.put(&w.src, doc, f, q, text.as_bytes()),
+        };
+        if let Some(new) = new {
+            self.apply(txn, doc, &old, &new, Mode::Put, packed)?;
+        }
         Ok(())
     }
 
@@ -718,11 +757,43 @@ impl Index {
     /// cell is deleted either way. It fails with `Busy` while a [`repair`](Self::repair) runs:
     /// retry after it finishes.
     pub fn delete_in(&self, txn: &mut Transaction, doc: &[u8]) -> Result<bool> {
+        self.delete_source(txn, doc, None)
+    }
+
+    /// [`delete_in`](Self::delete_in) with the source column deleted at `ts` (D336 PR 3b,
+    /// ICR 0147): a replayed tail delete removes the versions at or below the tail's
+    /// timestamp, as the old owner's did, and keeps any newer one. The index rows go as
+    /// `delete_in`'s do. Hidden: not part of the API, outside the semver promise.
+    #[cfg(feature = "__unstable-tail-replay")]
+    #[doc(hidden)]
+    pub fn delete_in_at(&self, txn: &mut Transaction, doc: &[u8], ts: u64) -> Result<bool> {
+        self.delete_source(txn, doc, Some(ts))
+    }
+
+    /// `delete_in`, with the source column deleted at `ts` if given.
+    fn delete_source(&self, txn: &mut Transaction, doc: &[u8], ts: Option<u64>) -> Result<bool> {
         let packed = self.state_in(txn)?;
         let inn = &*self.inner;
         let w = self.w();
         let old = self.read_forward(txn, doc)?;
-        txn.delete_column(&w.src, doc, &inn.source.family, &inn.source.qualifier);
+        let (f, q) = (&inn.source.family, &inn.source.qualifier);
+        match ts {
+            #[cfg(feature = "__unstable-tail-replay")]
+            Some(ts) => {
+                txn.push_logged(
+                    &w.src,
+                    doc,
+                    f,
+                    pigeonhole::ChangeKind::DeleteColumn,
+                    q,
+                    ts,
+                    &[],
+                );
+            }
+            _ => {
+                txn.delete_column(&w.src, doc, f, q);
+            }
+        }
         if !old.present {
             return Ok(false);
         }

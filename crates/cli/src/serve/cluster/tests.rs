@@ -155,6 +155,8 @@ fn the_map(version: u64, ports: &[u16; 3]) -> ClusterMap {
             .iter()
             .map(|(id, node)| Partition {
                 replica_ack_policy: 0,
+                replicas_leaving: Vec::new(),
+                replica_acks_failover: None,
                 replica_acks: 0,
                 moves_history: Default::default(),
                 pinned: Default::default(),
@@ -1586,10 +1588,43 @@ fn data_node_feed(
     tokio::sync::oneshot::Sender<()>,
     Option<pigeonhole::Pigeonhole>,
 ) {
+    data_node_feed_memory(
+        rt,
+        dir,
+        id,
+        local,
+        listener,
+        tokens,
+        limits,
+        db,
+        restart,
+        change_feed,
+        None,
+    )
+}
+
+/// [`data_node_feed`] with `--memory` as `memory` gives it.
+#[allow(clippy::too_many_arguments)]
+fn data_node_feed_memory(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    id: &str,
+    local: Option<&str>,
+    listener: std::net::TcpListener,
+    tokens: &str,
+    limits: crate::serve::config::Limits,
+    db: Option<pigeonhole::Pigeonhole>,
+    restart: bool,
+    change_feed: Option<u64>,
+    memory: Option<crate::serve::memslot::Recipe>,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    Option<pigeonhole::Pigeonhole>,
+) {
     let locals: Vec<(&str, Option<pigeonhole::Pigeonhole>)> =
         local.map(|p| (p, db)).into_iter().collect();
     let placement = crate::serve::placement::Placement::routes_only(Some(2), Some(2));
-    let (stop, mut dbs, _) = data_node_placed(
+    let (stop, mut dbs, _) = data_node_served(
         rt,
         dir,
         id,
@@ -1601,6 +1636,7 @@ fn data_node_feed(
         placement,
         None,
         change_feed,
+        memory,
     );
     (stop, dbs.pop())
 }
@@ -1813,7 +1849,7 @@ fn data_node_served(
         // D335: its replica acks from the map, as `run` arms them (PR 2b: the kick, and a
         // fallback this node recorded resumed).
         if let (Some(pp), Ok(map)) = (part.part_opt(), node.get_map()) {
-            node.arm_acks(&pp.acks, &map, p, db.visible_seqno());
+            node.arm_acks(&pp.acks, &map, p, &db);
         }
         parts.push((p.to_owned(), part));
         dbs.push(db);
@@ -4902,6 +4938,8 @@ fn split_nodes(
         partitions: (0..n)
             .map(|i| Partition {
                 replica_ack_policy: 0,
+                replicas_leaving: Vec::new(),
+                replica_acks_failover: None,
                 replica_acks: 0,
                 moves_history: Default::default(),
                 pinned: Default::default(),

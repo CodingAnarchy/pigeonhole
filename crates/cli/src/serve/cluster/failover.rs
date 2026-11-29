@@ -296,7 +296,7 @@ pub(crate) fn abandoned_for_owner(
             continue;
         }
         for q in m.partitions.iter_mut().filter(|q| q.id == p.id) {
-            if q.node != e.to && !q.replicas.contains(&e.to) {
+            if q.node != e.to && !super::map::holds_copy(q, &e.to) {
                 q.replicas.push(e.to.clone());
             }
         }
@@ -344,7 +344,7 @@ pub(crate) fn check(
     }
     // A promote left pending has already taken its copy out of the replicas: it's finished
     // from its event (F4), so an empty list doesn't stop it.
-    if p.replicas.is_empty() && !pending {
+    if super::map::failover_replicas(p).next().is_none() && !pending {
         return Check::Blocked("no replicas".to_owned());
     }
     Check::Survey(until.map(|u| u.saturating_sub(lease)))
@@ -458,7 +458,7 @@ pub(crate) fn coverage(
     p: &proto::Partition,
     statuses: &HashMap<String, NodeStatus>,
 ) -> Coverage {
-    if p.replica_acks == 0 {
+    if super::map::failover_acks(p) == 0 {
         return Coverage::Unspecified;
     }
     let state = |id: &str| {
@@ -525,14 +525,14 @@ pub(crate) struct AtM {
     pub(crate) why: String,
 }
 
-/// The replica a covered `p` fails over to (design §8's candidate rule), or why none.
-fn covered_choice(
-    map: &ClusterMap,
-    p: &proto::Partition,
-    statuses: &HashMap<String, NodeStatus>,
-) -> Result<String, String> {
-    let at = candidates(map, p, statuses)?;
-    at.eligible.first().cloned().ok_or(at.why)
+/// Why the candidate rule has too few answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Short {
+    pub(crate) why: String,
+    /// D335 PR 3b: too few of the replicas a failover counts are still in the map to ever
+    /// reach `R − k + 1` (a forced removal kept a node in `replicas_leaving`): the partition
+    /// can't be failed over covered, only by D330's rule, not covered.
+    pub(crate) uncoverable: bool,
 }
 
 /// Design §8's candidate rule (the writer's failover and `promote --old-unreachable`): at
@@ -546,12 +546,25 @@ pub(crate) fn candidates(
     map: &ClusterMap,
     p: &proto::Partition,
     statuses: &HashMap<String, NodeStatus>,
-) -> Result<AtM, String> {
-    let k = p.replica_acks as usize;
-    let need = (p.replicas.len() + 1).saturating_sub(k).max(1);
+) -> Result<AtM, Short> {
+    // D335 PR 3b: the replicas leaving under a two-step change count too, and the
+    // `replica_acks` the change keeps for failover.
+    let k = super::map::failover_acks(p) as usize;
+    let all: Vec<&String> = super::map::failover_replicas(p).collect();
+    let need = (all.len() + 1).saturating_sub(k).max(1);
     let mut counted: Vec<(&String, &LocalPartition, &NodeStatus)> = Vec::new();
     let mut why = Vec::new();
-    for r in &p.replicas {
+    // A leaving node the map dropped (a forced removal) never answers: with too few of the
+    // rest to reach `need`, the partition can't be covered (`Short::uncoverable`).
+    // (A listed replica is always a map node: the map's validation says so.)
+    let removed =
+        |r: &str| p.replicas_leaving.iter().any(|l| l == r) && !map.nodes.iter().any(|n| n.id == r);
+    let gone = all.iter().filter(|r| removed(r)).count();
+    for r in all.iter().copied() {
+        if removed(r) {
+            why.push(format!("{r}: removed from the map"));
+            continue;
+        }
         let Some(st) = statuses.get(r) else {
             why.push(format!("{r}: didn't answer"));
             continue;
@@ -581,14 +594,17 @@ pub(crate) fn candidates(
         counted.push((r, lp, st));
     }
     if counted.len() < need {
-        return Err(format!(
-            "waiting: {} of {} replicas answered in {}'s history, {need} needed (replica_acks \
-             {k}; {})",
-            counted.len(),
-            p.replicas.len(),
-            p.id,
-            why.join("; ")
-        ));
+        return Err(Short {
+            why: format!(
+                "waiting: {} of {} replicas answered in {}'s history, {need} needed \
+                 (replica_acks {k}; {})",
+                counted.len(),
+                all.len(),
+                p.id,
+                why.join("; ")
+            ),
+            uncoverable: all.len() - gone < need,
+        });
     }
     let applied = |lp: &LocalPartition| {
         lp.replica_applied_position
@@ -731,9 +747,24 @@ pub(crate) fn qualify(
     }
     // D335 PR 3a: a covered partition takes the candidate rule. It needs no renewal seen
     // here: freshness isn't what bounds its loss.
-    let coverage = coverage(map, p, statuses);
+    let mut coverage = coverage(map, p, statuses);
     if coverage == Coverage::Covered {
-        return covered_choice(map, p, statuses).map(|to| Choice { to, coverage });
+        match candidates(map, p, statuses) {
+            Ok(at) => {
+                return at
+                    .eligible
+                    .first()
+                    .map(|to| Choice {
+                        to: to.clone(),
+                        coverage,
+                    })
+                    .ok_or(at.why);
+            }
+            // D335 PR 3b: a forced removal left too few replicas ever to answer: not
+            // covered, from where nobody can say, and D330's rule below.
+            Err(short) if short.uncoverable => coverage = Coverage::NotCovered(Pos::default()),
+            Err(short) => return Err(short.why),
+        }
     }
     if coverage == Coverage::Unknown && now < unknown_until {
         return Err(format!(
@@ -760,7 +791,8 @@ pub(crate) fn qualify(
     let since_renewal = millis(now.saturating_sub(renewed));
     let mut best: Option<(u64, String)> = None;
     let mut why = Vec::new();
-    for r in &p.replicas {
+    // D335 PR 3b: a replica leaving under a two-step change still holds its copy.
+    for r in super::map::failover_replicas(p) {
         let Some(st) = statuses.get(r) else {
             why.push(format!("{r}: didn't answer"));
             continue;
@@ -1763,6 +1795,55 @@ mod tests {
             coverage(&map, &k0, &survey(&clear(&["a", "b", "d"]), &[])),
             Coverage::Unspecified
         );
+    }
+
+    /// D335 PR 3b (the coordinator's ruling): a forced removal kept the removed node among
+    /// P's replicas leaving, where it never answers. With enough of the rest to reach
+    /// `R − k + 1` the failover is covered, at M; with too few it can't be, and takes D330's
+    /// rule as not covered rather than wait for a node that's gone.
+    #[test]
+    fn a_forced_removal_of_a_gone_node_fails_over_not_covered_unless_the_rest_reach_m() {
+        use DegradedState::Clear;
+        let (mut map, mut p) = covered_map();
+        p.replicas = vec!["r1".into(), "r2".into()];
+        p.replicas_leaving = vec!["gone".into()];
+        map.partitions = vec![p.clone()];
+        let records = ["a", "b", "d"].map(|id| (id, record(5, Clear, None)));
+        let pick = |p: &proto::Partition, copies: &[(&str, LocalPartition)]| {
+            qualify(
+                &map,
+                p,
+                Some(0),
+                &survey(&records, copies),
+                0,
+                Some(Duration::from_secs(600)),
+                0,
+            )
+        };
+        // Fresh, for D330's rule below.
+        let fresh = |at| {
+            let mut lp = copy(5, at);
+            lp.replica_lag_ms = 0;
+            lp
+        };
+        let both = [
+            ("r1", fresh(Pos::commit(40))),
+            ("r2", fresh(Pos::commit(50))),
+        ];
+        // k = 2, R = 3: R − k + 1 = 2 of the rest answer, so it's covered, at M.
+        let c = pick(&p, &both).unwrap();
+        assert_eq!((c.to.as_str(), c.coverage), ("r2", Coverage::Covered));
+        // One of them silent: still coverable, so it waits.
+        let why = pick(&p, &both[..1]).unwrap_err();
+        assert!(why.contains("gone: removed from the map"), "{why}");
+        assert!(why.starts_with("waiting:"), "{why}");
+        // k = 1: R − k + 1 = 3, more than the two left: not covered, by D330's rule.
+        let mut k1 = p.clone();
+        (k1.replica_acks, k1.replica_acks_failover) = (1, None);
+        let c = pick(&k1, &both).unwrap();
+        assert_eq!(c.to, "r2");
+        assert_eq!(c.coverage, Coverage::NotCovered(Pos::default()));
+        assert_eq!(c.coverage.lost_from(), None, "from where nobody can say");
     }
 
     /// Design §8's candidate rule: `R − k + 1` replicas answer in P's history, and only the

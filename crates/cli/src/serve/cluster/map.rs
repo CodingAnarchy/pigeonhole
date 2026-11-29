@@ -155,6 +155,40 @@ pub(crate) fn validate(map: &ClusterMap, loopback_only: bool) -> Result<(), Refu
                 ));
             }
         }
+        // D335 PR 3b: replicas leaving under a two-step change. Not P's replicas (the owner
+        // no longer counts them) nor its owner, each once; a node the map dropped may stay
+        // listed, as a forced removal leaves it (it never answers a failover's survey).
+        let mut leaving = HashSet::new();
+        for r in &p.replicas_leaving {
+            if replicas.contains(r.as_str()) {
+                return Err(format!(
+                    "partition {:?} lists node {:?} both as a replica and as leaving",
+                    p.id, r
+                ));
+            }
+            if *r == p.node {
+                return Err(format!(
+                    "partition {:?}'s owner, node {:?}, is listed as a replica leaving it",
+                    p.id, r
+                ));
+            }
+            if !leaving.insert(r.as_str()) {
+                return Err(format!(
+                    "partition {:?} lists node {:?} as leaving twice",
+                    p.id, r
+                ));
+            }
+        }
+        if let Some(k) = p.replica_acks_failover
+            && k as usize > p.replicas.len() + p.replicas_leaving.len()
+        {
+            return Err(format!(
+                "partition {:?}'s replica_acks_failover {k} is more than its replicas and those \
+                 leaving, {}",
+                p.id,
+                p.replicas.len() + p.replicas_leaving.len()
+            ));
+        }
         // D335: a write waits for at most every replica.
         if p.replica_acks as usize > p.replicas.len() {
             return Err(format!(
@@ -1872,6 +1906,137 @@ fn loopback(address: &str) -> bool {
     }
 }
 
+/// D335 PR 3b: the replicas a failover of `p` counts: its replicas, then those leaving
+/// under a two-step change.
+pub(crate) fn failover_replicas(p: &super::proto::Partition) -> impl Iterator<Item = &String> {
+    p.replicas.iter().chain(&p.replicas_leaving)
+}
+
+/// D335 PR 3b: whether node `id` holds a replica copy of `p`: one of its replicas, or one
+/// leaving (its copy stays open, and followed, until the writer drops it).
+pub(crate) fn holds_copy(p: &super::proto::Partition, id: &str) -> bool {
+    failover_replicas(p).any(|r| r == id)
+}
+
+/// D335 PR 3b: the `replica_acks` a failover of `p` uses: the old value while a raise
+/// settles (`replica_acks_failover`), else the map's.
+pub(crate) fn failover_acks(p: &super::proto::Partition) -> u32 {
+    p.replica_acks_failover.unwrap_or(p.replica_acks)
+}
+
+/// D335 PR 3b: whether `p` is mid-way through a two-step change, waiting for its owner to
+/// settle before the writer finishes it.
+pub(crate) fn settling(p: &super::proto::Partition) -> bool {
+    !p.replicas_leaving.is_empty() || p.replica_acks_failover.is_some()
+}
+
+/// D335 PR 3b's rule for a change of a partition's replicas or `replica_acks` within one
+/// history and epoch: a failover's set (its replicas and those leaving) may only grow and
+/// its `replica_acks` only fall, at once. Every write the owner acknowledged is then still
+/// on `k` of the replicas a failover counts, so its candidate rule still finds it. A
+/// removal, or a raise, takes two steps: the first keeps the old for failover
+/// (`replicas_leaving`, `replica_acks_failover`) while the owner acknowledges by the new;
+/// the writer takes the second once the owner reports `acks_settled_version` at or past the
+/// map's. A new epoch or history (a promote, a move, a restore) starts the partition's
+/// count over, so it isn't checked. `Err` names each change and its two-step form.
+pub(crate) fn config_transition(current: &ClusterMap, next: &ClusterMap) -> Result<(), String> {
+    let mut why = Vec::new();
+    for p in &next.partitions {
+        let Some(q) = current.partitions.iter().find(|q| q.id == p.id) else {
+            continue;
+        };
+        if (q.epoch, q.history_epoch) != (p.epoch, p.history_epoch) {
+            continue;
+        }
+        // At `replica_acks` 0 a failover claims nothing, so a removal there is safe; a
+        // raise from 0 isn't (the writes answered unacknowledged would be claimed covered).
+        // A promote takes its copy out of the replicas in the map that records it pending:
+        // it already found that copy at M (the candidate rule), so it loses nothing.
+        let promoting = super::promote::pending_promote(next, p).map(|e| e.to.clone());
+        let gone: Vec<&String> = failover_replicas(q)
+            .filter(|r| failover_acks(q) > 0 && !holds_copy(p, r) && promoting.as_ref() != Some(*r))
+            .collect();
+        if !gone.is_empty() {
+            why.push(format!(
+                "partition {}: replica {} would leave at once, which a failover counts \
+                 (replica_acks {}). Remove it in two steps: list it in replicas_leaving instead; \
+                 the map's writer drops it once the owner holds every acknowledged write \
+                 without it",
+                p.id,
+                gone.iter()
+                    .map(|r| r.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                failover_acks(q)
+            ));
+        }
+        if failover_acks(p) > failover_acks(q) {
+            why.push(format!(
+                "partition {}: replica_acks would rise from {} to {} at once. Raise it in two \
+                 steps: set replica_acks_failover to {} with it; the map's writer clears that \
+                 once the owner holds every acknowledged write on {} replicas",
+                p.id,
+                failover_acks(q),
+                failover_acks(p),
+                failover_acks(q),
+                failover_acks(p)
+            ));
+        }
+    }
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}; or pass --force, which makes that first step itself",
+            why.join("; ")
+        ))
+    }
+}
+
+/// D335 PR 3b, a forced map (`set-map --force`): an unsafe change is made the first step of
+/// its two-step form, never applied at once. Each replica dropped from a partition a failover
+/// counts goes into `replicas_leaving`, even one whose node the map drops too (it then never
+/// answers, so a failover is covered only if `R − k + 1` of the rest answer at M), and a
+/// raise keeps the old `replica_acks` in `replica_acks_failover`. The writer takes the
+/// second step once the owner settles. So a forced change never makes a failover claim
+/// `COVERED` falsely. Returns what it kept, for the log.
+pub(crate) fn force_first_step(current: &ClusterMap, next: &mut ClusterMap) -> Vec<String> {
+    let mut kept = Vec::new();
+    let snapshot = next.clone();
+    let next_ref = &snapshot;
+    for p in &mut next.partitions {
+        let Some(q) = current.partitions.iter().find(|q| q.id == p.id) else {
+            continue;
+        };
+        if (q.epoch, q.history_epoch) != (p.epoch, p.history_epoch) {
+            continue;
+        }
+        let promoting = super::promote::pending_promote(next_ref, p).map(|e| e.to.clone());
+        let gone: Vec<String> = failover_replicas(q)
+            .filter(|r| {
+                failover_acks(q) > 0
+                    && !holds_copy(p, r)
+                    && **r != p.node
+                    && promoting.as_ref() != Some(*r)
+            })
+            .cloned()
+            .collect();
+        for r in gone {
+            kept.push(format!("partition {}: replica {r} kept as leaving", p.id));
+            p.replicas_leaving.push(r);
+        }
+        let k = failover_acks(q);
+        if failover_acks(p) > k {
+            kept.push(format!(
+                "partition {}: failover keeps replica_acks {k} until the owner settles",
+                p.id
+            ));
+            p.replica_acks_failover = Some(k);
+        }
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1899,6 +2064,8 @@ mod tests {
         };
         let part = |id: &str, node: &str| Partition {
             replica_ack_policy: 0,
+            replicas_leaving: Vec::new(),
+            replica_acks_failover: None,
             replica_acks: 0,
             moves_history: Default::default(),
             pinned: Default::default(),
@@ -2623,6 +2790,8 @@ mod tests {
         });
         ok.partitions.push(Partition {
             replica_ack_policy: 0,
+            replicas_leaving: Vec::new(),
+            replica_acks_failover: None,
             replica_acks: 0,
             moves_history: Default::default(),
             pinned: Default::default(),
@@ -2734,6 +2903,8 @@ mod tests {
         // A new partition's history starts at its epoch.
         moved.partitions.push(Partition {
             replica_ack_policy: 0,
+            replicas_leaving: Vec::new(),
+            replica_acks_failover: None,
             replica_acks: 0,
             moves_history: Default::default(),
             pinned: Default::default(),
@@ -3460,5 +3631,127 @@ mod tests {
             &map(),
             &node_move(MovePhase::Copying, 2)
         ));
+    }
+}
+
+#[cfg(test)]
+mod two_steps {
+    use super::super::proto::{FailoverEvent, FailoverKind, FailoverState, Partition};
+    use super::*;
+
+    fn with(replicas: &[&str], k: u32) -> ClusterMap {
+        ClusterMap {
+            map_version: 4,
+            partitions: vec![Partition {
+                id: "p1".into(),
+                node: "c".into(),
+                epoch: 2,
+                history_epoch: 1,
+                replicas: replicas.iter().map(|r| (*r).into()).collect(),
+                replica_acks: k,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// D335 PR 3b: adding a replica or lowering k is safe at once; removing one, or raising
+    /// k (from 0 too), is refused, naming its two-step form; the two-step form passes, and a
+    /// new epoch isn't checked.
+    #[test]
+    fn a_removal_or_a_raise_takes_two_steps_and_an_addition_or_a_cut_doesnt() {
+        let now = with(&["a", "b"], 1);
+        assert!(config_transition(&now, &with(&["a", "b", "d"], 1)).is_ok());
+        assert!(config_transition(&now, &with(&["a", "b"], 0)).is_ok());
+        let why = config_transition(&now, &with(&["b"], 1)).unwrap_err();
+        assert!(why.contains("replica a would leave at once"), "{why}");
+        assert!(why.contains("list it in replicas_leaving"), "{why}");
+        assert!(why.contains("--force"), "{why}");
+        let why = config_transition(&now, &with(&["a", "b"], 2)).unwrap_err();
+        assert!(why.contains("set replica_acks_failover to 1"), "{why}");
+        let why = config_transition(&with(&["a"], 0), &with(&["a"], 1)).unwrap_err();
+        assert!(why.contains("from 0 to 1"), "{why}");
+        // At k = 0 a failover claims nothing: a removal is safe.
+        assert!(config_transition(&with(&["a", "b"], 0), &with(&["b"], 0)).is_ok());
+        // The two-step forms.
+        let mut leaving = with(&["b"], 1);
+        leaving.partitions[0].replicas_leaving = vec!["a".into()];
+        assert!(config_transition(&now, &leaving).is_ok());
+        let mut raising = with(&["a", "b"], 2);
+        raising.partitions[0].replica_acks_failover = Some(1);
+        assert!(config_transition(&now, &raising).is_ok());
+        // Ending the first step by hand is refused too: the writer ends it, once settled.
+        assert!(config_transition(&leaving, &with(&["b"], 1)).is_err());
+        assert!(config_transition(&raising, &with(&["a", "b"], 2)).is_err());
+        // A new epoch (a move) starts the count over.
+        let mut moved = with(&["b"], 1);
+        moved.partitions[0].epoch = 3;
+        assert!(config_transition(&now, &moved).is_ok());
+        // A promote takes its copy out in the map that records it pending.
+        let mut promoting = with(&["b"], 1);
+        let mut e = FailoverEvent {
+            partition: "p1".into(),
+            from: "c".into(),
+            to: "a".into(),
+            to_epoch: 3,
+            ..Default::default()
+        };
+        e.set_kind(FailoverKind::Partition);
+        e.set_state(FailoverState::Pending);
+        promoting.failovers.push(e);
+        assert!(config_transition(&now, &promoting).is_ok());
+    }
+
+    /// D335 PR 3b: a forced map's unsafe change is made the first step: each dropped
+    /// replica leaves (a node the map drops too included), and a raise keeps the old k for
+    /// failover.
+    #[test]
+    fn a_forced_unsafe_change_becomes_its_first_step() {
+        let now = with(&["a", "b"], 1);
+        let mut next = with(&["b"], 2);
+        let kept = force_first_step(&now, &mut next);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(next.partitions[0].replicas_leaving, ["a"]);
+        assert_eq!(next.partitions[0].replica_acks_failover, Some(1));
+        assert!(config_transition(&now, &next).is_ok());
+        // A safe change is left as it is.
+        let mut safe = with(&["a", "b", "d"], 1);
+        assert!(force_first_step(&now, &mut safe).is_empty());
+        assert!(safe.partitions[0].replicas_leaving.is_empty());
+    }
+
+    /// The map refuses a leaving replica that is also a replica, P's owner, or listed twice,
+    /// and a failover k above the replicas and those leaving; it keeps one whose node the map
+    /// dropped (a forced removal).
+    #[test]
+    fn replicas_leaving_are_checked_and_may_name_a_dropped_node() {
+        let base = |leaving: &[&str], kf: Option<u32>| {
+            let mut m = ClusterMap {
+                cluster_id: "c1".into(),
+                map_version: 1,
+                nodes: ["a", "b", "c"]
+                    .into_iter()
+                    .map(|id| super::super::proto::Node {
+                        id: id.into(),
+                        address: format!("127.0.0.1:{}", 7000 + id.as_bytes()[0] as u16),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..with(&["b"], 1)
+            };
+            m.partitions[0].replicas_leaving = leaving.iter().map(|r| (*r).into()).collect();
+            m.partitions[0].replica_acks_failover = kf;
+            m
+        };
+        let err = |m: &ClusterMap| validate(m, true).err().unwrap_or_default();
+        assert!(err(&base(&["b"], None)).contains("both as a replica and as leaving"));
+        assert!(err(&base(&["c"], None)).contains("listed as a replica leaving it"));
+        assert!(err(&base(&["a", "a"], None)).contains("as leaving twice"));
+        assert!(err(&base(&["a"], Some(3))).contains("replica_acks_failover 3"));
+        assert!(
+            !err(&base(&["gone"], Some(2))).contains("leaving"),
+            "{}",
+            err(&base(&["gone"], Some(2)))
+        );
     }
 }

@@ -2231,7 +2231,9 @@ fn a_replica_copy_of_an_owner_without_acknowledgements_follows_as_before() {
 
 /// Sets `p`'s `replica_acks` to `k` through the writer at `a` (D335 PR 2), retried while a
 /// node that just started is still taking its peers' maps. `InvalidArgument` is the map's
-/// refusal, answered at once.
+/// refusal, answered at once. A raise is D335 PR 3b's first step: the map keeps the old k
+/// for failover (`replica_acks_failover`) until the writer takes the second, which the
+/// owner's acknowledgements don't wait for (they take the new k at once).
 pub(super) async fn set_acks(a: u16, p: &str, k: u32) -> Result<(), tonic::Status> {
     let mut last = None;
     for _ in 0..100 {
@@ -2244,7 +2246,11 @@ pub(super) async fn set_acks(a: u16, p: &str, k: u32) -> Result<(), tonic::Statu
         let expected = m.map_version;
         m.map_version += 1;
         for q in m.partitions.iter_mut().filter(|q| q.id == p) {
+            let old = crate::serve::cluster::map::failover_acks(q);
             q.replica_acks = k;
+            if k > old {
+                q.replica_acks_failover = Some(old);
+            }
         }
         match client(a)
             .await
@@ -2396,6 +2402,251 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
         .lock()
         .unwrap()
         .retain(|d| *d != dirs[0]);
+    unwatch(&dirs[0]);
+}
+
+/// Item 3 on #2267: at `replica_acks` 0 a cluster replica copy holds a run that's ready to
+/// apply for more, until it has `COALESCE_EVENTS` events or its first is `COALESCE_WAIT` old,
+/// so a loaded copy makes fewer, larger applies on the shard threads it shares with its
+/// node's own partitions. The seam sets a's copy of p3 to 4 events or a minute: three writes
+/// are heard and held, the fourth applies all four as one run. At `replica_acks` 1 a write
+/// waits for the copy's apply, so it isn't held: the next write is acknowledged at once.
+#[test]
+fn a_copy_at_replica_acks_0_holds_a_ready_run_for_more_and_at_1_applies_it_at_once() {
+    use crate::serve::proto::{Durability, ReplicationMode};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    crate::serve::replica::COALESCE.lock().unwrap().push((
+        dirs[0].clone(),
+        4,
+        Duration::from_secs(60),
+    ));
+    watch(&dirs[0]);
+    let runs = || {
+        crate::serve::replica::WATCHED
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.dir == dirs[0])
+            .map(|w| w.runs.clone())
+            .unwrap_or_default()
+    };
+    rt.block_on(async {
+        let before = copy_of(ports[0], "p3").await.unwrap().replica_applied_seqno;
+        let mut last = 0;
+        for i in 1..=3 {
+            last = put_in(ports[2], "r", &format!("h{i}")).await;
+        }
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to hear the three writes",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_primary_seqno >= last)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let copy = copy_of(ports[0], "p3").await.unwrap();
+        assert_eq!(copy.replica_applied_seqno, before, "{copy:?}");
+        assert_eq!(runs(), Vec::<usize>::new());
+        let fourth = put_in(ports[2], "r", "h4").await;
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to apply the four writes",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_applied_seqno >= fourth)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+        assert_eq!(runs(), vec![4]);
+
+        set_acks(ports[0], "p3", 1).await.unwrap();
+        for port in [ports[0], ports[2]] {
+            eventually_why(
+                FOLLOW,
+                "the nodes' maps to set replica_acks 1",
+                async || {
+                    let m = client(port)
+                        .await
+                        .get_map(GetMapRequest {})
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    let k = m
+                        .partitions
+                        .iter()
+                        .find(|p| p.id == "p3")
+                        .map(|p| p.replica_acks);
+                    if k == Some(1) {
+                        return Ok(());
+                    }
+                    Err(format!("{k:?}"))
+                },
+            )
+            .await;
+        }
+        let t = std::time::Instant::now();
+        let c = write_acked(
+            ports[2],
+            "h5",
+            ReplicationMode::Default,
+            Durability::Unspecified,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.replica_acks, 1, "{c:?}");
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_eq!(runs(), vec![4, 1]);
+    });
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .retain(|(d, _, _)| *d != dirs[0]);
+    unwatch(&dirs[0]);
+}
+
+/// Item 3 (f) on #2267: three writes `a`'s copy of p3 heard, held for more at
+/// `replica_acks` 0 under the tests' seam of `most` events and `wait`, with its applies
+/// watched: the copy's applied seqno before them, and the last write's seqno.
+fn three_held(
+    rt: &tokio::runtime::Runtime,
+    dirs: &[PathBuf; 3],
+    ports: &[u16],
+    most: usize,
+    wait: Duration,
+) -> (u64, u64) {
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .push((dirs[0].clone(), most, wait));
+    watch(&dirs[0]);
+    rt.block_on(async {
+        let before = copy_of(ports[0], "p3").await.unwrap().replica_applied_seqno;
+        let mut last = 0;
+        for i in 1..=3 {
+            last = put_in(ports[2], "r", &format!("h{i}")).await;
+        }
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to hear the three writes",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_primary_seqno >= last)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+        (before, last)
+    })
+}
+
+/// The runs the watched copies on the node over `dir` applied, by events each.
+fn runs_of(dir: &Path) -> Vec<usize> {
+    crate::serve::replica::WATCHED
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|w| w.dir == dir)
+        .map(|w| w.runs.clone())
+        .unwrap_or_default()
+}
+
+/// Item 3 (f) on #2267 (feed1248's N3 on #2313): a run held for more applies once its first
+/// event is the wait old, with nothing more arriving.
+#[test]
+fn a_held_run_applies_once_its_first_event_is_the_wait_old() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    let wait = Duration::from_millis(50);
+    let (_, last) = three_held(&rt, &dirs, &ports, 100, wait);
+    rt.block_on(async {
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to apply the three writes",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy.as_ref().is_some_and(|c| {
+                    c.replica_applied_seqno >= last
+                        && c.replica_state() == crate::serve::proto::ReplicaState::Following
+                }) {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+    });
+    // One run of the three: held until its wait, not applied as each arrived.
+    assert_eq!(runs_of(&dirs[0]), vec![3]);
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .retain(|(d, _, _)| *d != dirs[0]);
+    unwatch(&dirs[0]);
+}
+
+/// Item 3 (f) on #2267 (feed1248's S1 on #2313): a run held for more applies when the
+/// owner's stream ends (the fault seam's dropped connection), so a copy whose owner died
+/// or was cut off still has every write it had received, as it did before holding.
+#[test]
+fn a_held_run_applies_when_the_owners_stream_ends() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    let (before, last) = three_held(&rt, &dirs, &ports, 4, Duration::from_secs(60));
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let copy = copy_of(ports[0], "p3").await.unwrap();
+        assert_eq!(copy.replica_applied_seqno, before, "held: {copy:?}");
+        // c's stream to a's copy ends.
+        crate::serve::replica::END_STREAM
+            .lock()
+            .unwrap()
+            .push(dirs[0].clone());
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to apply the three writes it held",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_applied_seqno >= last)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+    });
+    assert_eq!(runs_of(&dirs[0]), vec![3]);
+    crate::serve::replica::END_STREAM
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[0]);
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .retain(|(d, _, _)| *d != dirs[0]);
     unwatch(&dirs[0]);
 }
 
@@ -2710,4 +2961,170 @@ fn a_write_whose_replica_stops_acknowledging_answers_unknown_and_later_ones_are_
         .await;
     });
     hold(false);
+}
+
+/// D335 PR 3b (the coordinator's ruling (A)): with `replica_acks`, removing a replica takes
+/// two steps.
+/// - **Not forced:** `set-map` refuses the removal, naming the two-step form.
+/// - **Forced:** it becomes the first step. a stays in `replicas_leaving`, its copy open,
+///   while b, the only replica the owner counts now, holds its applies, so the owner can't
+///   settle.
+/// - **Released:** b catches up, the owner settles, and the writer drops a, closing its copy.
+#[test]
+fn a_forced_removal_of_a_live_replica_closes_its_copy_only_once_the_owner_settled() {
+    use crate::serve::proto::{Durability, ReplicationMode};
+    struct LetGo(PathBuf);
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            crate::serve::replica::HOLD_APPLIES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|d| *d != self.0);
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Leased nodes, so the map's writer runs its duties each lease round, the second step
+    // among them.
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    let (_stops, ports) = three_leased(&rt, &dirs);
+    let map_now = async |port: u16| {
+        client(port)
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    let leaving = async |port: u16| {
+        map_now(port)
+            .await
+            .partitions
+            .into_iter()
+            .find(|q| q.id == "p3")
+            .unwrap()
+            .replicas_leaving
+    };
+    rt.block_on(async {
+        table_on_p3(ports[0]).await;
+        set_replicas(ports[0], "p3", &["a", "b"]).await;
+        for (i, who) in [(0, "a"), (1, "b")] {
+            eventually_why(
+                FOLLOW,
+                &format!("{who}'s copy of p3 to follow c"),
+                async || {
+                    let lp = copy_of(ports[i], "p3").await;
+                    if lp
+                        .as_ref()
+                        .is_some_and(|lp| lp.replica_state() == ReplicaState::Following)
+                    {
+                        return Ok(());
+                    }
+                    Err(copy_why(lp.as_ref()))
+                },
+            )
+            .await;
+        }
+        // The raise is two steps too: the writer takes the second once c settled.
+        set_acks(ports[0], "p3", 1).await.unwrap();
+        eventually("the writer to finish raising replica_acks", async || {
+            map_now(ports[0])
+                .await
+                .partitions
+                .iter()
+                .any(|q| q.id == "p3" && q.replica_acks_failover.is_none())
+        })
+        .await;
+        // Not forced: refused, naming the two-step form.
+        let mut m = map_now(ports[0]).await;
+        let expected = m.map_version;
+        m.map_version += 1;
+        for q in m.partitions.iter_mut().filter(|q| q.id == "p3") {
+            q.replicas = vec!["b".into()];
+        }
+        let e = client(ports[0])
+            .await
+            .set_map(SetMapRequest {
+                force: false,
+                expected_map_version: expected,
+                map: Some(m.clone()),
+                copies: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code_of(&e), "FailedPrecondition", "{e:?}");
+        assert!(e.message().contains("list it in replicas_leaving"), "{e:?}");
+        // b holds its applies; a write is acknowledged by a.
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .push(dirs[1].clone());
+        let _let_go = LetGo(dirs[1].clone());
+        // c may not hold p3's lease yet on a slow runner (it opened there since its peers
+        // last granted it): the same put again until it does (one row, one value).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let c = loop {
+            match write_acked(
+                ports[2],
+                "k1",
+                ReplicationMode::Default,
+                Durability::Unspecified,
+                None,
+            )
+            .await
+            {
+                Ok(c) => break c,
+                Err(e)
+                    if e.message().contains("has no lease on this node yet")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(c.replica_acks, 1, "{c:?}");
+        // Forced: the first step. a leaves, and its copy stays open while b holds.
+        client(ports[0])
+            .await
+            .set_map(SetMapRequest {
+                force: true,
+                expected_map_version: 0,
+                map: Some(m),
+                copies: Vec::new(),
+            })
+            .await
+            .unwrap();
+        eventually("the owner to take the forced map", async || {
+            leaving(ports[2]).await == ["a"]
+        })
+        .await;
+        // Two lease rounds of the writer's duties: nothing settles while b holds.
+        tokio::time::sleep(2 * TEST_LEASE).await;
+        assert_eq!(
+            leaving(ports[0]).await,
+            ["a"],
+            "dropped before the owner settled"
+        );
+        assert!(
+            copy_of(ports[0], "p3").await.is_some(),
+            "a's copy closed before the owner settled"
+        );
+        let owner = owned_row(ports[2], "p3").await.unwrap();
+        assert!(
+            owner.acks_settled_version < map_now(ports[2]).await.map_version,
+            "{owner:?}"
+        );
+        // Released: b catches up, the owner settles, and the writer takes the second step.
+        drop(_let_go);
+        eventually("the writer to drop a once the owner settled", async || {
+            leaving(ports[0]).await.is_empty() && copy_of(ports[0], "p3").await.is_none()
+        })
+        .await;
+        let m = map_now(ports[0]).await;
+        let q = m.partitions.iter().find(|q| q.id == "p3").unwrap();
+        assert_eq!(
+            (q.replicas.as_slice(), q.replica_acks),
+            (&["b".to_owned()][..], 1)
+        );
+    });
 }

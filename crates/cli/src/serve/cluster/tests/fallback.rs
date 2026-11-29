@@ -160,7 +160,12 @@ async fn set_policy(
         let expected = m.map_version;
         m.map_version += 1;
         for q in m.partitions.iter_mut().filter(|q| q.id == p) {
+            // D335 PR 3b: a raise is its first step, the old k kept for failover.
+            let old = crate::serve::cluster::map::failover_acks(q);
             q.replica_acks = k;
+            if k > old {
+                q.replica_acks_failover = Some(old);
+            }
             q.replica_ack_policy = policy as i32;
         }
         match client(a)
