@@ -304,10 +304,18 @@ pub(crate) enum ClusterCommand {
         /// so.
         #[arg(long)]
         old_unreachable: bool,
+        /// On a partition with `replica_acks` (D335): promote even where that may lose writes
+        /// the owner acknowledged (the copy isn't at the newest acknowledged writes, the
+        /// owner holds transaction shares in doubt, or no majority knows the partition clear
+        /// of a fallback). The report says so.
+        #[arg(long)]
+        allow_loss: bool,
         /// Give up the wait for `--to` to serve the partition once the map gives it to it
         /// after SECS (at least 1), as `move --timeout` does. The error names the node's last
         /// `status` line for the partition. The wait asks the node every 200 ms. Without it,
-        /// the wait goes on as long as it takes, saying every 10 s what it waits for.
+        /// the wait goes on as long as it takes, saying every 10 s what it waits for. On a
+        /// partition with `replica_acks` and an owner you fenced, it also bounds the wait
+        /// for `--to` to apply the owner's acknowledged writes (60 s without it).
         #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
         timeout: Option<u64>,
     },
@@ -698,12 +706,14 @@ pub(crate) fn run(cli: &Cli, cmd: &ClusterCommand) -> Result<Report, Failure> {
             to,
             node,
             old_unreachable,
+            allow_loss,
             timeout,
         } => runtime()?.block_on(super::promote::promote(
             node,
             partition,
             to,
             *old_unreachable,
+            *allow_loss,
             timeout.map(Duration::from_secs),
         )),
     }
