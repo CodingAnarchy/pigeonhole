@@ -4,6 +4,17 @@ All notable changes to Pigeonhole are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-11-28
+
+One storage fix, for data loss without a crash. Upgrade if you run on macOS or Windows, or on Linux on a filesystem without `fallocate`: two growths of one file could truncate the WAL or the data file. The internal crates move to 3.0.3 (`pigeonhole-io` changed). The file format, the shared-memory layout and the feed token layout are unchanged, so 1.2.x processes work together, and files move freely between them.
+
+### Fixed
+- **A file's growth could truncate data another growth had just added, on macOS, Windows and Linux without `fallocate`** (#2279, backported as #2288). Since 1.0.0, `File::allocate` read the file's length and then set it, so two growths of one file on two threads could set the length back down after the larger one had been written to. Linux with `fallocate` was never affected. Two places in the engine grow a file from two threads:
+  - **The WAL:** a spare-segment preparation could cut off a segment the shard thread had just grown inline and synced. Its acknowledged commits were lost from the log. Recovery from a checkpoint before them ended the log early without an error, and a change feed reading the retained history stopped there for good.
+  - **The data file:** a growth ahead of need could cut the file under an extent that an inline growth had just handed out.
+
+  Now `allocate` never shrinks a file: where the platform must read the length and then set it, a handle orders those steps with its other length changes. The simulator does both in one step.
+
 ## [1.2.3] - 2026-11-15
 
 One cluster fix. Upgrade if you run `phdb serve` nodes in a cluster and close partitions with `phdb cluster close`. Only the public crates move to 1.2.3: the internal crates are unchanged and stay at 3.0.2. The file format, the shared-memory layout and the feed token layout are unchanged, so 1.2.x processes work together, and files move freely between them.
@@ -1007,7 +1018,8 @@ The first release: the **Phase 1 core engine** of an embedded, single-file, wide
 - Application-owned mode still runs the default I/O backend's 2-16 I/O threads (Phase 3).
 - `pigeonhole-cli` (`phdb`) is a placeholder until Phase 4.
 
-[Unreleased]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.4...HEAD
+[1.2.4]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.0...v1.2.1
