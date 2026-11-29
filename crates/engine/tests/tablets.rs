@@ -7618,18 +7618,39 @@ fn a_crash_with_two_shares_on_one_row_applies_the_decided_one_and_drops_the_othe
     // `low` logs A's PREPARE and B's own (B's decision waits for `high`'s answer).
     turn(&mut db, low);
     turn(&mut db, low);
+    let mut appended = db.engine.take_appended();
     // `high` decides A and logs its DECISION, and answers B; `low` never runs again.
     let mut decided = false;
     for _ in 0..8 {
         turn(&mut db, high);
-        decided |= db.engine.take_appended().iter().any(|r| {
+        let more = db.engine.take_appended();
+        decided |= more.iter().any(|r| {
             r.kind == pigeonhole_engine::AppendedKind::Commit && usize::from(r.stream) == high
         });
+        appended.extend(more);
         if decided {
             break;
         }
     }
     assert!(decided, "A's DECISION was never logged");
+    // Both shares are in `low`'s log, and neither is decided there: without B's, the
+    // reopen would have nothing to drop.
+    let on_low = |kind| {
+        appended
+            .iter()
+            .filter(|r| r.kind == kind && usize::from(r.stream) == low)
+            .count()
+    };
+    assert_eq!(
+        on_low(pigeonhole_engine::AppendedKind::Prepare),
+        2,
+        "A's PREPARE and B's own: {appended:?}"
+    );
+    assert_eq!(
+        on_low(pigeonhole_engine::AppendedKind::Commit),
+        0,
+        "{appended:?}"
+    );
     vfs.crash(pigeonhole_io::sim::CrashKind::Process);
     drop(db);
 

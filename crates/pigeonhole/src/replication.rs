@@ -1219,6 +1219,21 @@ pub struct CopiedCell {
     pub stored: Vec<u8>,
 }
 
+impl CopiedCell {
+    /// The value written or merged, as the read API types it; `None` for a delete, or for a
+    /// stored form that doesn't decode (D336 PR 3b: a replayed memory's vector, put again
+    /// through its store's IVF index). Not part of the stable API.
+    #[cfg(feature = "__unstable-tail-replay")]
+    pub fn value(&self) -> Option<crate::Value<'_>> {
+        if self.kind.is_delete() {
+            return None;
+        }
+        pigeonhole_format::value::decode_value(&self.stored)
+            .ok()
+            .map(crate::cell::typed_value)
+    }
+}
+
 /// [`Pigeonhole::logged_batch`]'s batch. Errors (a table of another database, a family
 /// the table lacks, a key too large) surface at [`commit`](Self::commit), and the first
 /// one wins. Not part of the stable API.

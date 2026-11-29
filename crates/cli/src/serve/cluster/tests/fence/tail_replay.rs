@@ -100,8 +100,19 @@ fn p3_event(m: &crate::serve::proto::ClusterMap) -> Option<crate::serve::proto::
 /// The rig with `tail_replay` adopted, tables `names` made on p3, and b's copy caught up
 /// with c and then holding its applies: whatever c commits from here is its tail.
 fn tail_rig(names: &[&str]) -> Rig {
+    tail_rig_with(names, async |_| {})
+}
+
+/// [`tail_rig`], running `setup` with a's port once the tables are made, before b's copy
+/// catches up and holds.
+fn tail_rig_with(names: &[&str], setup: impl AsyncFnOnce(u16)) -> Rig {
     // Every node keeps a feed: a promoted copy too, which the crash tests subscribe to.
-    let t = failover_rig_from(Rig::start_feed(16 << 20), true, &["b"]);
+    tail_rig_on(Rig::start_feed(16 << 20), names, setup)
+}
+
+/// [`tail_rig_with`] from the rig `t` as started.
+fn tail_rig_on(t: Rig, names: &[&str], setup: impl AsyncFnOnce(u16)) -> Rig {
+    let t = failover_rig_from(t, true, &["b"]);
     let [a, b, _] = t.ports;
     t.rt.block_on(async {
         eventually("tail_replay to be adopted", async || {
@@ -116,6 +127,10 @@ fn tail_rig(names: &[&str]) -> Rig {
         for name in names {
             create_on_p3(a, name).await;
             last = put_in(a, name, "base", "v0").await;
+        }
+        setup(a).await;
+        if let Some(name) = names.first() {
+            last = put_in(a, name, "synced", "v0").await;
         }
         // Caught up: b's copy has applied the last of them (with the tables' schema before).
         eventually_within(
@@ -192,11 +207,12 @@ fn fail_over_to_b(t: &Rig) -> crate::serve::proto::FailoverEvent {
     e
 }
 
-/// `phdb cluster replay-tail p3` through a, with `dry_run`: the report's summary.
-async fn replay_tail(
-    a: u16,
-    dry_run: bool,
-) -> Result<std::collections::BTreeMap<&'static str, serde_json::Value>, String> {
+/// A replay report's JSON document: its summary's fields, and `replay` (the progress, with
+/// its named `skips`).
+type ReplayReport = std::collections::BTreeMap<String, serde_json::Value>;
+
+/// `phdb cluster replay-tail p3` through a, with `dry_run`: the report.
+async fn replay_tail(a: u16, dry_run: bool) -> Result<ReplayReport, String> {
     let args = super::super::super::cli::NodeArgs {
         own: None,
         node: format!("http://127.0.0.1:{a}"),
@@ -212,13 +228,13 @@ async fn replay_tail(
         Some(Duration::from_secs(20)),
     )
     .await
-    .map(|r| r.summary.into_iter().collect())
+    .map(|r| r.document.into_iter().collect())
     .map_err(|f| format!("{f:?}"))
 }
 
 /// Replays p3's tail through a until the command sets it DONE (c's file may take a moment
 /// to close once c is back): the last report.
-async fn replay_until_done(a: u16) -> std::collections::BTreeMap<&'static str, serde_json::Value> {
+async fn replay_until_done(a: u16) -> ReplayReport {
     let mut last = None;
     for _ in 0..60 {
         match replay_tail(a, false).await {
@@ -786,5 +802,532 @@ fn a_commit_point_whose_branch_owner_cant_be_asked_stops_the_replay_with_its_mar
         let r = replay_until_done(a).await;
         assert_eq!(r["refused"], 0, "{r:?}");
         assert_eq!(get_in(b, "t0", "kx").await.unwrap(), Some(b"vx".to_vec()));
+    });
+}
+
+/// A channel to the node at `port`.
+async fn channel(port: u16) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// A text client of the node at `port`.
+async fn text(
+    port: u16,
+) -> crate::serve::proto::text_client::TextClient<tonic::transport::Channel> {
+    crate::serve::proto::text_client::TextClient::new(channel(port).await)
+}
+
+/// Puts document `id` in index `dt` through `port`, retried while the node reconciles.
+async fn put_doc(port: u16, id: &str, body: &str) {
+    let put = crate::serve::proto::TextPutRequest {
+        index: "dt".into(),
+        id: id.as_bytes().to_vec().into(),
+        text: body.into(),
+    };
+    let mut last = None;
+    for _ in 0..100 {
+        match text(port).await.put(put.clone()).await {
+            Ok(_) => return,
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("put {id}: {last:?}");
+}
+
+/// Deletes document `id` from index `dt` through `port`, retried as [`put_doc`].
+async fn delete_doc(port: u16, id: &str) {
+    let delete = crate::serve::proto::TextDeleteRequest {
+        index: "dt".into(),
+        id: id.as_bytes().to_vec().into(),
+    };
+    let mut last = None;
+    for _ in 0..100 {
+        match text(port).await.delete(delete.clone()).await {
+            Ok(_) => return,
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("delete {id}: {last:?}");
+}
+
+/// The ids index `dt` finds for `query` through `port`, sorted; an error while the index
+/// isn't searchable yet (still filling, or a node reconciling).
+async fn hits(port: u16, query: &str) -> Result<Vec<String>, tonic::Status> {
+    let reply = text(port)
+        .await
+        .search(crate::serve::proto::TextSearchRequest {
+            index: "dt".into(),
+            k: 10,
+            query: Some(crate::serve::proto::text_search_request::Query::Syntax(
+                query.into(),
+            )),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let mut ids: Vec<String> = reply
+        .hits
+        .iter()
+        .map(|h| String::from_utf8(h.id.to_vec()).unwrap())
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// The named reasons in a replay report, in order.
+fn reasons(r: &ReplayReport) -> Vec<String> {
+    r["replay"]["skips"]
+        .as_array()
+        .map(|s| {
+            s.iter()
+                .map(|k| k["reason"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// D336 Amendment 3 §4 (text), simp724's and ai1249's additions: a tail commit to a text
+/// index replays through the index on the new owner, as one transaction, unless the
+/// document's source cell changed there since (T1). A tail put of a document nobody
+/// touched since is searchable for its terms; one rewritten since keeps the new terms
+/// only; one deleted since stays deleted; a tail delete of a document rewritten since
+/// leaves it. A write to the source cell without the index (D309's bypass) replays raw,
+/// unindexed as on the old owner, and is named `text_bypass`.
+#[test]
+fn a_text_tail_replays_through_the_index_unless_the_document_changed_since() {
+    let t = tail_rig_with(&["docs"], async |a| {
+        text(a)
+            .await
+            .create_index(crate::serve::proto::CreateTextIndexRequest {
+                name: "dt".into(),
+                source_table: "docs".into(),
+                source_family: "f".into(),
+                source_qualifier: b"q".to_vec().into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        put_doc(a, "rewritten", "first words").await;
+        put_doc(a, "deleted_since", "zeta words").await;
+        put_doc(a, "tail_deleted", "delta words").await;
+        eventually_within(Duration::from_secs(20), "dt to answer", async || {
+            hits(a, "zeta").await.is_ok_and(|h| h == ["deleted_since"])
+        })
+        .await;
+    });
+    let a = t.ports[0];
+    // c's tail.
+    t.rt.block_on(async {
+        put_doc(a, "fresh", "alpha tailone").await;
+        put_doc(a, "rewritten", "beta tailtwo").await;
+        put_doc(a, "deleted_since", "eta tailthree").await;
+        delete_doc(a, "tail_deleted").await;
+        // The bypass: the source cell written as a plain cell.
+        put_in(a, "docs", "bypassed", "bypassword").await;
+    });
+    fail_over_to_b(&t);
+    t.rt.block_on(async {
+        // The new owner, since the fork.
+        put_doc(a, "rewritten", "gamma newer").await;
+        delete_doc(a, "deleted_since").await;
+        put_doc(a, "tail_deleted", "epsilon back").await;
+        // A dry run runs the checks and writes nothing (simp724's S1 on #2294).
+        let mut dry = None;
+        for _ in 0..60 {
+            match replay_tail(a, true).await {
+                Ok(r) if r["running"] == false && r["note"] == "" => {
+                    dry = Some(r);
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+        let dry = dry.expect("a dry run to finish");
+        assert_eq!(dry["tail_state"], "PENDING", "{dry:?}");
+        let named = reasons(&dry);
+        assert_eq!(
+            named.iter().filter(|n| *n == "superseded").count(),
+            3,
+            "{dry:?}"
+        );
+        assert!(named.iter().any(|n| n == "text_bypass"), "{dry:?}");
+        assert!(
+            hits(a, "tailone").await.unwrap().is_empty(),
+            "a dry run writes nothing"
+        );
+        let r = replay_until_done(a).await;
+        assert_eq!(r["refused"], 0, "{r:?}");
+        let named = reasons(&r);
+        assert_eq!(
+            named.iter().filter(|n| *n == "superseded").count(),
+            3,
+            "{r:?}"
+        );
+        assert_eq!(
+            named.iter().filter(|n| *n == "text_bypass").count(),
+            1,
+            "{r:?}"
+        );
+        let found = async |q: &str| hits(a, q).await.unwrap();
+        assert_eq!(
+            found("tailone").await,
+            ["fresh"],
+            "untouched since: replayed"
+        );
+        assert_eq!(found("alpha").await, ["fresh"]);
+        assert!(found("tailtwo").await.is_empty(), "rewritten since");
+        assert_eq!(found("newer").await, ["rewritten"]);
+        assert!(found("tailthree").await.is_empty(), "deleted since");
+        assert!(found("zeta").await.is_empty(), "deleted since");
+        assert_eq!(found("epsilon").await, ["tail_deleted"], "rewritten since");
+        // Raw, as the old owner wrote it: the cell is there, and the index doesn't have it.
+        assert_eq!(
+            get_in(a, "docs", "bypassed").await.unwrap(),
+            Some(b"bypassword".to_vec())
+        );
+        assert!(found("bypassword").await.is_empty());
+        let checked = text(a)
+            .await
+            .verify(crate::serve::proto::TextIndexRequest { index: "dt".into() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(checked.forward_mismatch, 0, "{checked:?}");
+    });
+}
+
+/// `--memory notes`, no embedder or model: memories are recalled by keyword.
+fn notes() -> crate::serve::memslot::Recipe {
+    crate::serve::memslot::Recipe {
+        name: "notes".into(),
+        embedder: None,
+        create: Arc::new(|_| Ok(pigeonhole_memory::StoreOptions::new())),
+        budget: (1 << 20, 8 << 20),
+        args: crate::args::MemoryArgs::default(),
+    }
+}
+
+/// Remembers `text` in namespace `ns` through `port`, linked to `links`: its id. Retried
+/// while the node reconciles its store.
+async fn remember(port: u16, ns: &str, text: &str, links: &[&[u8]]) -> Vec<u8> {
+    use crate::serve::proto::{LinkType, MemoryLink, NewMemory, RememberRequest, link_type};
+    let request = RememberRequest {
+        namespace: ns.into(),
+        memory: Some(NewMemory {
+            text: text.into(),
+            links: links
+                .iter()
+                .map(|to| MemoryLink {
+                    to: to.to_vec().into(),
+                    link_type: Some(LinkType {
+                        kind: Some(link_type::Kind::Builtin(
+                            crate::serve::proto::BuiltinLink::DerivedFrom as i32,
+                        )),
+                    }),
+                    weight: 1.0,
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut last = None;
+    for _ in 0..100 {
+        let mut client = crate::serve::proto::memory_client::MemoryClient::new(channel(port).await);
+        match client.remember(request.clone()).await {
+            Ok(r) => return r.into_inner().id.to_vec(),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("remember {text}: {last:?}");
+}
+
+/// D336 Amendment 3 §4 (memory), with ai1249's M1–M4: a tail commit to the memory store
+/// replays whole, with its original ids, or is refused and named. A `remember` linked to a
+/// memory untouched since replays, with the link both ways; one linked to a memory written
+/// since (a link to it from a memory made here) is refused (`memory_newer`); one whose text
+/// was remembered here since is refused (`memory_dedup_taken`). The store verifies after.
+#[test]
+fn a_memory_tail_replays_whole_or_is_refused_and_named() {
+    let ids = std::sync::Mutex::new(Vec::new());
+    let t = tail_rig_on(Rig::start_memory(16 << 20, notes), &["t0"], async |a| {
+        let kept = remember(a, "ns", "alpha kept target", &[]).await;
+        let touched = remember(a, "ns", "beta touched target", &[]).await;
+        ids.lock().unwrap().extend([kept, touched]);
+    });
+    let [kept, touched]: [Vec<u8>; 2] = ids.into_inner().unwrap().try_into().unwrap();
+    let a = t.ports[0];
+    // c's tail.
+    let (linked, refused) = t.rt.block_on(async {
+        let linked = remember(a, "ns", "gamma links the kept one", &[&kept]).await;
+        let refused = remember(a, "ns", "delta links the touched one", &[&touched]).await;
+        remember(a, "ns", "epsilon said twice", &[]).await;
+        (linked, refused)
+    });
+    fail_over_to_b(&t);
+    let r = t.rt.block_on(async {
+        // The new owner, since the fork: a link to `touched` writes its row; the same text.
+        remember(a, "ns", "zeta links the touched one too", &[&touched]).await;
+        remember(a, "ns", "epsilon said twice", &[]).await;
+        replay_until_done(a).await
+    });
+    assert_eq!(r["refused"], 2, "{r:?}");
+    let named = reasons(&r);
+    assert!(named.iter().any(|n| n.starts_with("memory_newer")), "{r:?}");
+    assert!(
+        named.iter().any(|n| n.starts_with("memory_dedup_taken")),
+        "{r:?}"
+    );
+    // b's file, read directly once b is stopped.
+    let mut t = t;
+    t.stop(1);
+    // Its partitions close as the stopped server winds down: the file's lock goes then.
+    let path = t.dirs[1].join("p3.phdb");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let db = loop {
+        match pigeonhole::Pigeonhole::open(&path, pigeonhole::Options::default()) {
+            Ok(db) => break db,
+            Err(e) if e.code() == pigeonhole::ErrorCode::WriterLocked => {
+                assert!(std::time::Instant::now() < deadline, "{e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let store = pigeonhole_memory::Store::open_without_embeddings(&db, "notes").unwrap();
+    let id = |b: &[u8]| pigeonhole_memory::MemoryId::from_bytes(b).unwrap();
+    let got = store
+        .get(&id(&linked))
+        .unwrap()
+        .expect("replayed with its id");
+    assert_eq!(got.text, "gamma links the kept one");
+    assert!(got.links.iter().any(|l| l.id == id(&kept)), "{got:?}");
+    let target = store.get(&id(&kept)).unwrap().unwrap();
+    assert!(
+        target.backlinks.iter().any(|l| l.id == id(&linked)),
+        "{target:?}"
+    );
+    assert!(store.get(&id(&refused)).unwrap().is_none(), "refused whole");
+    store.verify().unwrap();
+}
+
+/// A vectors client of the node at `port`.
+async fn vectors(
+    port: u16,
+) -> crate::serve::proto::vectors_client::VectorsClient<tonic::transport::Channel> {
+    crate::serve::proto::vectors_client::VectorsClient::new(channel(port).await)
+}
+
+/// Inserts `id` at `v` into index `vi` through `port`, retried while the node reconciles.
+async fn insert_vector(port: u16, id: &str, v: [f32; 2]) {
+    let insert = crate::serve::proto::VectorInsertRequest {
+        index: "vi".into(),
+        id: id.as_bytes().to_vec().into(),
+        vector: Some(crate::serve::proto::Vector {
+            element: crate::serve::proto::Element::F32 as i32,
+            dim: 2,
+            data: v
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into(),
+        }),
+    };
+    let mut last = None;
+    for _ in 0..100 {
+        match vectors(port).await.insert(insert.clone()).await {
+            Ok(_) => return,
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("insert {id}: {last:?}");
+}
+
+/// The id index `vi` finds nearest `v` through `port`.
+async fn nearest(port: u16, v: [f32; 2]) -> Result<String, tonic::Status> {
+    let hits = vectors(port)
+        .await
+        .search(crate::serve::proto::VectorSearchRequest {
+            index: "vi".into(),
+            query: Some(crate::serve::proto::Vector {
+                element: crate::serve::proto::Element::F32 as i32,
+                dim: 2,
+                data: v
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<u8>>()
+                    .into(),
+            }),
+            k: 1,
+            nprobe: 64,
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .hits;
+    Ok(hits
+        .first()
+        .map(|h| String::from_utf8(h.id.to_vec()).unwrap())
+        .unwrap_or_default())
+}
+
+/// D336 Amendment 3 §4 (vector), with ai1249's V1 and the pairing rule: a tail's client
+/// write of a vector id replays through the index on the new owner. Tail inserts nobody
+/// touched since are found by `nearest`; the tail's rebalances (its lists' splits) are the
+/// index's own and skipped as derived; an id inserted again here since keeps the new
+/// vector, the tail's superseded. The index verifies after.
+#[test]
+fn a_vector_tail_replays_its_client_writes_and_skips_its_rebalances() {
+    let t = tail_rig_with(&["t0"], async |a| {
+        vectors(a)
+            .await
+            .create_index(crate::serve::proto::CreateVectorIndexRequest {
+                name: "vi".into(),
+                spec: Some(crate::serve::proto::VectorSpec {
+                    dim: 2,
+                    element: crate::serve::proto::Element::F32 as i32,
+                    metric: crate::serve::proto::Metric::L2 as i32,
+                }),
+                target_list_len: Some(4),
+                follows: "t0".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        insert_vector(a, "base", [-100.0, -100.0]).await;
+        eventually_within(Duration::from_secs(20), "vi to answer", async || {
+            nearest(a, [-100.0, -100.0])
+                .await
+                .is_ok_and(|id| id == "base")
+        })
+        .await;
+    });
+    let a = t.ports[0];
+    // c's tail: enough inserts to split lists of 4.
+    t.rt.block_on(async {
+        for i in 0..20u32 {
+            insert_vector(a, &format!("t{i}"), [i as f32 * 3.0, 7.0]).await;
+        }
+        insert_vector(a, "again", [50.0, 50.0]).await;
+    });
+    fail_over_to_b(&t);
+    t.rt.block_on(async {
+        // The new owner, since the fork: `again` inserted at another place.
+        insert_vector(a, "again", [-50.0, -50.0]).await;
+        let r = replay_until_done(a).await;
+        assert_eq!(r["refused"], 0, "{r:?}");
+        let named = reasons(&r);
+        assert!(named.iter().any(|n| n == "derived_only"), "{r:?}");
+        assert!(named.iter().any(|n| n == "superseded"), "{r:?}");
+        assert_eq!(nearest(a, [27.0, 7.0]).await.unwrap(), "t9");
+        assert_eq!(nearest(a, [0.0, 7.0]).await.unwrap(), "t0");
+        assert_eq!(nearest(a, [-50.0, -50.0]).await.unwrap(), "again");
+        assert_ne!(nearest(a, [50.0, 50.0]).await.unwrap(), "again");
+        let checked = vectors(a)
+            .await
+            .verify(crate::serve::proto::VectorVerifyRequest { index: "vi".into() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(checked.vectors, 1 + 20 + 1, "{checked:?}");
+    });
+}
+
+/// The id `id` deleted from index `vi` through `port`.
+async fn delete_vector(port: u16, id: &str) {
+    vectors(port)
+        .await
+        .delete(crate::serve::proto::VectorDeleteRequest {
+            index: "vi".into(),
+            id: id.as_bytes().to_vec().into(),
+        })
+        .await
+        .unwrap();
+}
+
+/// ai1249's B1 on #2294, option 1: a replayed vector write's `M{id}` keeps the tail write's
+/// timestamp, so the replay raises the floor above it first. With the old owner's clock an
+/// hour ahead of the new owner's, a client upsert and a client delete through the new owner
+/// after the replay still sort above the replayed mappings: the upserted id is found where
+/// the client put it, the deleted one is gone, and the index verifies.
+#[test]
+fn a_client_vector_write_after_the_replay_sorts_above_it_when_the_old_owners_clock_is_ahead() {
+    let t = tail_rig_with(&["t0"], async |a| {
+        vectors(a)
+            .await
+            .create_index(crate::serve::proto::CreateVectorIndexRequest {
+                name: "vi".into(),
+                spec: Some(crate::serve::proto::VectorSpec {
+                    dim: 2,
+                    element: crate::serve::proto::Element::F32 as i32,
+                    metric: crate::serve::proto::Metric::L2 as i32,
+                }),
+                follows: "t0".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        insert_vector(a, "base", [-100.0, -100.0]).await;
+        eventually_within(Duration::from_secs(20), "vi to answer", async || {
+            nearest(a, [-100.0, -100.0])
+                .await
+                .is_ok_and(|id| id == "base")
+        })
+        .await;
+    });
+    let a = t.ports[0];
+    fail_over_to_b(&t);
+    // c's tail, written an hour ahead of every other clock here: its p3 is closed now, so
+    // its file opens here, its floor goes up an hour, and two inserts land in the tail.
+    {
+        let path = t.dirs[2].join("p3.phdb");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let db = loop {
+            match pigeonhole::Pigeonhole::open(&path, pigeonhole::Options::default()) {
+                Ok(db) => break db,
+                Err(e) if e.code() == pigeonhole::ErrorCode::WriterLocked => {
+                    assert!(std::time::Instant::now() < deadline, "{e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        db.raise_ts_floor(now + 3_600_000_000).unwrap();
+        let vi = pigeonhole_vector::Index::open(&db, "vi").unwrap();
+        vi.insert_f32(b"moved", &[10.0, 10.0]).unwrap();
+        vi.insert_f32(b"gone", &[20.0, 20.0]).unwrap();
+        drop(vi);
+        db.close().unwrap();
+    }
+    t.rt.block_on(async {
+        let r = replay_until_done(a).await;
+        assert_eq!(r["refused"], 0, "{r:?}");
+        assert_eq!(nearest(a, [10.0, 10.0]).await.unwrap(), "moved");
+        assert_eq!(nearest(a, [20.0, 20.0]).await.unwrap(), "gone");
+        // Through a, which forwards to p3's owner b, whose clock is an hour behind the
+        // replayed mappings.
+        insert_vector(a, "moved", [-30.0, -30.0]).await;
+        delete_vector(a, "gone").await;
+        assert_eq!(nearest(a, [-30.0, -30.0]).await.unwrap(), "moved");
+        assert_ne!(nearest(a, [20.0, 20.0]).await.unwrap(), "gone");
+        let checked = vectors(a)
+            .await
+            .verify(crate::serve::proto::VectorVerifyRequest { index: "vi".into() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(checked.vectors, 2, "base and moved: {checked:?}");
     });
 }
