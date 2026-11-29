@@ -237,12 +237,7 @@ fn after_a_restart_partitions_unfence_on_a_peers_map_and_an_operators_fence_stay
     }
     rt.block_on(async {
         for port in ports {
-            eventually("the node to stop", async || {
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_err()
-            })
-            .await;
+            stopped(port).await;
         }
     });
     // Each port held for its node's restart, so a parallel test can't take it meanwhile.
@@ -429,6 +424,8 @@ struct Rig {
     held: [Option<HeldPort>; 3],
     /// Every node's `--change-feed` (none: partitions it opens keep no feed).
     feed: Option<u64>,
+    /// Every node's `--memory` (none: no store), the map placing its store on p3.
+    memory: Option<fn() -> crate::serve::memslot::Recipe>,
 }
 
 const NODES: [(&str, &str); 3] = [("a", "p1"), ("b", "p2"), ("c", "p3")];
@@ -476,12 +473,34 @@ impl Rig {
     }
 
     fn start_all(tokens: &str, p1: Option<pigeonhole::Options>, feed: Option<u64>) -> Self {
+        Self::start_full(tokens, p1, feed, None)
+    }
+
+    /// [`Rig::start_feed`], every node with `--memory` as `memory` gives it, and the map
+    /// placing the store wholly on p3.
+    fn start_memory(bytes: u64, memory: fn() -> crate::serve::memslot::Recipe) -> Self {
+        Self::start_full("", None, Some(bytes), Some(memory))
+    }
+
+    fn start_full(
+        tokens: &str,
+        p1: Option<pigeonhole::Options>,
+        feed: Option<u64>,
+        memory: Option<fn() -> crate::serve::memslot::Recipe>,
+    ) -> Self {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let ports: [u16; 3] = std::array::from_fn(|i| listeners[i].local_addr().unwrap().port());
-        let map = three_way(&ports);
+        let mut map = three_way(&ports);
+        if let Some(recipe) = memory {
+            map.memory = Some(crate::serve::proto::MemoryPlacement {
+                store: recipe().name,
+                splits: Vec::new(),
+                partitions: vec!["p3".into()],
+            });
+        }
         let dirs = [test_dir(), test_dir(), test_dir()];
         let limits = crate::serve::server_tests::limits();
         let mut stops = Vec::new();
@@ -493,8 +512,19 @@ impl Rig {
                 .take()
                 .filter(|_| p == "p1")
                 .map(|o| test_partition_with(dir, p, o));
-            let (stop, db) =
-                data_node_feed(&rt, dir, id, Some(p), l, tokens, limits, given, false, feed);
+            let (stop, db) = data_node_feed_memory(
+                &rt,
+                dir,
+                id,
+                Some(p),
+                l,
+                tokens,
+                limits,
+                given,
+                false,
+                feed,
+                memory.map(|m| m()),
+            );
             stops.push(Some(stop));
             dbs.push(db);
         }
@@ -507,6 +537,7 @@ impl Rig {
             tokens: tokens.to_owned(),
             held: [None, None, None],
             feed,
+            memory,
         }
     }
 
@@ -516,11 +547,7 @@ impl Rig {
             let _ = stop.send(());
         }
         let port = self.ports[i];
-        self.rt.block_on(eventually("the node to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err()
-        }));
+        self.rt.block_on(stopped(port));
         self.held[i] = Some(HeldPort::take(port));
     }
 
@@ -530,7 +557,7 @@ impl Rig {
             .take()
             .unwrap_or_else(|| HeldPort::take(self.ports[i]))
             .listen();
-        let (stop, _) = data_node_feed(
+        let (stop, _) = data_node_feed_memory(
             &self.rt,
             &self.dirs[i],
             NODES[i].0,
@@ -541,6 +568,7 @@ impl Rig {
             self.dbs[i].clone(),
             true,
             self.feed,
+            self.memory.map(|m| m()),
         );
         self.stops[i] = Some(stop);
     }
@@ -951,12 +979,7 @@ fn an_operators_fence_after_a_restart_still_waits_for_the_peers_and_unfence_asks
     }
     rt.block_on(async {
         for port in ports {
-            eventually("the node to stop", async || {
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_err()
-            })
-            .await;
+            stopped(port).await;
         }
     });
     // Each port held for its node's restart, so a parallel test can't take it meanwhile.
@@ -1735,12 +1758,9 @@ fn in_a_two_node_cluster_a_node_stops_serving_within_its_lease_when_the_other_is
     let a = ports[0];
     // a restarts on its directory and database: its p1 waits for both nodes' grants.
     let _ = stops[0].take().unwrap().send(());
-    rt.block_on(eventually("a to stop", async || {
-        tokio::net::TcpStream::connect(("127.0.0.1", a))
-            .await
-            .is_err()
-    }));
-    let l = std::net::TcpListener::bind(("127.0.0.1", a)).unwrap();
+    rt.block_on(stopped(a));
+    // Taken as soon as it's free, so a parallel test's node can't get it first (#2309).
+    let l = HeldPort::take(a).listen();
     let (stop, _) = data_node_full(
         &rt,
         &dirs[0],

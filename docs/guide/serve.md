@@ -1178,7 +1178,17 @@ Any node still takes any call, before, during and after.
 - **Spanning transactions** ([Transactions across partitions](#transactions-across-partitions)) can't wait for replicas yet, whatever the policy. One that writes and touches a partition with `replica_acks` is refused at its `Commit` (`FailedPrecondition`, nothing written, the transaction still open) unless it opts out as above, which commits it without replica acknowledgements (`replica_acks` 0).
   - **A map that reached a partition's node first:** that node also refuses the transaction's prepare there. The transaction is then aborted with `Conflict`, nothing written, and you can retry it.
   - **During a rolling upgrade to 1.4.0:** a node still on the older build doesn't pass the opt-out on to the prepares it sends. So an opted-out spanning commit that such a node drives is refused at a prepare on an upgraded node, wherever that partition has `replica_acks` (`Conflict`, retry-safe). Finish the upgrade, or commit through an upgraded node.
-- **Not yet:** failover choosing only a replica that holds every acknowledged write, and the guarantee across range moves, come with D335's later parts. Until then, `replica_acks` bounds what a failover can lose only as far as the promoted replica is one that acknowledged.
+- **Failover:** a partition with k at 1 or more fails over only to a replica that holds every write its owner answered as acknowledged.
+  - **The rule:** the writer waits until R − k + 1 of the partition's R replicas answer from its current history (it reports "waiting: N of R replicas answered …" until then). It takes the highest position applied among them, and promotes only a replica at that position. A replica there that fails another check keeps the partition down, with the reason. There's no freshness limit (`--cluster-failover-max-lag-ms`) here: the acknowledgements bound the loss, not the lag.
+  - **After an `ASYNC` fallback:** this holds only while a majority of the nodes know the partition clear of a fallback. While a map change of the node set is in progress, it needs such a majority of both the old and the new set.
+    - If any node recorded a fallback, the failover uses the k = 0 rule, and its event records the writes from `degraded_from` as possibly lost (`NOT_COVERED`, `lost_from`).
+    - If no majority answers either way, the writer first waits up to a lease and a heartbeat past the owner's last renewal for more nodes to answer (it reports "waiting: no majority … knows it clear"). It then uses the k = 0 rule and records that it couldn't tell (`UNKNOWN`).
+  - **The event:** each failover event records the partition's `replica_acks`, its `coverage` (`COVERED`, `NOT_COVERED`, `UNKNOWN` or `FORCED_LOSS`) and, for a loss, `lost_from`. `phdb cluster map` shows them.
+- **`phdb cluster promote` with k at 1 or more:**
+  - **An owner you fenced:** the promote refuses while the owner holds an in-doubt share or is in an `ASYNC` fallback. Otherwise it waits for the replica to apply the owner's acknowledged position, up to `--timeout` (60 s without it).
+  - **Any other owner** (unreachable, or not fenced by you): it applies the failover rule above, and refuses unless the replica you named is at the highest position. The refusal names the replica that is.
+  - **`--allow-loss`:** goes ahead where it would refuse. The event records `FORCED_LOSS`: writes the owner acknowledged may be lost. Where the check knew from which position, the event records it in `lost_from`, and in-doubt shares it went past are recorded in `in_doubt_xids`, as a failover records them.
+- **Not yet:** removing a replica or raising k in two steps, and the guarantee across range moves, splits and merges, come with D335's later parts. Until then, such a change can leave a failover choosing a replica that missed acknowledged writes.
 
 #### The old owner
 - **Cut off but alive,** it stops serving P within the lease. No other node serves P until the old owner's grants have run out, and a failover comes a whole A after that, so the two never serve P at once.
@@ -1203,7 +1213,7 @@ Any node still takes any call, before, during and after.
   - While it's PENDING, no map places P on the old node, as owner or replica, and a map that drops the node from the cluster is refused unless it's forced. A forced map that drops it records the tail DISCARDED. The old node also refuses to install anything over its file (a move's or restore's stamp).
 
 #### Replaying an old owner's tail
-**New in 1.4.0 (D336, PR 3a).** `phdb cluster replay-tail P --node <URL>` replays P's PENDING tail into its current owner: each commit the old owner made after the fork point becomes one new commit there, with its cells' timestamps kept, so a newer write to the same cell still wins.
+**New in 1.4.0 (D336, PRs 3a and 3b).** `phdb cluster replay-tail P --node <URL>` replays P's PENDING tail into its current owner: each commit the old owner made after the fork point becomes one new commit there, with its cells' timestamps kept, so a newer write to the same cell still wins.
 1. **Close P on the old node.** Once the old owner holds the newer map it serves nothing for P, but its file stays open, fenced, until closed: `phdb cluster close P --node <old owner>`. A replay before that stops and says so. Don't drop the file: it's the tail.
 2. **Look first:** `phdb cluster replay-tail P --dry-run` judges every commit and reports what it would apply, skip and refuse, and changes nothing.
 3. **Replay:** `phdb cluster replay-tail P`. It waits up to `--timeout` (60 s by default) and reports the owner's progress. The replay goes on past the timeout; run the command again to wait for it. Once the owner reports the whole tail replayed, the command sets the tail DONE through the map's writer, which asks the owner again first. A tail is set DONE only this way: a hand-made map that sets it is refused.
@@ -1213,7 +1223,16 @@ Any node still takes any call, before, during and after.
 
 **What's replayed and what isn't:**
 - **Skipped,** each named in the report: a commit to a table dropped since (in the tail or after the failover: a table dropped and made again is another table), rows P no longer holds after a range move, the old owner's own internal rows, catalog changes (the map's schema already reached the new owner), and a range move's copy and cleanup.
-- **Refused whole** (named, the mark moves past it): a commit that writes a text or vector index's or a memory store's tables. Put those rows again through the index's or the store's API.
+- **Indexes and memory stores (from PR 3b, D336 Amendment 3):** a commit that wrote a text or vector index or the memory store is replayed as one transaction, through the index's or the store's own path, never torn. Its plain changes go in beside, as logged.
+  - **A text document** the old owner indexed is put or deleted through the index, and is searchable once the replay commits. It's skipped as `superseded` when the new owner changed the document's source cell since (a newer version, or a delete). A source cell written around the index (a plain write to the source column) goes in as written, unindexed as it was on the old owner, and is named `text_bypass`. The index's own rows are never copied. The source cell keeps the tail's timestamp and the postings take the replay's, so a search at a snapshot between the two sees the text without its terms.
+  - **A vector** a client inserted, upserted or deleted is written through the index, and found by `nearest` once the replay commits. It's skipped as `superseded` when the new owner wrote or deleted that id since. The index's own work (a list's split or merge, its rebalances) isn't replayed, and a commit with nothing else is skipped as `derived_only`: the new owner's index rebalances by itself. A vector keeps no tail timestamp: it takes the replay's.
+  - **A memory store's commit** is replayed whole, with its ids, or refused whole and named:
+    - `memory_newer`: something it writes or deletes changed on the new owner since, or a memory it deletes was used there since. A recall's use counts don't count as a change for a write.
+    - `memory_dedup_taken`: its text was remembered on the new owner since.
+    - `memory_config`: it changed the store's configuration (its model, forget policy, near-dedup or IVF settings). Make the change again.
+    - The consolidation loop's saved state isn't replayed (`loop_state`): the new owner's loop keeps its own.
+    - Remember a refused memory again through the store's API if you still want it.
+  - **A transaction across partitions** (D329) whose share writes an index or the store is refused: no cluster transaction writes one.
 - **Transactions across partitions** (D329):
   - A partition's share of a transaction is replayed once its home's decision row says COMMITTED (asked read-only: nothing is recorded there). A share the home records aborted is refused as `conflict`.
   - If the home doesn't answer, the replay stops with `in_doubt` and the tail stays PENDING: run `replay-tail` again once it does.

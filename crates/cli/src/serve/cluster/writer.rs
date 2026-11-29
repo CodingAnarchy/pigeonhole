@@ -1479,9 +1479,9 @@ mod model {
                 return;
             }
             let Some((p, renewed, to)) = down.into_iter().find_map(|(p, renewed)| {
-                failover::qualify(&map, &p, renewed, &statuses, now, None)
+                failover::qualify(&map, &p, renewed, &statuses, now, None, 0)
                     .ok()
-                    .map(|to| (p, renewed, to))
+                    .map(|c| (p, renewed, c.to))
             }) else {
                 return;
             };
@@ -1514,6 +1514,7 @@ mod model {
             let how = How::Failover {
                 in_doubt_xids: Vec::new(),
                 in_doubt_count: 0,
+                coverage: crate::serve::cluster::failover::Coverage::Unspecified,
             };
             let out = block_on(promote::run(&ops, &map, &p.id, &to, &how));
             let world = ops.world.into_inner();

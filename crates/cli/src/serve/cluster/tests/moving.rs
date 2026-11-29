@@ -411,7 +411,7 @@ fn a_promote_before_a_moves_commit_point_ends_the_move_in_its_map() {
             .expect("stopped after the stamp");
         assert_eq!(record(b).await.map(|r| r.1), Some(MovePhase::HandingOver));
         within(super::super::promote::promote(
-            &t.args, "p1", "b", false, None,
+            &t.args, "p1", "b", false, false, None,
         ))
         .await
         .unwrap_or_else(|e| panic!("the promote: {}", e.message()));
@@ -1297,15 +1297,16 @@ fn a_feed_on_a_new_owner_not_yet_confirmed_subscribes_and_gets_the_first_write_a
         m.moves.clear();
         m
     });
+    // Each port held for its node's restart, so a parallel test can't take it meanwhile
+    // (#2309).
+    let mut held = Vec::new();
     for i in [0, 1] {
         let _ = t.stops.remove(0);
         let port = t.ports[i];
-        t.rt.block_on(eventually("the node to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err()
-        }));
+        t.rt.block_on(stopped(port));
+        held.push(HeldPort::take(port));
     }
+    let mut held = held.into_iter();
     let mut feed = t.rt.block_on(async {
         client(c)
             .await
@@ -1366,7 +1367,7 @@ fn a_feed_on_a_new_owner_not_yet_confirmed_subscribes_and_gets_the_first_write_a
     });
     // a and b come back, each with the map c alone held.
     for (i, (id, p)) in [(0, ("a", "p1")), (1, ("b", "p2"))] {
-        let l = std::net::TcpListener::bind(("127.0.0.1", t.ports[i])).unwrap();
+        let l = held.next().unwrap().listen();
         let (stop, _) = data_node_full(
             &t.rt,
             &t.dirs[i],
@@ -1432,11 +1433,9 @@ fn a_node_the_newest_map_removed_doesnt_count_toward_its_majority() {
     });
     // b stops; c takes v2 alone.
     let _ = t.stops.remove(1);
-    t.rt.block_on(eventually("b to stop", async || {
-        tokio::net::TcpStream::connect(("127.0.0.1", b))
-            .await
-            .is_err()
-    }));
+    t.rt.block_on(stopped(b));
+    // Held for b's restart, so a parallel test's node can't take it meanwhile (#2309).
+    let held = HeldPort::take(b);
     t.rt.block_on(async {
         client(c)
             .await
@@ -1457,7 +1456,7 @@ fn a_node_the_newest_map_removed_doesnt_count_toward_its_majority() {
             .into_inner();
         assert_eq!(m.map_version, 2, "the round took c's newer map");
     });
-    let l = std::net::TcpListener::bind(("127.0.0.1", b)).unwrap();
+    let l = held.listen();
     let (stop, _) = data_node_full(
         &t.rt,
         &t.dirs[1],

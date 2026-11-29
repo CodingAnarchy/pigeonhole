@@ -480,6 +480,7 @@ fn a_planned_promotion_from_an_owner_fenced_without_its_lease_counts_a_lower_bou
             "p3",
             "a",
             false,
+            false,
             None,
         ))
         .await
@@ -995,6 +996,7 @@ fn a_planned_promotion_makes_the_replica_the_owner() {
             "p3",
             "a",
             false,
+            false,
             None,
         ))
         .await
@@ -1027,6 +1029,7 @@ fn a_planned_promotion_makes_the_replica_the_owner() {
             &args_at(ports[0]),
             "p3",
             "a",
+            false,
             false,
             None,
         ))
@@ -1072,6 +1075,7 @@ fn a_planned_promotion_from_a_fenced_owner_counts_the_loss_exactly() {
             "p3",
             "a",
             false,
+            false,
             None,
         ))
         .await
@@ -1102,6 +1106,7 @@ fn a_promotion_needs_a_replica_and_an_owner_that_stopped_serving() {
             "p3",
             "a",
             false,
+            false,
             None,
         ))
         .await
@@ -1119,6 +1124,7 @@ fn a_promotion_needs_a_replica_and_an_owner_that_stopped_serving() {
             "p3",
             "b",
             true,
+            false,
             None,
         ))
         .await
@@ -1144,6 +1150,7 @@ fn a_promotion_needs_a_replica_and_an_owner_that_stopped_serving() {
             &args_at(ports[0]),
             "p3",
             "b",
+            false,
             false,
             None,
         ))
@@ -1173,7 +1180,10 @@ fn a_promotion_with_the_owner_unreachable_reports_the_loss_as_unknown() {
         .await;
     });
     let _ = stops.remove(2).send(());
-    rt.block_on(stopped(ports[2]));
+    // Only the port: a's follower holds a `Follow` stream on c, which this rig's stop
+    // doesn't end (the nodes share the test's runtime, and a server's stop leaves a
+    // connection with a stream open), so c's connections never all end (#2308).
+    rt.block_on(stopped_listening(ports[2]));
     // A stopped process renews nothing. This rig's node c keeps its lease task while the
     // process lives, so its outbound calls are cut as well: the promote waits out the
     // others' grants to it, which a renewing owner would keep live (#2152).
@@ -1191,6 +1201,7 @@ fn a_promotion_with_the_owner_unreachable_reports_the_loss_as_unknown() {
             "p3",
             "a",
             true,
+            false,
             None,
         ))
         .await
@@ -1263,7 +1274,7 @@ fn a_promotion_stopped_after_its_stamp_finishes_when_run_again() {
             .unwrap()
             .push(args.node.clone());
         let e = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .err()
@@ -1277,7 +1288,7 @@ fn a_promotion_stopped_after_its_stamp_finishes_when_run_again() {
         assert_eq!((node.as_str(), epoch), ("c", 1), "the map didn't move");
         assert!(replicas.is_empty(), "{replicas:?}");
         let r = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .unwrap();
@@ -1312,7 +1323,7 @@ fn a_promotion_stopped_between_its_promote_and_its_identity_finishes_when_run_ag
             .unwrap()
             .push(dirs[0].clone());
         let e = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .err()
@@ -1331,7 +1342,7 @@ fn a_promotion_stopped_between_its_promote_and_its_identity_finishes_when_run_ag
         let aside = intent.with_extension("aside");
         std::fs::rename(&intent, &aside).unwrap();
         let e = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .err()
@@ -1339,7 +1350,7 @@ fn a_promotion_stopped_between_its_promote_and_its_identity_finishes_when_run_ag
         assert!(e.message().contains("already a primary"), "{}", e.message());
         std::fs::rename(&aside, &intent).unwrap();
         let r = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .unwrap();
@@ -1373,7 +1384,7 @@ fn a_promotion_doesnt_overwrite_a_map_changed_since_its_stamp() {
             .unwrap()
             .push(args.node.clone());
         let e = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .err()
@@ -1385,7 +1396,7 @@ fn a_promotion_doesnt_overwrite_a_map_changed_since_its_stamp() {
         );
         set_replicas(ports[0], "p3", &["a"]).await;
         let e = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .err()
@@ -1419,7 +1430,7 @@ fn a_promotion_rerun_refuses_once_the_map_moved_past_its_stamp() {
             .unwrap()
             .push(args.node.clone());
         let e = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .err()
@@ -1456,7 +1467,7 @@ fn a_promotion_rerun_refuses_once_the_map_moved_past_its_stamp() {
         })
         .await;
         let e = within(super::super::promote::promote(
-            &args, "p3", "a", false, None,
+            &args, "p3", "a", false, false, None,
         ))
         .await
         .err()
@@ -1501,6 +1512,7 @@ fn a_promotion_returns_once_the_new_owner_serves() {
             "p3",
             "a",
             false,
+            false,
             None,
         ))
         .await
@@ -1539,6 +1551,7 @@ fn a_promotion_gives_up_waiting_at_its_timeout() {
             &args_at(ports[0]),
             "p3",
             "a",
+            false,
             false,
             Some(Duration::from_secs(1)),
         ))
@@ -1645,7 +1658,10 @@ fn bounded_reads_answer_from_the_replica_while_the_owner_is_down() {
             .is_ok_and(|(_, by, _)| by.as_deref() == Some("replica"))
     }));
     let _ = stops.remove(2).send(());
-    rt.block_on(stopped(ports[2]));
+    // Only the port: a's follower holds a `Follow` stream on c, which this rig's stop
+    // doesn't end (the nodes share the test's runtime, and a server's stop leaves a
+    // connection with a stream open), so c's connections never all end (#2308).
+    rt.block_on(stopped_listening(ports[2]));
     rt.block_on(async {
         let multi_get = |bound: bool| {
             let mut req = tonic::Request::new(crate::serve::proto::MultiGetRequest {
