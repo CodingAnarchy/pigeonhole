@@ -1514,6 +1514,7 @@ mod model {
             let how = How::Failover {
                 in_doubt_xids: Vec::new(),
                 in_doubt_count: 0,
+                coverage: crate::serve::cluster::failover::Coverage::Unspecified,
             };
             let out = block_on(promote::run(&ops, &map, &p.id, &to, &how));
             let world = ops.world.into_inner();

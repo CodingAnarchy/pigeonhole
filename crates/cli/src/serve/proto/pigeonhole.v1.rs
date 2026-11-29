@@ -7715,6 +7715,19 @@ pub struct FailoverEvent {
     /// needs none. 0 otherwise.
     #[prost(uint64, tag = "18")]
     pub replayed_through: u64,
+    /// D335 PR 3a: PARTITION: the partition's `replica_acks` when the copy was chosen (0 for
+    /// a partition without acknowledgements, or a writer before D335 PR 3).
+    #[prost(uint32, tag = "19")]
+    pub replica_acks: u32,
+    /// D335 PR 3a: PARTITION: whether the chosen copy holds every write the old owner answered
+    /// as acknowledged (UNSPECIFIED with `replica_acks` 0, or from a writer before D335 PR 3).
+    #[prost(enumeration = "FailoverCoverage", tag = "20")]
+    pub coverage: i32,
+    /// D335 PR 3a: PARTITION, NOT_COVERED or FORCED_LOSS: the position the old owner had
+    /// answered writes through that the copy may not hold (the owner's acknowledged position,
+    /// or its `degraded_from` in an ASYNC fallback), when known.
+    #[prost(message, optional, tag = "21")]
+    pub lost_from: ::core::option::Option<Position>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Node {
@@ -9404,6 +9417,51 @@ impl FailoverState {
             "FAILOVER_STATE_PENDING" => Some(Self::Pending),
             "FAILOVER_STATE_DONE" => Some(Self::Done),
             "FAILOVER_STATE_ABANDONED" => Some(Self::Abandoned),
+            _ => None,
+        }
+    }
+}
+/// D335 PR 3a: a promote's outcome for writes answered as acknowledged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FailoverCoverage {
+    /// `replica_acks` 0, or a writer before D335 PR 3.
+    Unspecified = 0,
+    /// The copy holds every acknowledged write: the candidate rule found it among enough
+    /// answers, or the operator-fenced owner's acknowledged position is applied there.
+    Covered = 1,
+    /// The old owner may have answered writes the copy doesn't hold, from `lost_from`: a
+    /// grantor recorded its ASYNC fallback. The copy was chosen by D330's freshness rule.
+    NotCovered = 2,
+    /// Neither shown: no grantor recorded a fallback, but no majority knew the partition
+    /// clear of one. The copy was chosen by D330's freshness rule, and nothing is claimed.
+    Unknown = 3,
+    /// The operator overrode a refusal with `phdb cluster promote --allow-loss`: acknowledged
+    /// writes from `lost_from` (when known) may be lost.
+    ForcedLoss = 4,
+}
+impl FailoverCoverage {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FAILOVER_COVERAGE_UNSPECIFIED",
+            Self::Covered => "FAILOVER_COVERAGE_COVERED",
+            Self::NotCovered => "FAILOVER_COVERAGE_NOT_COVERED",
+            Self::Unknown => "FAILOVER_COVERAGE_UNKNOWN",
+            Self::ForcedLoss => "FAILOVER_COVERAGE_FORCED_LOSS",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FAILOVER_COVERAGE_UNSPECIFIED" => Some(Self::Unspecified),
+            "FAILOVER_COVERAGE_COVERED" => Some(Self::Covered),
+            "FAILOVER_COVERAGE_NOT_COVERED" => Some(Self::NotCovered),
+            "FAILOVER_COVERAGE_UNKNOWN" => Some(Self::Unknown),
+            "FAILOVER_COVERAGE_FORCED_LOSS" => Some(Self::ForcedLoss),
             _ => None,
         }
     }

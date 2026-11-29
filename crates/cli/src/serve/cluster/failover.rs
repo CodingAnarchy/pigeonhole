@@ -380,6 +380,18 @@ pub(crate) enum Coverage {
     ForcedLoss,
 }
 
+impl From<Coverage> for proto::FailoverCoverage {
+    fn from(c: Coverage) -> Self {
+        match c {
+            Coverage::Unspecified => Self::Unspecified,
+            Coverage::Covered => Self::Covered,
+            Coverage::NotCovered(_) => Self::NotCovered,
+            Coverage::Unknown => Self::Unknown,
+            Coverage::ForcedLoss => Self::ForcedLoss,
+        }
+    }
+}
+
 impl Coverage {
     /// For a report.
     pub(crate) fn describe(&self) -> String {
@@ -387,7 +399,10 @@ impl Coverage {
             Self::Unspecified => "unspecified: replica_acks 0".into(),
             Self::Covered => "covered: no acknowledged write is lost".into(),
             Self::NotCovered(from) => {
-                format!("not covered: writes acknowledged from {} may be lost", shown(*from))
+                format!(
+                    "not covered: writes acknowledged from {} may be lost",
+                    shown(*from)
+                )
             }
             Self::Unknown => "unknown: no majority knew the partition clear of a fallback".into(),
             Self::ForcedLoss => "forced: --allow-loss, acknowledged writes may be lost".into(),
@@ -1040,9 +1055,6 @@ impl Node {
             self.failovers.set_blocked(blocked);
             return;
         };
-        // TODO(D335 PR 3a): record `coverage` in the failover event once #2265's
-        // FailoverEvent field 18 is on main (fields 19-21 are assigned).
-        let _ = coverage;
         self.failovers.set_blocked(blocked.clone());
         let ops = NodeOps {
             node: Arc::downgrade(self),
@@ -1050,6 +1062,7 @@ impl Node {
         let how = How::Failover {
             in_doubt_xids: d.in_doubt_xids,
             in_doubt_count: d.in_doubt_count,
+            coverage,
         };
         match promote::run(&ops, &map, &d.p.id, &to, &how).await {
             Ok(done) => {

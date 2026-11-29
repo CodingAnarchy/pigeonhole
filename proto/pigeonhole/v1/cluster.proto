@@ -601,6 +601,16 @@ message FailoverEvent {
   // (`LocalPartition.replay`), so no hand-made map claims a replay that never ran; DISCARDED
   // needs none. 0 otherwise.
   uint64 replayed_through = 18;
+  // D335 PR 3a: PARTITION: the partition's `replica_acks` when the copy was chosen (0 for
+  // a partition without acknowledgements, or a writer before D335 PR 3).
+  uint32 replica_acks = 19;
+  // D335 PR 3a: PARTITION: whether the chosen copy holds every write the old owner answered
+  // as acknowledged (UNSPECIFIED with `replica_acks` 0, or from a writer before D335 PR 3).
+  FailoverCoverage coverage = 20;
+  // D335 PR 3a: PARTITION, NOT_COVERED or FORCED_LOSS: the position the old owner had
+  // answered writes through that the copy may not hold (the owner's acknowledged position,
+  // or its `degraded_from` in an ASYNC fallback), when known.
+  Position lost_from = 21;
 }
 
 // D336 (#2148): what became of a failed-over partition's old owner's tail.
@@ -634,6 +644,24 @@ enum FailoverState {
   // A later promote of the partition took over: a copy stamped at this event's
   // `to_epoch` is orphaned, never served.
   FAILOVER_STATE_ABANDONED = 3;
+}
+
+// D335 PR 3a: a promote's outcome for writes answered as acknowledged.
+enum FailoverCoverage {
+  // `replica_acks` 0, or a writer before D335 PR 3.
+  FAILOVER_COVERAGE_UNSPECIFIED = 0;
+  // The copy holds every acknowledged write: the candidate rule found it among enough
+  // answers, or the operator-fenced owner's acknowledged position is applied there.
+  FAILOVER_COVERAGE_COVERED = 1;
+  // The old owner may have answered writes the copy doesn't hold, from `lost_from`: a
+  // grantor recorded its ASYNC fallback. The copy was chosen by D330's freshness rule.
+  FAILOVER_COVERAGE_NOT_COVERED = 2;
+  // Neither shown: no grantor recorded a fallback, but no majority knew the partition
+  // clear of one. The copy was chosen by D330's freshness rule, and nothing is claimed.
+  FAILOVER_COVERAGE_UNKNOWN = 3;
+  // The operator overrode a refusal with `phdb cluster promote --allow-loss`: acknowledged
+  // writes from `lost_from` (when known) may be lost.
+  FAILOVER_COVERAGE_FORCED_LOSS = 4;
 }
 
 message Node {
