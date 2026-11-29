@@ -4,6 +4,21 @@ All notable changes to Pigeonhole are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-11-29
+
+A data-loss fix for **macOS, Windows, and Linux on filesystems without `fallocate`**, and two fixes for `phdb serve`. **Upgrade now if you run Pigeonhole on any of those platforms.** Linux with `fallocate` (ext4, XFS, btrfs and most others) was not affected by the data loss. The public crates move to 1.3.2 and the internal crates to 3.1.2; `pigeonhole-otel` stays 0.1.2 and `pigeonhole-embed` 0.1.1. The file format, the shared-memory layout and the feed token layout are unchanged, so 1.3.x processes work together and files move freely between them, and a cluster can be upgraded one node at a time.
+
+### Fixed
+- **Acknowledged writes could be lost after a crash on macOS, Windows, and Linux without `fallocate`** (#2279; every release since 1.0.0). Growing a file read its length and then set it, so two growths of the same file running at once could set the length back down, cutting off data the larger growth had already received. Two places in the engine grow a file from two threads:
+  - **The write-ahead log:** a spare log segment prepared in the background could cut off a segment the writing thread had just added and synced. The commits in it had been acknowledged, including `Sync` and `GroupSync` ones. After a crash, recovery from a checkpoint before them ended the log early, **without an error**, so those commits were lost, along with every commit in later segments. Without a crash, a change feed reading the retained history stopped at the gap for good.
+  - **The data file:** growing the file ahead of need could cut it under space another growth had just handed out.
+
+  Now a file is never shrunk by growing it. Where the platform must read the length and then set it, each file handle orders those steps. Linux with `fallocate` was never affected, since `fallocate` only grows a file.
+
+  **Checking a database:** run `phdb check` with the database closed (the offline check; `--online` doesn't read the log). It reports a log segment that is "not reachable from the checkpoint", the trace this loss leaves, including after an earlier reopen went past the gap. The trace lasts only until a later checkpoint lets those segments be reused, so a clean check doesn't prove nothing was lost: if you suspect a loss, compare against a replica or a backup. Data already lost can't be recovered from the file; restore it from a backup or a replica.
+- **`phdb serve --cluster`: a node's lease rounds no longer wait behind forwarded calls** (#2258). Every node-to-node `Cluster` call shared one limit of 16 at once, and calls over it queued. Under a load of transactions across partitions, the forwarded branch calls filled it, the lease rounds' map reads and lease requests queued until they timed out, and owners lost their leases. Every partition the load touched was fenced (`LEASE_LAPSED`), writes failed with `PartitionUnavailable`, and shares stayed in doubt, while the nodes were otherwise idle. `Lease` and `Release` now have a lane of their own, forwarded calls another, and the other node-to-node calls (maps, status, fences) a third.
+- **`phdb serve`: a client past `--max-connections` is told so, rather than seeing a bare close** (#2262). Since 1.2.0, a connection past the cap was closed before anything was read. A gRPC client then failed its calls with `Unknown` or `Cancelled`, not the documented `UNAVAILABLE`, and reconnected for every call; now and then a call waited until another call on the same channel woke it. Now the server answers each request on such a connection with `Overloaded`: gRPC gets `UNAVAILABLE` ("the server is at --max-connections"), and HTTP/1.1 gets a 503 with `Connection: close`. It holds the connection a second at most (`--request-timeout-ms` if shorter), and HTTP/2 then sends `GOAWAY`. At most 32 connections are refused this way at once; past those, a connection is still closed at once. `pigeonhole_serve_connections_refused_total` counts both.
+
 ## [1.3.1] - 2026-11-26
 
 Fixes for 1.3.0's clusters, change feeds and free-space punching. Upgrade if you run `phdb serve` clusters (failover, promotes, read replicas, spanning transactions, range moves or the balancer), serve change feeds from a cluster partition, use `Index::pack`, or open databases application-owned. The public crates move to 1.3.1 and the internal crates to 3.1.1; `pigeonhole-otel` is 0.1.2 and `pigeonhole-embed` stays 0.1.1. The file format, the shared-memory layout and the feed token layout are unchanged, so 1.3.x processes work together, and files move freely between them. For a cluster's rolling upgrade from 1.3.0:
@@ -1314,7 +1329,8 @@ The first release: the **Phase 1 core engine** of an embedded, single-file, wide
 - Application-owned mode still runs the default I/O backend's 2-16 I/O threads (Phase 3).
 - `pigeonhole-cli` (`phdb`) is a placeholder until Phase 4.
 
-[Unreleased]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.0...v1.3.0
 [1.2.3]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.2...v1.2.3
