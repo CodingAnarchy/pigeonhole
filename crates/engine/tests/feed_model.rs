@@ -807,7 +807,40 @@ fn close_app_owned(db: Arc<Engine>, mut shards: Vec<EngineShard>) {
     closer.join().unwrap().unwrap();
 }
 
-fn run(seed: u64) {
+/// What one run met of the cases the model is for (each only printed before #2306).
+#[derive(Debug, Default, Clone, Copy)]
+struct Met {
+    /// Commits a power loss undid.
+    lost: u32,
+    /// External rounds committed and aborted.
+    external: [u32; 2],
+    /// Durable subscribers expired by a power loss inside fix A's window.
+    window_expiries: u32,
+    /// Feeds expired by a window round's commit.
+    window_round_expiries: u32,
+}
+
+impl Met {
+    fn add(&mut self, m: Met) {
+        self.lost += m.lost;
+        self.external[0] += m.external[0];
+        self.external[1] += m.external[1];
+        self.window_expiries += m.window_expiries;
+        self.window_round_expiries += m.window_round_expiries;
+    }
+
+    /// Whether every case this mode can meet was met. The two window cases need a power
+    /// loss between a feed's polls, which only deferred I/O gives (0 of seeds 1 to 300
+    /// without it; 183 and 168 of them with it).
+    fn all(&self, deferred: bool) -> bool {
+        self.lost > 0
+            && self.external[0] > 0
+            && self.external[1] > 0
+            && (!deferred || (self.window_expiries > 0 && self.window_round_expiries > 0))
+    }
+}
+
+fn run(seed: u64) -> Met {
     let vfs = SimVfs::new(seed);
     let deferred = std::env::var("PIGEONHOLE_DEFERRED_IO").is_ok_and(|v| v == "1");
     DEFERRED.with(|d| *d.borrow_mut() = deferred.then(|| Arc::clone(&vfs)));
@@ -1003,11 +1036,49 @@ fn run(seed: u64) {
     }
     run.vfs.enter_process(WRITER);
     close_app_owned(db, std::mem::take(&mut run.shards));
+    Met {
+        lost: run.lost_total,
+        external: [run.external[0], run.external[1]],
+        window_expiries: run.window_expiries,
+        window_round_expiries: run.window_round_expiries,
+    }
 }
 
 #[test]
 fn the_feed_matches_the_model() {
-    for seed in seeds() {
-        run(seed);
+    let deferred = std::env::var("PIGEONHOLE_DEFERRED_IO").is_ok_and(|v| v == "1");
+    let seeds = seeds();
+    let mut met = Met::default();
+    for &seed in &seeds {
+        met.add(run(seed));
+    }
+    // The cases the model is for were only printed (#2306). Some are rare per seed (a run
+    // loses no commit on about half the seeds without deferred I/O), so when the seeds asked
+    // for don't meet them all, more are run until they do: the test checks them whatever
+    // seeds it was given.
+    let mut extra = Vec::new();
+    for seed in (1..=32).filter(|s| !seeds.contains(s)) {
+        if met.all(deferred) {
+            break;
+        }
+        met.add(run(seed));
+        extra.push(seed);
+    }
+    // The seeds that ran, to reproduce a failure: those asked for, then the extra ones.
+    let ran = format!("seeds {seeds:?}, then {extra:?} (deferred I/O: {deferred}): {met:?}");
+    assert!(met.lost > 0, "no power loss undid a commit: {ran}");
+    assert!(
+        met.external[0] > 0 && met.external[1] > 0,
+        "external rounds weren't both committed and aborted: {ran}"
+    );
+    if deferred {
+        assert!(
+            met.window_expiries > 0,
+            "no durable feed expired by a power loss inside the window: {ran}"
+        );
+        assert!(
+            met.window_round_expiries > 0,
+            "no feed expired by a window round's commit: {ran}"
+        );
     }
 }
