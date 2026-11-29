@@ -244,6 +244,15 @@ struct Inner {
     /// current one began.
     short_total: Duration,
     short_since: Option<Instant>,
+    /// D335 PR 3b: the highest position a write waited at, whatever its answer: every write
+    /// answered acknowledged is at or below it.
+    waited: Pos,
+    /// D335 PR 3b's `LocalPartition.acks_settled_version`: the newest map version under
+    /// whose replicas and k every write answered here is held.
+    settled_version: u64,
+    /// A change of replicas or k not settled yet: the frontier must reach this position
+    /// (every write answered before the change), under the new configuration.
+    settle_to: Option<Pos>,
 }
 
 #[derive(Debug)]
@@ -274,10 +283,24 @@ impl ReplicaAcks {
     /// change: a swap of P's file reopens it here, with a new table, so a history change on
     /// the same table keeps the owner's feed numbering, and their positions stay true
     /// (simp724's note 2 on #2238).
-    pub(crate) fn configure(&self, config: AckConfig) {
+    ///
+    /// D335 PR 3b: `visible` is the partition's visible seqno now. A change of the replicas
+    /// or k, or the first configuration at open, settles once the frontier under the new one
+    /// reaches every write answered before it (`visible`'s commit, or the highest a write
+    /// waited at): [`ReplicaAcks::settled_version`] then reports the map's version.
+    pub(crate) fn configure(&self, config: AckConfig, visible: u64) {
         let mut inner = self.lock();
         if config.version < inner.config.version {
             return;
+        }
+        let first = inner.config.version == 0;
+        let changed = first
+            || inner.config.k != config.k
+            || inner.config.history != config.history
+            || sorted(&inner.config.replicas) != sorted(&config.replicas);
+        if changed {
+            let to = inner.waited.max(Pos::commit(visible));
+            inner.settle_to = Some(inner.settle_to.map_or(to, |t| t.max(to)));
         }
         if inner.config.version > 0 && inner.config.history != config.history {
             let now = Instant::now();
@@ -296,6 +319,11 @@ impl ReplicaAcks {
         self.k.store(config.k, Ordering::Relaxed);
         inner.config = config;
         inner.refresh(Instant::now());
+    }
+
+    /// D335 PR 3b's `LocalPartition.acks_settled_version`.
+    pub(crate) fn settled_version(&self) -> u64 {
+        self.lock().settled_version
     }
 
     /// The node's lease rounds' kick, at open (PR 2b).
@@ -425,6 +453,7 @@ impl ReplicaAcks {
             if inner.closed {
                 return Err(closed(partition));
             }
+            inner.waited = inner.waited.max(pos);
             if inner.frontier.is_some_and(|f| f >= pos) {
                 return Ok(inner.acked_at(pos));
             }
@@ -853,6 +882,19 @@ impl Inner {
             .map(|(_, e)| e)
     }
 
+    /// D335 PR 3b: the change of replicas or k settled once the frontier, under it, reached
+    /// every write answered before it; at k = 0 nothing is claimed, so it settles at once.
+    fn settle(&mut self) {
+        let done = match self.settle_to {
+            None => true,
+            Some(to) => self.config.k == 0 || self.frontier.is_some_and(|f| f >= to),
+        };
+        if done {
+            self.settle_to = None;
+            self.settled_version = self.config.version;
+        }
+    }
+
     /// The frontier again, after an acknowledgement or a change of the counted streams,
     /// and the waiters it covers woken. With fewer than k acknowledgements it's none: the
     /// frontier can then fall (a stream ended), but a write answered stays answered, as
@@ -888,6 +930,7 @@ impl Inner {
             self.uncovered.clear();
         }
         self.track_short(now);
+        self.settle();
     }
 
     /// How many counted replicas acknowledged `pos` or past it.
@@ -1005,14 +1048,65 @@ impl Drop for Attached {
     }
 }
 
+/// `v`'s ids, sorted: a configuration's replicas compared as a set.
+fn sorted(v: &[String]) -> Vec<&str> {
+    let mut v: Vec<&str> = v.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn configured(k: u32, of: &[&str]) -> Arc<ReplicaAcks> {
         let acks = Arc::new(ReplicaAcks::default());
-        acks.configure(config(k, of, 1));
+        acks.configure(config(k, of, 1), 0);
         acks
+    }
+
+    /// D335 PR 3b: a change of the replicas or k (or the first configuration, at open)
+    /// reports its map version settled only once the frontier under it reaches every write
+    /// answered before; a version that changes neither settles with it at once.
+    #[test]
+    fn a_change_of_replicas_or_k_settles_once_the_new_ones_hold_every_answered_write() {
+        let acks = Arc::new(ReplicaAcks::default());
+        let a = acks.attach("a");
+        let b = acks.attach("b");
+        acks.configure(config(1, &["a", "b"], 1), 10);
+        assert_eq!(
+            acks.settled_version(),
+            0,
+            "at open, before an ack reaches seqno 10"
+        );
+        a.ack(Pos::commit(10));
+        assert_eq!(acks.settled_version(), 1);
+        acks.configure(config(1, &["a", "b"], 2), 11);
+        assert_eq!(
+            acks.settled_version(),
+            2,
+            "nothing changed: settled at once"
+        );
+        // a leaves: b alone must hold everything answered before.
+        acks.configure(config(1, &["b"], 3), 12);
+        assert_eq!(acks.settled_version(), 2);
+        a.ack(Pos::commit(12));
+        assert_eq!(acks.settled_version(), 2, "a no longer counts");
+        b.ack(Pos::commit(11));
+        assert_eq!(acks.settled_version(), 2);
+        b.ack(Pos::commit(12));
+        assert_eq!(acks.settled_version(), 3);
+        // A raise of k: two acknowledgements now, and a later map while it settles keeps
+        // the target.
+        acks.configure(config(2, &["a", "b"], 4), 13);
+        acks.configure(config(2, &["a", "b"], 5), 14);
+        assert_eq!(acks.settled_version(), 3);
+        a.ack(Pos::commit(13));
+        b.ack(Pos::commit(13));
+        assert_eq!(acks.settled_version(), 5);
+        // At k = 0 nothing is claimed: settled at once.
+        acks.configure(config(0, &["a"], 6), 20);
+        assert_eq!(acks.settled_version(), 6);
     }
 
     fn config(k: u32, of: &[&str], version: u64) -> AckConfig {
@@ -1066,32 +1160,38 @@ mod tests {
             (Some(Pos { seqno: 3, n: 1 }), 2)
         );
         // An install that drops b uncounts its stream (A1): its later acks are ignored.
-        acks.configure(config(0, &["a"], 2));
+        acks.configure(config(0, &["a"], 2), 0);
         b.ack(Pos::commit(8));
         assert_eq!(
             acks.status(&replicas(&["a", "b"])),
             (Some(Pos::commit(3)), 1)
         );
         // An older map never replaces a newer.
-        acks.configure(config(0, &["a", "b"], 1));
+        acks.configure(config(0, &["a", "b"], 1), 0);
         assert_eq!(
             acks.status(&replicas(&["a", "b"])),
             (Some(Pos::commit(3)), 1)
         );
         // A new history forgets every acknowledgement, but the streams stay attached: the
         // next acknowledgement counts without a reconnect (feed1248's Q1 on #2238).
-        acks.configure(AckConfig {
-            history: 2,
-            ..config(0, &["a"], 3)
-        });
+        acks.configure(
+            AckConfig {
+                history: 2,
+                ..config(0, &["a"], 3)
+            },
+            0,
+        );
         assert_eq!(acks.status(&replicas(&["a"])), (None, 1));
         a.ack(Pos::commit(2));
         assert_eq!(acks.status(&replicas(&["a"])), (Some(Pos::commit(2)), 1));
         // b, added again while its stream lived: counted again (feed1248's Q2).
-        acks.configure(AckConfig {
-            history: 2,
-            ..config(0, &["a", "b"], 4)
-        });
+        acks.configure(
+            AckConfig {
+                history: 2,
+                ..config(0, &["a", "b"], 4)
+            },
+            0,
+        );
         b.ack(Pos::commit(9));
         assert_eq!(acks.status(&replicas(&["a", "b"])).1, 2);
     }
@@ -1202,14 +1302,17 @@ mod tests {
         let acks = configured(1, &["a"]);
         let gate = leased_gate();
         let _a = acks.attach("a");
-        acks.configure(AckConfig {
-            timeout: Duration::from_millis(20),
-            ..config(1, &["a"], 2)
-        });
+        acks.configure(
+            AckConfig {
+                timeout: Duration::from_millis(20),
+                ..config(1, &["a"], 2)
+            },
+            0,
+        );
         let e = acks.wait(Pos::commit(1), &gate).await.unwrap_err();
         assert_eq!(e.code, "OutcomeUnknown", "{e:?}");
         assert!(e.message.contains("didn't acknowledge"), "{e:?}");
-        acks.configure(config(1, &["a"], 3));
+        acks.configure(config(1, &["a"], 3), 0);
         let waiting = {
             let acks = Arc::clone(&acks);
             let gate = Arc::clone(&gate);
@@ -1250,7 +1353,7 @@ mod tests {
         let _b = acks.attach("b");
         acks.admit("p1").unwrap();
         // At k = 0 nothing is checked.
-        acks.configure(config(0, &["a", "b"], 2));
+        acks.configure(config(0, &["a", "b"], 2), 0);
         acks.admit("p1").unwrap();
         let mut out = Rendered::default();
         acks.render("p1", &mut out);
@@ -1323,11 +1426,14 @@ mod tests {
     /// An ASYNC partition at k = 1 of replica `a`, in a map of nodes n1..n3.
     fn fallback(k: u32) -> Arc<ReplicaAcks> {
         let acks = Arc::new(ReplicaAcks::default());
-        acks.configure(AckConfig {
-            fallback: true,
-            nodes: nodes(&["n1", "n2", "n3"]),
-            ..config(k, &["a"], 1)
-        });
+        acks.configure(
+            AckConfig {
+                fallback: true,
+                nodes: nodes(&["n1", "n2", "n3"]),
+                ..config(k, &["a"], 1)
+            },
+            0,
+        );
         acks
     }
 
@@ -1363,11 +1469,14 @@ mod tests {
         // And a later one at once.
         assert_eq!(acks.wait(Pos::commit(6), &gate).await.unwrap(), 0);
         // A node-set change: counted again before anything else is answered uncovered.
-        acks.configure(AckConfig {
-            fallback: true,
-            nodes: nodes(&["n1", "n2", "n3", "n4", "n5"]),
-            ..config(1, &["a"], 2)
-        });
+        acks.configure(
+            AckConfig {
+                fallback: true,
+                nodes: nodes(&["n1", "n2", "n3", "n4", "n5"]),
+                ..config(1, &["a"], 2)
+            },
+            0,
+        );
         assert!(pending(&acks, &gate, Pos::commit(7)).await);
         // The replica is back, but hasn't acknowledged 6: no clear yet, and a write waits
         // for its acknowledgement as usual.

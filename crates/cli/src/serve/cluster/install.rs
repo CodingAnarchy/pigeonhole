@@ -222,11 +222,10 @@ impl Node {
         };
         for (id, service) in cluster.parts.load().iter() {
             if let Some(part) = service.part_opt() {
-                part.acks.configure(crate::serve::acks::AckConfig::of(
-                    map,
-                    id,
-                    self.peers.replica_ack_timeout,
-                ));
+                part.acks.configure(
+                    crate::serve::acks::AckConfig::of(map, id, self.peers.replica_ack_timeout),
+                    part.db.visible_seqno(),
+                );
             }
         }
     }
@@ -242,11 +241,10 @@ impl Node {
         id: &str,
         visible: u64,
     ) {
-        acks.configure(crate::serve::acks::AckConfig::of(
-            map,
-            id,
-            self.peers.replica_ack_timeout,
-        ));
+        acks.configure(
+            crate::serve::acks::AckConfig::of(map, id, self.peers.replica_ack_timeout),
+            visible,
+        );
         acks.set_kick(Arc::clone(&self.fences.kick));
         if let Some(p) = map.partitions.iter().find(|p| p.id == id)
             && let Some(from) = self.degraded.flagged(id, p.epoch, p.history_epoch)
@@ -344,6 +342,17 @@ impl Node {
         self: &Arc<Self>,
         req: SetMapRequest,
     ) -> Result<SetMapResponse, ApiError> {
+        self.set_map_as(req, Transition::Checked).await
+    }
+
+    /// [`Node::set_map`], with D335 PR 3b's transition rule ([`map::config_transition`])
+    /// checked, or not for the writer's own second step of a two-step change, which it takes
+    /// only once the partition's owner has settled.
+    pub(super) async fn set_map_as(
+        self: &Arc<Self>,
+        req: SetMapRequest,
+        transition: Transition,
+    ) -> Result<SetMapResponse, ApiError> {
         let mut map = req
             .map
             .ok_or_else(|| ApiError::invalid("SetMap needs a map"))?;
@@ -373,6 +382,13 @@ impl Node {
             }
             for d in super::tail_replay::discard_removed_sources(&mut map) {
                 eprintln!("phdb serve: the forced map discards {d}");
+            }
+            // D335 PR 3b: an unsafe change of a partition's replicas or `replica_acks` is
+            // made the first of its two steps, never applied at once.
+            if let Ok(current) = self.get_map() {
+                for k in map::force_first_step(&current, &mut map) {
+                    eprintln!("phdb serve: the forced map's {k}");
+                }
             }
             let version = self.install_async(map, None, |_| Ok(None)).await?;
             let pushed = self.push_all().await;
@@ -457,6 +473,13 @@ impl Node {
             if !uses_replica_acks(&current) && uses_replica_acks(&map) {
                 self.every_node_keeps(&map, REPLICA_ACK_WAIT_FEATURE, "a partition's replica_acks")
                     .await?;
+            }
+            // D335 PR 3b: a removal of a replica, or a raise of `replica_acks`, takes two
+            // steps (the writer's own second step excepted).
+            if transition == Transition::Checked
+                && let Err(why) = map::config_transition(&current, &map)
+            {
+                return Err(ApiError::failed_precondition(why));
             }
             if !uses_ack_policy(&current) && uses_ack_policy(&map) {
                 self.every_node_keeps(
@@ -690,4 +713,13 @@ fn refuse_forced_done(current: &ClusterMap, new: &ClusterMap) -> Result<(), ApiE
         }
     }
     Ok(())
+}
+
+/// Whether [`Node::set_map_as`] checks D335 PR 3b's transition rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Transition {
+    /// An operator's map, or any change but the one below: checked.
+    Checked,
+    /// The writer's second step of a two-step change, once the owner settled.
+    Settled,
 }

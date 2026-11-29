@@ -7795,6 +7795,20 @@ pub struct Partition {
     /// (`map_features`: `replica_ack_policy`).
     #[prost(enumeration = "ReplicaAckPolicy", tag = "13")]
     pub replica_ack_policy: i32,
+    /// D335 PR 3b: replicas being removed from P while `replica_acks` is set. The owner no
+    /// longer counts their acknowledgements, and failover still counts them, until the owner
+    /// reports `acks_settled_version` at or past the map's version; the map's writer then drops
+    /// them, and their copies close. Each a node id not in `replicas` and not P's `node`, none
+    /// twice; a node removed from the map may stay here (it then never answers a failover's
+    /// survey). Set by the writer, or by `phdb cluster set-map`.
+    #[prost(string, repeated, tag = "14")]
+    pub replicas_leaving: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// D335 PR 3b: the `replica_acks` a failover of P uses while a raise of `replica_acks` is
+    /// settling: the old, lower value, until the owner reports `acks_settled_version` at or
+    /// past the map's version; the writer then clears it. Absent: failover uses
+    /// `replica_acks`.
+    #[prost(uint32, optional, tag = "15")]
+    pub replica_acks_failover: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TablePlacement {
@@ -8201,6 +8215,13 @@ pub struct LocalPartition {
     /// last one since the node started; absent when none ran.
     #[prost(message, optional, tag = "42")]
     pub replay: ::core::option::Option<ReplayProgress>,
+    /// D335 PR 3b, on the partition's owner: the newest map version under whose `replicas` and
+    /// `replica_acks` every write it acknowledged is held. With no change of either it is the
+    /// map's version; after one, it reaches the new map's version once `replica_acks` of the
+    /// new replicas acknowledged every write answered before. 0 at `replica_acks` 0 on a build
+    /// before it.
+    #[prost(uint64, tag = "43")]
+    pub acks_settled_version: u64,
 }
 /// D336 PR 3: an owner's replay of an old owner's tail, as it stands.
 #[derive(Clone, PartialEq, ::prost::Message)]

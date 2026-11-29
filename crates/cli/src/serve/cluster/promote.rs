@@ -143,6 +143,12 @@ pub(crate) async fn leave_replicas(
     m1.map_version += 1;
     for q in m1.partitions.iter_mut().filter(|q| q.id == partition) {
         q.replicas.retain(|r| r != to);
+        // D335 PR 3b: with `replica_acks`, its removal takes two steps. It leaves, and the
+        // map's writer drops it, closing the copy, once P's owner holds every acknowledged
+        // write without it.
+        if super::map::failover_acks(q) > 0 {
+            q.replicas_leaving.push(to.to_owned());
+        }
     }
     set_map(args, m1, false, Vec::new()).await?;
     wait_closed(args, &url, partition, to).await?;
@@ -257,7 +263,7 @@ pub(crate) async fn promote(
         lp
     };
     // D335 PR 3a: a partition with `replica_acks` loses no write its owner acknowledged.
-    let checked = if p.replica_acks > 0 {
+    let checked = if super::map::failover_acks(&p) > 0 {
         let to_url = url(to).unwrap_or_default();
         covered(
             args,
@@ -526,7 +532,15 @@ async fn covered(
                 ),
                 past_to,
             ),
-            Err(why) => refuse(why, None),
+            Err(short) if short.uncoverable => refuse(
+                format!(
+                    "too few of {}'s replicas are still in the map to show that no acknowledged \
+                     write is lost ({}): a forced removal took the others",
+                    p.id, short.why
+                ),
+                None,
+            ),
+            Err(short) => refuse(short.why, None),
         },
         Coverage::NotCovered(from) => refuse(
             format!(
@@ -1155,7 +1169,7 @@ pub(crate) async fn run(
                 in_doubt_xids,
                 in_doubt_count,
                 to_epoch: target,
-                replica_acks: p.replica_acks,
+                replica_acks: super::map::failover_acks(&p),
                 lost_from: how.coverage().lost_from().map(Into::into),
                 ..proto::FailoverEvent::default()
             };
@@ -1299,6 +1313,10 @@ pub(crate) async fn run(
         q.node = to.to_owned();
         q.epoch = target;
         q.replicas.retain(|r| r != to);
+        // D335 PR 3b: a new history starts P's count over, so a two-step change it was in
+        // the middle of ends here: the leaving copies close, and k is the map's.
+        q.replicas_leaving.clear();
+        q.replica_acks_failover = None;
         if matches!(how, How::Failover { .. }) {
             q.failover_count += 1;
         }

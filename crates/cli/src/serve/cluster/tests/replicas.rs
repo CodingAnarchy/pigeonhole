@@ -2199,7 +2199,9 @@ fn a_replica_copy_of_an_owner_without_acknowledgements_follows_as_before() {
 
 /// Sets `p`'s `replica_acks` to `k` through the writer at `a` (D335 PR 2), retried while a
 /// node that just started is still taking its peers' maps. `InvalidArgument` is the map's
-/// refusal, answered at once.
+/// refusal, answered at once. A raise is D335 PR 3b's first step: the map keeps the old k
+/// for failover (`replica_acks_failover`) until the writer takes the second, which the
+/// owner's acknowledgements don't wait for (they take the new k at once).
 pub(super) async fn set_acks(a: u16, p: &str, k: u32) -> Result<(), tonic::Status> {
     let mut last = None;
     for _ in 0..100 {
@@ -2212,7 +2214,11 @@ pub(super) async fn set_acks(a: u16, p: &str, k: u32) -> Result<(), tonic::Statu
         let expected = m.map_version;
         m.map_version += 1;
         for q in m.partitions.iter_mut().filter(|q| q.id == p) {
+            let old = crate::serve::cluster::map::failover_acks(q);
             q.replica_acks = k;
+            if k > old {
+                q.replica_acks_failover = Some(old);
+            }
         }
         match client(a)
             .await
@@ -2678,4 +2684,156 @@ fn a_write_whose_replica_stops_acknowledging_answers_unknown_and_later_ones_are_
         .await;
     });
     hold(false);
+}
+
+/// D335 PR 3b (the coordinator's ruling (A)): with `replica_acks`, removing a replica takes
+/// two steps.
+/// - **Not forced:** `set-map` refuses the removal, naming the two-step form.
+/// - **Forced:** it becomes the first step. a stays in `replicas_leaving`, its copy open,
+///   while b, the only replica the owner counts now, holds its applies, so the owner can't
+///   settle.
+/// - **Released:** b catches up, the owner settles, and the writer drops a, closing its copy.
+#[test]
+fn a_forced_removal_of_a_live_replica_closes_its_copy_only_once_the_owner_settled() {
+    use crate::serve::proto::{Durability, ReplicationMode};
+    struct LetGo(PathBuf);
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            crate::serve::replica::HOLD_APPLIES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|d| *d != self.0);
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Leased nodes, so the map's writer runs its duties each lease round, the second step
+    // among them.
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    let (_stops, ports) = three_leased(&rt, &dirs);
+    let map_now = async |port: u16| {
+        client(port)
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    let leaving = async |port: u16| {
+        map_now(port)
+            .await
+            .partitions
+            .into_iter()
+            .find(|q| q.id == "p3")
+            .unwrap()
+            .replicas_leaving
+    };
+    rt.block_on(async {
+        table_on_p3(ports[0]).await;
+        set_replicas(ports[0], "p3", &["a", "b"]).await;
+        for (i, who) in [(0, "a"), (1, "b")] {
+            eventually_why(
+                FOLLOW,
+                &format!("{who}'s copy of p3 to follow c"),
+                async || {
+                    let lp = copy_of(ports[i], "p3").await;
+                    if lp
+                        .as_ref()
+                        .is_some_and(|lp| lp.replica_state() == ReplicaState::Following)
+                    {
+                        return Ok(());
+                    }
+                    Err(copy_why(lp.as_ref()))
+                },
+            )
+            .await;
+        }
+        // The raise is two steps too: the writer takes the second once c settled.
+        set_acks(ports[0], "p3", 1).await.unwrap();
+        eventually("the writer to finish raising replica_acks", async || {
+            map_now(ports[0])
+                .await
+                .partitions
+                .iter()
+                .any(|q| q.id == "p3" && q.replica_acks_failover.is_none())
+        })
+        .await;
+        // Not forced: refused, naming the two-step form.
+        let mut m = map_now(ports[0]).await;
+        let expected = m.map_version;
+        m.map_version += 1;
+        for q in m.partitions.iter_mut().filter(|q| q.id == "p3") {
+            q.replicas = vec!["b".into()];
+        }
+        let e = client(ports[0])
+            .await
+            .set_map(SetMapRequest {
+                force: false,
+                expected_map_version: expected,
+                map: Some(m.clone()),
+                copies: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code_of(&e), "FailedPrecondition", "{e:?}");
+        assert!(e.message().contains("list it in replicas_leaving"), "{e:?}");
+        // b holds its applies; a write is acknowledged by a.
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .push(dirs[1].clone());
+        let _let_go = LetGo(dirs[1].clone());
+        let c = write_acked(
+            ports[2],
+            "k1",
+            ReplicationMode::Default,
+            Durability::Unspecified,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.replica_acks, 1, "{c:?}");
+        // Forced: the first step. a leaves, and its copy stays open while b holds.
+        client(ports[0])
+            .await
+            .set_map(SetMapRequest {
+                force: true,
+                expected_map_version: 0,
+                map: Some(m),
+                copies: Vec::new(),
+            })
+            .await
+            .unwrap();
+        eventually("the owner to take the forced map", async || {
+            leaving(ports[2]).await == ["a"]
+        })
+        .await;
+        // Two lease rounds of the writer's duties: nothing settles while b holds.
+        tokio::time::sleep(2 * TEST_LEASE).await;
+        assert_eq!(
+            leaving(ports[0]).await,
+            ["a"],
+            "dropped before the owner settled"
+        );
+        assert!(
+            copy_of(ports[0], "p3").await.is_some(),
+            "a's copy closed before the owner settled"
+        );
+        let owner = owned_row(ports[2], "p3").await.unwrap();
+        assert!(
+            owner.acks_settled_version < map_now(ports[2]).await.map_version,
+            "{owner:?}"
+        );
+        // Released: b catches up, the owner settles, and the writer takes the second step.
+        drop(_let_go);
+        eventually("the writer to drop a once the owner settled", async || {
+            leaving(ports[0]).await.is_empty() && copy_of(ports[0], "p3").await.is_none()
+        })
+        .await;
+        let m = map_now(ports[0]).await;
+        let q = m.partitions.iter().find(|q| q.id == "p3").unwrap();
+        assert_eq!(
+            (q.replicas.as_slice(), q.replica_acks),
+            (&["b".to_owned()][..], 1)
+        );
+    });
 }

@@ -150,6 +150,8 @@ fn the_map(version: u64, ports: &[u16; 3]) -> ClusterMap {
             .iter()
             .map(|(id, node)| Partition {
                 replica_ack_policy: 0,
+                replicas_leaving: Vec::new(),
+                replica_acks_failover: None,
                 replica_acks: 0,
                 moves_history: Default::default(),
                 pinned: Default::default(),
@@ -4883,6 +4885,8 @@ fn split_nodes(
         partitions: (0..n)
             .map(|i| Partition {
                 replica_ack_policy: 0,
+                replicas_leaving: Vec::new(),
+                replica_acks_failover: None,
                 replica_acks: 0,
                 moves_history: Default::default(),
                 pinned: Default::default(),

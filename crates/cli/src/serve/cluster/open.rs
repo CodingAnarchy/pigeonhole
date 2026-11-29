@@ -555,7 +555,7 @@ impl Node {
         }
         let map = self.get_map()?;
         let epoch = match map.partitions.iter().find(|p| p.id == id) {
-            Some(p) if replica && p.replicas.contains(&self.id) => p.epoch,
+            Some(p) if replica && super::map::holds_copy(p, &self.id) => p.epoch,
             Some(_) if replica => {
                 return Err(ApiError::failed_precondition(format!(
                     "the map doesn't list this node as a replica of partition {id:?}"
@@ -891,7 +891,7 @@ impl Node {
         if self.get_map().is_ok_and(|m| {
             m.partitions
                 .iter()
-                .any(|p| p.id == id && p.replicas.contains(&self.id))
+                .any(|p| p.id == id && super::map::holds_copy(p, &self.id))
         }) {
             return Ok(());
         }
@@ -1005,7 +1005,7 @@ impl Node {
         let listed = |id: &str| {
             map.partitions
                 .iter()
-                .any(|p| p.id == id && p.replicas.contains(&self.id))
+                .any(|p| p.id == id && super::map::holds_copy(p, &self.id))
         };
         let open: Vec<String> = self
             .server
@@ -1030,7 +1030,7 @@ impl Node {
         for p in map
             .partitions
             .iter()
-            .filter(|p| p.replicas.contains(&self.id))
+            .filter(|p| super::map::holds_copy(p, &self.id))
         {
             if open.contains(&p.id) {
                 continue;
