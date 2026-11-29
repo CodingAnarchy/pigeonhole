@@ -11,7 +11,7 @@ impl Service {
     /// `Unsupported` without `--memory`. On a replica without the store: `ReplicaBehind`
     /// while its copy is still arriving, else `Unavailable` (the primary hasn't created it,
     /// or the replica hasn't applied that yet; ICR 0112).
-    async fn memory_core(&self) -> Result<Arc<crate::memcore::MemCore>, ApiError> {
+    pub(crate) async fn memory_core(&self) -> Result<Arc<crate::memcore::MemCore>, ApiError> {
         let slot = self
             .part()?
             .memory

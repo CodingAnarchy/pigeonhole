@@ -4522,6 +4522,12 @@ impl ShardState {
         // checkpoint could pass the record with its writes still in memtables, and a crash
         // then lose an acknowledged commit (found by the model-check harness). Before any
         // checkpoint pass has indexed the log.
+        //
+        // `needed()` also keeps a decided share with no slots until this shard's own flushes
+        // pass its decision (its `slots.is_empty()` arm, ICR 0140 amendment 1), which covers
+        // this case too: that is the general rule, this the exact one. With these slots left
+        // out, `a_reinstalled_shares_commit_survives_a_crash_after_another_slots_flush`
+        // still passes; it fails only with that arm removed as well (#2315).
         let slots = self.slots_of(bytes.batch());
         let (base, upto) = (self.log_base, self.indexed_upto);
         if let Some((k, l)) = self
