@@ -945,11 +945,7 @@ fn a_target_restarted_between_chunks_and_in_its_catch_up_resumes_and_counts_once
     // b's server stops, then starts again on its port over the same database.
     let restart = |stop: tokio::sync::oneshot::Sender<()>, db: pigeonhole::Pigeonhole| {
         let _ = stop.send(());
-        rt.block_on(eventually("b to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", b))
-                .await
-                .is_err()
-        }));
+        rt.block_on(stopped(b));
         let listener = HeldPort::take(b).listen();
         let limits = crate::serve::server_tests::limits();
         let (stop, _) = data_node_on(
@@ -1734,11 +1730,7 @@ fn a_target_down_when_its_move_aborted_drops_its_copy_at_open() {
         .await;
     });
     let _ = _stops.swap_remove(1).send(());
-    rt.block_on(eventually("b to stop", async || {
-        tokio::net::TcpStream::connect(("127.0.0.1", b))
-            .await
-            .is_err()
-    }));
+    rt.block_on(stopped(b));
     // The abort's maps landed while b was down: the last has no record.
     let mut gone = v1.clone();
     gone.map_version = 4;
@@ -2286,11 +2278,7 @@ fn a_row_left_partly_copied_stops_the_move_naming_it() {
     // it won, the follower finished the row before the stop reached it, and the restarted
     // follower found no partial row to name (#2135's Linux red, Windows on #2131).
     let _ = _stops.swap_remove(1).send(());
-    rt.block_on(eventually("b to stop", async || {
-        tokio::net::TcpStream::connect(("127.0.0.1", b))
-            .await
-            .is_err()
-    }));
+    rt.block_on(stopped(b));
     let (_stop_b2, _) = data_node_on(
         &rt,
         &dirs[1],
@@ -2414,11 +2402,7 @@ fn a_target_reopened_mid_copy_gates_nothing_by_its_progress_rows() {
     });
     assert!(records(&db_b).is_some(), "progress rows written");
     let _ = stop_b.send(());
-    t.rt.block_on(eventually("b to stop", async || {
-        tokio::net::TcpStream::connect(("127.0.0.1", b))
-            .await
-            .is_err()
-    }));
+    t.rt.block_on(stopped(b));
     let listener = HeldPort::take(b).listen();
     let limits = crate::serve::server_tests::limits();
     let (_stop_b2, _) = data_node_on(
@@ -3022,12 +3006,7 @@ fn a_move_whose_source_is_down_after_the_hand_over_goes_on_to_cleaning() {
     // b, the source's node, goes down for good.
     let _ = t._stops.swap_remove(1).send(());
     t.rt.block_on(async {
-        eventually("b to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", b))
-                .await
-                .is_err()
-        })
-        .await;
+        stopped(b).await;
         let waited =
             super::super::range_move::resume(&args, &id, Some(Duration::from_secs(30))).await;
         // The wait ends at its limit, on CLEANING's own answer or, when a last call to the

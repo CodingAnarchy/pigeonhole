@@ -237,12 +237,7 @@ fn after_a_restart_partitions_unfence_on_a_peers_map_and_an_operators_fence_stay
     }
     rt.block_on(async {
         for port in ports {
-            eventually("the node to stop", async || {
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_err()
-            })
-            .await;
+            stopped(port).await;
         }
     });
     // Each port held for its node's restart, so a parallel test can't take it meanwhile.
@@ -552,11 +547,7 @@ impl Rig {
             let _ = stop.send(());
         }
         let port = self.ports[i];
-        self.rt.block_on(eventually("the node to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err()
-        }));
+        self.rt.block_on(stopped(port));
         self.held[i] = Some(HeldPort::take(port));
     }
 
@@ -988,12 +979,7 @@ fn an_operators_fence_after_a_restart_still_waits_for_the_peers_and_unfence_asks
     }
     rt.block_on(async {
         for port in ports {
-            eventually("the node to stop", async || {
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_err()
-            })
-            .await;
+            stopped(port).await;
         }
     });
     // Each port held for its node's restart, so a parallel test can't take it meanwhile.
@@ -1772,11 +1758,7 @@ fn in_a_two_node_cluster_a_node_stops_serving_within_its_lease_when_the_other_is
     let a = ports[0];
     // a restarts on its directory and database: its p1 waits for both nodes' grants.
     let _ = stops[0].take().unwrap().send(());
-    rt.block_on(eventually("a to stop", async || {
-        tokio::net::TcpStream::connect(("127.0.0.1", a))
-            .await
-            .is_err()
-    }));
+    rt.block_on(stopped(a));
     let l = std::net::TcpListener::bind(("127.0.0.1", a)).unwrap();
     let (stop, _) = data_node_full(
         &rt,

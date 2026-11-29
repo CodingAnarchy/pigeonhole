@@ -411,7 +411,7 @@ fn a_promote_before_a_moves_commit_point_ends_the_move_in_its_map() {
             .expect("stopped after the stamp");
         assert_eq!(record(b).await.map(|r| r.1), Some(MovePhase::HandingOver));
         within(super::super::promote::promote(
-            &t.args, "p1", "b", false, None,
+            &t.args, "p1", "b", false, false, None,
         ))
         .await
         .unwrap_or_else(|e| panic!("the promote: {}", e.message()));
@@ -1300,11 +1300,7 @@ fn a_feed_on_a_new_owner_not_yet_confirmed_subscribes_and_gets_the_first_write_a
     for i in [0, 1] {
         let _ = t.stops.remove(0);
         let port = t.ports[i];
-        t.rt.block_on(eventually("the node to stop", async || {
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err()
-        }));
+        t.rt.block_on(stopped(port));
     }
     let mut feed = t.rt.block_on(async {
         client(c)
@@ -1432,11 +1428,7 @@ fn a_node_the_newest_map_removed_doesnt_count_toward_its_majority() {
     });
     // b stops; c takes v2 alone.
     let _ = t.stops.remove(1);
-    t.rt.block_on(eventually("b to stop", async || {
-        tokio::net::TcpStream::connect(("127.0.0.1", b))
-            .await
-            .is_err()
-    }));
+    t.rt.block_on(stopped(b));
     t.rt.block_on(async {
         client(c)
             .await

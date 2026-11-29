@@ -2519,6 +2519,79 @@ mod tests {
         db.close().unwrap();
     }
 
+    /// perf287's R2 on #836: a snapshot call that reached the failed engine before the swap
+    /// and is refused by it after (its view released) is retried on the recovered engine and
+    /// tagged with that one's generation, so it reads. Tagged with the generation the call
+    /// started in, it would fail every read with `SnapshotExpired`. The call is held by a
+    /// test hook between entering the old engine and loading its view, so the refusal and
+    /// the retry happen for certain (#2271: the test in `tests/recovery.rs` accepts an
+    /// expired snapshot, which is also what the mis-tagged one gives).
+    #[test]
+    fn a_snapshot_refused_across_the_swap_is_retried_and_reads_on_the_new_engine() {
+        let vfs: VfsRef = pigeonhole_io::sim::SimVfs::new(2271);
+        let options = Options::default()
+            .vfs(Arc::clone(&vfs))
+            .shards(1)
+            .pin_threads(false)
+            .write_stall_timeout(Duration::from_secs(30))
+            .auto_recover(crate::Recovery::Any);
+        let db = Pigeonhole::open(Path::new("/db/retried.phdb"), options).unwrap();
+        let t = db
+            .table("t")
+            .unwrap()
+            .family("f", crate::Family::default())
+            .create_if_missing()
+            .unwrap();
+        t.mutate(b"row").put("f", b"q", b"v").commit().unwrap();
+        // The snapshot call, held inside the first engine before it loads its view.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let engine = db.engine().to_arc();
+        engine.on_next(
+            pigeonhole_engine::HookSite::SnapshotViewLoad,
+            Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = go_rx.recv();
+            }),
+        );
+        let taker = std::thread::spawn({
+            let db = db.clone();
+            move || db.snapshot()
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the snapshot call entered the first engine");
+        // The engine fails and is recovered in place: the swap, then the old view's release.
+        engine.inject(pigeonhole_engine::Fault::NextApply, true);
+        let e = t
+            .mutate(b"unknown")
+            .put("f", b"q", b"v")
+            .commit()
+            .unwrap_err();
+        assert_eq!(e.code(), crate::ErrorCode::OutcomeUnknown);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while db.is_failed() || db.recovery_stats().recoveries != 1 {
+            assert!(Instant::now() < deadline, "{:?}", db.recovery_stats());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let released = Instant::now() + Duration::from_secs(30);
+        // The hook fired once, for the held call: this one runs through, and is refused once
+        // the first engine's view is released.
+        while engine.snapshot().is_ok() {
+            assert!(Instant::now() < released, "the first engine kept its view");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(engine);
+        // Let go: the first engine refuses, and the call runs again on the recovered one.
+        let _ = go_tx.send(());
+        let snap = taker.join().unwrap().expect("the retried snapshot");
+        let got = t.get_at(&snap, b"row", "f", b"q");
+        assert!(matches!(&got, Ok(Some(_))), "{got:?}");
+        drop(snap);
+        drop(t);
+        db.close().unwrap();
+    }
+
     /// D265: the engine behind the handle is swapped for one reopened on the first one's
     /// handover, as the recovery supervisor does. Table handles keep working on the new
     /// engine; a snapshot, a scan and a transaction from the old one expire.

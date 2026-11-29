@@ -323,7 +323,7 @@ impl Node {
         {
             Ok(f) => f,
             Err(e) => {
-                sources.give_back(&id, source);
+                self.give_back_tail_source(&id, source);
                 return Err(match e.code() {
                     pigeonhole::ErrorCode::FeedExpired => ApiError::failed_precondition(format!(
                         "partition {id}'s tail is lost: its old file's change feed no longer \
@@ -337,6 +337,7 @@ impl Node {
         };
         let (tx, rx) = mpsc::channel(4);
         let (after, token) = (r.after_seqno, r.token.to_vec());
+        let node = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("phdb-tail-source".into())
             .spawn(move || {
@@ -348,11 +349,31 @@ impl Node {
                 if let Err(e) = outcome {
                     let _ = tx.try_send(Err(e));
                 }
-                sources.give_back(&id, source);
+                match node.upgrade() {
+                    Some(node) => {
+                        #[cfg(test)]
+                        seams::hold_give_back(&node.dir);
+                        node.give_back_tail_source(&id, source);
+                    }
+                    None => sources.give_back(&id, source),
+                }
                 drop(slot);
             })
             .map_err(|e| ApiError::internal(format!("starting the tail source's thread: {e}")))?;
         Ok(TailStream(rx))
+    }
+
+    /// Gives `source` back idle, then closes it at once if this node's map no longer holds
+    /// its tail PENDING (#2300). The replay's end reaches the new owner before this thread
+    /// gets here, so the DONE map can install while the source is still busy, and the
+    /// install's [`TailSources::close_settled`] passes a busy source by. Idle first, then the
+    /// map: an install that stores its map after this read finds the source idle and closes
+    /// it itself.
+    fn give_back_tail_source(&self, id: &str, source: Source) {
+        self.tail_sources.give_back(id, source);
+        if let Ok(map) = self.get_map() {
+            self.tail_sources.close_settled(&map, &self.id);
+        }
     }
 
     /// Whether this node may serve `r` now (Amendment 2's M2): its map holds a PENDING tail of
@@ -727,6 +748,45 @@ fn send_within(
                 item = back;
                 std::thread::sleep(SEND_RETRY);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod seams {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
+
+    /// Cluster directories whose tail source thread waits, after its stream's last message and
+    /// before it gives the source back, until the test removes the directory (#2300). Each
+    /// lets its count of give-backs pass first.
+    pub(crate) static HOLD_GIVE_BACK: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+
+    /// The inspection seam: each cluster directory whose source thread reached the hold.
+    pub(crate) static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn hold_give_back(dir: &Path) {
+        let lock = || {
+            HOLD_GIVE_BACK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        {
+            let mut holds = lock();
+            let Some((_, pass)) = holds.iter_mut().find(|(d, _)| d == dir) else {
+                return;
+            };
+            if *pass > 0 {
+                *pass -= 1;
+                return;
+            }
+        }
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(dir.to_path_buf());
+        while lock().iter().any(|(d, _)| d == dir) {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

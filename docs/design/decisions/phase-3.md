@@ -5296,3 +5296,19 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
 5. The guide and perf287's numbers.
 
 **Design:** the note on #2149 (rev 2, with simp724's and feed1248's reviews, mapped point by point in its §16).
+
+<a id="d337"></a>
+## D337 — Recovery's end of log: a later segment nothing chains to is corruption (audit120; coordinator, 2026-11-28; wal, #2283, #2279)
+
+**Problem (#2283).** Replay ends the log at the first epoch E that no segment header names as its `prev_epoch`. #2279 lost a segment's header (a racing `allocate` truncated its slot) while later segments were intact: recovery ended the log before the lost segment and dropped every synced commit after it, without an error.
+
+**Decided:**
+- **The rule.** When no header chains from E, and a valid segment header has an epoch above E, recovery fails with a corruption error instead of ending the log at E. A reader rule only: no byte on disk changes.
+- **Why a higher epoch proves a loss.** A header is written only once every segment before it is durable (FORMAT §10.1 rule 1), and a recycled or retained slot's stale header has an epoch below the checkpoint's. Frames kept without their header are in no header and never count.
+- **What the rule depends on.** The stream recycles or retains a slot only below a checkpoint the engine has already made durable (`Wal::checkpoint`'s contract). A change that let it recycle against a checkpoint not yet durable would make this rule refuse good files after a crash.
+- **No override.** There's no option to open past the break; `phdb check` already reports the unreachable segment. The error says to run it and to restore from a backup.
+- **A file already reopened past such a break keeps opening.** A build before this rule ended the log at E and started a segment at max seen + 3 (D209) chained to E, so E has a successor and the rule doesn't fire. The orphaned segments stay reported by `phdb check` ("not reachable from the checkpoint").
+- **1.4.0 only**, not backported.
+
+**Rejected.**
+- *Failing on any header the chain doesn't reach:* it would refuse files that a pre-D337 build already reopened, whose data is no more recoverable by refusing.
