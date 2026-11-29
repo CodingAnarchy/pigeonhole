@@ -376,6 +376,23 @@ pub(crate) enum Coverage {
     NotCovered(Pos),
     /// No grantor answered flagged, but no majority answered clear either.
     Unknown,
+    /// `phdb cluster promote --allow-loss` went ahead where the rule refused.
+    ForcedLoss,
+}
+
+impl Coverage {
+    /// For a report.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Unspecified => "unspecified: replica_acks 0".into(),
+            Self::Covered => "covered: no acknowledged write is lost".into(),
+            Self::NotCovered(from) => {
+                format!("not covered: writes acknowledged from {} may be lost", shown(*from))
+            }
+            Self::Unknown => "unknown: no majority knew the partition clear of a fallback".into(),
+            Self::ForcedLoss => "forced: --allow-loss, acknowledged writes may be lost".into(),
+        }
+    }
 }
 
 /// The replica a down partition fails over to, and what the failover can claim.
@@ -428,21 +445,42 @@ pub(crate) fn coverage(
 }
 
 /// `(seqno, n)`, for a reason.
-fn shown(p: Pos) -> String {
+pub(crate) fn shown(p: Pos) -> String {
     format!("({}, {})", p.seqno, p.n)
 }
 
-/// The replica a covered `p` fails over to (design §8's candidate rule), or why none: at
-/// least `R − k + 1` of its replicas answer with a copy in P's history (simp724's M2: a copy
-/// left from an older history could answer high), and only one at M, the highest applied
-/// position among them, is chosen, if it passes D330's other checks. A copy bootstrapping,
-/// or behind, answers low: that only understates, so it counts. Below M a failover would
-/// lose acknowledged writes, so P waits instead.
+/// Design §8's candidate rule for a covered partition: the replicas at M that can take it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AtM {
+    /// The highest applied position among the counted answers.
+    pub(crate) m: Pos,
+    /// The replicas at M that pass D330's other checks, in map order.
+    pub(crate) eligible: Vec<String>,
+    /// Why none does, when `eligible` is empty.
+    pub(crate) why: String,
+}
+
+/// The replica a covered `p` fails over to (design §8's candidate rule), or why none.
 fn covered_choice(
     map: &ClusterMap,
     p: &proto::Partition,
     statuses: &HashMap<String, NodeStatus>,
 ) -> Result<String, String> {
+    let at = candidates(map, p, statuses)?;
+    at.eligible.first().cloned().ok_or(at.why)
+}
+
+/// Design §8's candidate rule (the writer's failover and `promote --old-unreachable`): at
+/// least `R − k + 1` of P's replicas answer with a copy in P's history (simp724's M2: a copy
+/// left from an older history could answer high), or `Err` with why not. Of them, only those
+/// at M, the highest applied position, can take P, if they pass D330's other checks. A copy
+/// bootstrapping, or behind, answers low: that only understates, so it counts. Below M a
+/// failover would lose acknowledged writes.
+pub(crate) fn candidates(
+    map: &ClusterMap,
+    p: &proto::Partition,
+    statuses: &HashMap<String, NodeStatus>,
+) -> Result<AtM, String> {
     let k = p.replica_acks as usize;
     let need = (p.replicas.len() + 1).saturating_sub(k).max(1);
     let mut counted: Vec<(&String, &LocalPartition, &NodeStatus)> = Vec::new();
@@ -491,6 +529,7 @@ fn covered_choice(
         .max()
         .unwrap_or_default();
     let mut at_m = Vec::new();
+    let mut eligible = Vec::new();
     let mut why = Vec::new();
     for (r, lp, st) in counted.iter().filter(|(_, lp, _)| applied(lp) == m) {
         at_m.push(r.as_str());
@@ -513,14 +552,18 @@ fn covered_choice(
             why.push(format!("{r}: {no}"));
             continue;
         }
-        return Ok((*r).clone());
+        eligible.push((*r).clone());
     }
-    Err(format!(
-        "replica {} holds the newest writes, at {}, but {}",
-        at_m.join(" and "),
-        shown(m),
-        why.join("; ")
-    ))
+    Ok(AtM {
+        m,
+        eligible,
+        why: format!(
+            "replica {} holds the newest writes, at {}, but {}",
+            at_m.join(" and "),
+            shown(m),
+            why.join("; ")
+        ),
+    })
 }
 
 /// The replica down partition `p` fails over to, or why none: the module doc's rules, the

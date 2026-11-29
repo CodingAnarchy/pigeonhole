@@ -17,9 +17,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::cli::{NodeArgs, connect, report, request, set_map, url_of};
+use super::failover::{self, Coverage};
 use super::moving::{At, serving};
 use crate::exit::Failure;
 use crate::output::Report;
+use crate::serve::acks::Pos;
 use crate::serve::proto::{self, GetMapRequest, StatusRequest};
 
 /// A test's fault seam: the next promote through each of these `--node` URLs stops after
@@ -48,6 +50,10 @@ const SETTLE_WAIT: Duration = Duration::from_secs(3);
 /// latency: [`settle`] measures from when it sent the call, before the copy's reading
 /// (feed1248's N2 on #2184).
 const SETTLE_SLACK: Duration = Duration::from_millis(200);
+
+/// How long a promote of a `replica_acks` partition waits, without `--timeout`, for its copy
+/// to apply through what the fenced owner acknowledged (D335 PR 3a).
+const ACK_WAIT: Duration = Duration::from_secs(60);
 
 /// Fences `partition` again on its owner at `url`, within [`SETTLE_WAIT`]: the answer
 /// comes once its feed's durable frontier has reached its last commit (feed1248's S1 on
@@ -178,6 +184,7 @@ pub(crate) async fn promote(
     partition: &str,
     to: &str,
     old_unreachable: bool,
+    allow_loss: bool,
     timeout: Option<Duration>,
 ) -> Result<Report, Failure> {
     let m = map_of(args).await?;
@@ -248,6 +255,22 @@ pub(crate) async fn promote(
             )));
         }
         lp
+    };
+    // D335 PR 3a: a partition with `replica_acks` loses no write its owner acknowledged.
+    let coverage = if p.replica_acks > 0 {
+        let to_url = url(to).unwrap_or_default();
+        covered(
+            args,
+            &m,
+            &p,
+            (to, &to_url),
+            owner.as_ref(),
+            allow_loss,
+            timeout,
+        )
+        .await?
+    } else {
+        Coverage::Unspecified
     };
     // A fenced owner takes no commit and still streams its feed (Follow is lease-gated,
     // not fence-gated, D328's M1). The operator's fence, once more, answers when the owner's
@@ -326,6 +349,10 @@ pub(crate) async fn promote(
         ],
         Value::Null,
     );
+    if coverage != Coverage::Unspecified {
+        r.document
+            .insert("coverage".into(), json!(coverage.describe()));
+    }
     if !done.warnings.is_empty() {
         r.document.insert("warnings".into(), json!(done.warnings));
     }
@@ -339,6 +366,133 @@ pub(crate) async fn promote(
         );
     }
     Ok(r)
+}
+
+/// D335 PR 3a (design §8): whether promoting `p`'s copy on `to` (its id and URL) keeps every
+/// write `p`'s owner acknowledged, or why not, which refuses it unless `allow_loss`.
+/// - **An owner the operator fenced** answers its acked position, and its fence stops new
+///   acknowledgements: the copy is waited for (`timeout`, else [`ACK_WAIT`]) until it
+///   applied through it. Its in-doubt shares refuse it: until D335 PR 4 replicas don't hold
+///   prepares, so the promote would drop them (simp724's S3). So does a fallback it
+///   answered writes in without their acks.
+/// - **Otherwise** (the owner unreachable, closed, or fenced for its lease: what it
+///   acknowledged isn't known or isn't final), the candidate rule decides, as the writer's
+///   failover does: `to` must be a replica at M, and a majority must know P clear.
+///
+/// A copy that isn't a following replica was closed or stamped by an earlier run of this
+/// promote, and checked then.
+async fn covered(
+    args: &NodeArgs,
+    m: &proto::ClusterMap,
+    p: &proto::Partition,
+    (to, to_url): (&str, &str),
+    owner: Option<&proto::LocalPartition>,
+    allow_loss: bool,
+    timeout: Option<Duration>,
+) -> Result<Coverage, Failure> {
+    use proto::LocalPartitionState as S;
+    let refuse = |why: String| {
+        if allow_loss {
+            eprintln!("phdb cluster promote: warning: --allow-loss: {why}");
+            Ok(Coverage::ForcedLoss)
+        } else {
+            Err(Failure::usage(&format!(
+                "{why}. --allow-loss promotes it anyway, recording that acknowledged writes \
+                 may be lost"
+            )))
+        }
+    };
+    let copy = row_on(args, to_url, &p.id).await?;
+    if !copy
+        .as_ref()
+        .is_some_and(|lp| lp.role() == proto::PartitionRole::Replica)
+    {
+        return Ok(Coverage::Unspecified);
+    }
+    if let Some(lp) = owner.filter(|lp| {
+        lp.state() == S::Fenced && lp.fence_reason() == proto::FenceReason::Operator
+    }) {
+        if lp.in_doubt > 0 {
+            return refuse(format!(
+                "node {:?} holds {} transaction share(s) of {} in doubt (oldest {}): replicas \
+                 don't hold prepares yet, so the promote would drop them. Decide them first \
+                 (phdb cluster txn-decide)",
+                p.node, lp.in_doubt, p.id, lp.in_doubt_oldest_xid
+            ));
+        }
+        if let Some(from) = &lp.degraded_from {
+            return refuse(format!(
+                "node {:?} answered writes of {} without replica acks from {} (its ASYNC \
+                 fallback), so the copy may lack them",
+                p.node,
+                p.id,
+                failover::shown(Pos::from(from))
+            ));
+        }
+        let Some(target) = lp.acked_position.as_ref().map(Pos::from) else {
+            // No replica ever acknowledged: with `replica_acks`, no write was answered.
+            return Ok(Coverage::Covered);
+        };
+        let wait = timeout.unwrap_or(ACK_WAIT);
+        let since = tokio::time::Instant::now();
+        loop {
+            let at = row_on(args, to_url, &p.id)
+                .await?
+                .and_then(|lp| lp.replica_applied_position)
+                .as_ref()
+                .map(Pos::from)
+                .unwrap_or_default();
+            if at >= target {
+                return Ok(Coverage::Covered);
+            }
+            if since.elapsed() > wait {
+                return refuse(format!(
+                    "node {to:?}'s copy of {} applied through {} in {wait:?}, short of {}, \
+                     which its owner acknowledged",
+                    p.id,
+                    failover::shown(at),
+                    failover::shown(target)
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    let ops = CliOps {
+        args,
+        map: m,
+        timeout,
+    };
+    let statuses: HashMap<String, proto::NodeStatus> = ops
+        .survey(SURVEY_WAIT)
+        .await?
+        .into_iter()
+        .filter_map(|(id, st)| st.map(|st| (id, st)))
+        .collect();
+    match failover::coverage(m, p, &statuses) {
+        Coverage::Covered => match failover::candidates(m, p, &statuses) {
+            Ok(at) if at.eligible.iter().any(|r| r == to) => Ok(Coverage::Covered),
+            Ok(at) if at.eligible.is_empty() => refuse(at.why),
+            Ok(at) => refuse(format!(
+                "node {to:?} isn't at the newest acknowledged writes of {}, {}: promote {} \
+                 instead",
+                p.id,
+                failover::shown(at.m),
+                at.eligible.join(" or ")
+            )),
+            Err(why) => refuse(why),
+        },
+        Coverage::NotCovered(from) => refuse(format!(
+            "{}'s owner answered writes without replica acks from {} (its ASYNC fallback), so \
+             they may be lost",
+            p.id,
+            failover::shown(from)
+        )),
+        _ => refuse(format!(
+            "no majority of the map's nodes knows {} clear of a fallback at epoch {}, so the \
+             promote can't tell that no acknowledged write is lost",
+            p.id, p.epoch
+        )),
+    }
 }
 
 /// How a promote was asked for.
