@@ -313,7 +313,9 @@ pub(crate) enum ClusterCommand {
         /// Give up the wait for `--to` to serve the partition once the map gives it to it
         /// after SECS (at least 1), as `move --timeout` does. The error names the node's last
         /// `status` line for the partition. The wait asks the node every 200 ms. Without it,
-        /// the wait goes on as long as it takes, saying every 10 s what it waits for.
+        /// the wait goes on as long as it takes, saying every 10 s what it waits for. On a
+        /// partition with `replica_acks` and an owner you fenced, it also bounds the wait
+        /// for `--to` to apply the owner's acknowledged writes (60 s without it).
         #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
         timeout: Option<u64>,
     },
