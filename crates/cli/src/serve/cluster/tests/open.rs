@@ -331,6 +331,8 @@ fn opened_off_the_others_cores_alone() {
     let part = |id: &str| Partition {
         replica_acks: 0,
         replica_ack_policy: 0,
+        replicas_leaving: Vec::new(),
+        replica_acks_failover: None,
         id: id.into(),
         node: "a".into(),
         epoch: 1,

@@ -296,7 +296,7 @@ pub(crate) fn abandoned_for_owner(
             continue;
         }
         for q in m.partitions.iter_mut().filter(|q| q.id == p.id) {
-            if q.node != e.to && !q.replicas.contains(&e.to) {
+            if q.node != e.to && !super::map::holds_copy(q, &e.to) {
                 q.replicas.push(e.to.clone());
             }
         }

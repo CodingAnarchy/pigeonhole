@@ -183,7 +183,8 @@ pub(crate) fn validate(map: &ClusterMap, loopback_only: bool) -> Result<(), Refu
             && k as usize > p.replicas.len() + p.replicas_leaving.len()
         {
             return Err(format!(
-                "partition {:?}'s replica_acks_failover {k} is more than its replicas and those                  leaving, {}",
+                "partition {:?}'s replica_acks_failover {k} is more than its replicas and those \
+                 leaving, {}",
                 p.id,
                 p.replicas.len() + p.replicas_leaving.len()
             ));
@@ -1957,7 +1958,10 @@ pub(crate) fn config_transition(current: &ClusterMap, next: &ClusterMap) -> Resu
             .collect();
         if !gone.is_empty() {
             why.push(format!(
-                "partition {}: replica {} would leave at once, which a failover counts                  (replica_acks {}). Remove it in two steps: list it in replicas_leaving instead;                  the map's writer drops it once the owner holds every acknowledged write                  without it",
+                "partition {}: replica {} would leave at once, which a failover counts \
+                 (replica_acks {}). Remove it in two steps: list it in replicas_leaving instead; \
+                 the map's writer drops it once the owner holds every acknowledged write \
+                 without it",
                 p.id,
                 gone.iter()
                     .map(|r| r.as_str())
@@ -1968,7 +1972,9 @@ pub(crate) fn config_transition(current: &ClusterMap, next: &ClusterMap) -> Resu
         }
         if failover_acks(p) > failover_acks(q) {
             why.push(format!(
-                "partition {}: replica_acks would rise from {} to {} at once. Raise it in two                  steps: set replica_acks_failover to {} with it; the map's writer clears that                  once the owner holds every acknowledged write on {} replicas",
+                "partition {}: replica_acks would rise from {} to {} at once. Raise it in two \
+                 steps: set replica_acks_failover to {} with it; the map's writer clears that \
+                 once the owner holds every acknowledged write on {} replicas",
                 p.id,
                 failover_acks(q),
                 failover_acks(p),

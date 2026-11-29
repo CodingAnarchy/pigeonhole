@@ -128,7 +128,8 @@ pub(crate) async fn leave_replicas(
     let Some(p) = m.partitions.iter().find(|p| p.id == partition) else {
         return Ok(false);
     };
-    if !p.replicas.iter().any(|r| r == to) {
+    let leaving = p.replicas_leaving.iter().any(|r| r == to);
+    if !p.replicas.iter().any(|r| r == to) && !leaving {
         return Ok(false);
     }
     let Some(url) = m
@@ -139,6 +140,12 @@ pub(crate) async fn leave_replicas(
     else {
         return Err(Failure::usage(&format!("the map has no node {to:?}")));
     };
+    // D335 PR 3b: already leaving (cli692's S1 on #2312): its removal's first step is in
+    // the map, so only the wait for the writer's second is left.
+    if leaving {
+        wait_closed(args, &url, partition, to).await?;
+        return Ok(true);
+    }
     let mut m1 = m.clone();
     m1.map_version += 1;
     for q in m1.partitions.iter_mut().filter(|q| q.id == partition) {
@@ -977,7 +984,8 @@ async fn abandon_unstamped(
     let mut back = m.clone();
     let mut readd = false;
     for q in back.partitions.iter_mut().filter(|q| q.id == partition) {
-        if q.node != to && !q.replicas.iter().any(|r| r == to) {
+        // A copy still leaving stays so (cli692's Q2 on #2312): its node holds it open.
+        if q.node != to && !super::map::holds_copy(q, to) {
             q.replicas.push(to.to_owned());
             readd = true;
         }
