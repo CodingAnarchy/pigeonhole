@@ -330,6 +330,7 @@ fn opened_off_the_others_cores_alone() {
     let port = listener.local_addr().unwrap().port();
     let part = |id: &str| Partition {
         replica_acks: 0,
+        replay_tail: None,
         replica_ack_policy: 0,
         id: id.into(),
         node: "a".into(),
@@ -372,6 +373,7 @@ fn opened_off_the_others_cores_alone() {
         balancer: Default::default(),
         balance: Default::default(),
         balancer_events: Default::default(),
+        replay_tails: false,
         adopted_features: Vec::new(),
     };
     super::super::write_map(&dir, &super::super::map::canonical_json(&map)).unwrap();

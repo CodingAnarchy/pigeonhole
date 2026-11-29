@@ -196,10 +196,10 @@ No library call, and two wire fields plus a reserved one activated, all in `clus
   - A replay is running: nothing.
   - Otherwise, at most once per failover window: close the old node's partition if it's still open there, fenced (a source is a closed file, M2); else start the replay on the owner (`Cluster.ReplayTail`), which resumes from its mark.
 - **A DONE or DISCARDED tail with `failover_rejoin`,** while the old node still holds the file the event names (its `from_epoch`, closed, with no tail source open), at most once per failover window:
-  - add the node to `replicas` (one step, under D335 too);
-  - then `drop-partition` there, which now allows the old owner's file at a settled tail's `from_epoch` beside R1's promote orphan, and opens the listed copy at once;
+  - `drop-partition` there first (the node isn't listed, so its checks pass as they stand), then add the node to `replicas` (one step, under D335 too), whose install opens the copy;
   - or `close` first, if the partition is still open there, fenced.
   - The file the event names is the once-only condition: once it's moved aside, the event names nothing on the node, so an operator who drops the replica later isn't overridden.
+  - **The window between the two** (the coordinator's choice of order over a marker field): an add that fails after the drop is owed in the writer's memory and retried. Only a crash or a change of writer in between loses it, and leaves the node out with its old file aside, which the operator adds back as with the flag off. No write is at stake: the tail is DONE or DISCARDED.
 
 **A fix to 3a:** a dry run reported the mark it read up to, so a finished dry run met C4's test, and a hand-made DONE at its end passed `check_tails`. A dry run now reports its durable mark, and only a real replay can look finished.
 

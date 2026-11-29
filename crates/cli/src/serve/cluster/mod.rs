@@ -343,6 +343,11 @@ pub(crate) struct Node {
     /// D336 PR 4: as the map's writer, when it last asked an old node or started a replay
     /// for each (partition, event's `to_epoch`) ([`tail_auto`]).
     tail_steps: Mutex<HashMap<(String, u64), tokio::time::Instant>>,
+    /// D336 PR 4: as the map's writer, the rejoins whose old file it moved aside and whose
+    /// node it hasn't added to the replicas yet ([`tail_auto`]).
+    rejoins_owed: Mutex<HashSet<(String, u64)>>,
+    /// D336 PR 4: a pass of [`Node::tend_tails`] runs (one at a time).
+    tending_tails: std::sync::atomic::AtomicBool,
 }
 
 impl Node {
@@ -377,6 +382,8 @@ impl Node {
             tail_sources: Arc::default(),
             replays: tail_replay::Replays::default(),
             tail_steps: Mutex::default(),
+            rejoins_owed: Mutex::default(),
+            tending_tails: std::sync::atomic::AtomicBool::new(false),
             grants,
             degraded: degraded::Records::new(dir),
             joint_seen: Mutex::new(None),

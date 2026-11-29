@@ -14,12 +14,14 @@
 //!     its mark after a crash or a stop.
 //! - **DONE or DISCARDED, with `failover_rejoin`:** while the old node still holds the file
 //!   the event names (its epoch, closed, no tail source open), the old node rejoins.
-//!   - Not yet among the replicas: the writer adds it (one step, under D335 too).
-//!   - Listed: the old file is moved aside on the node (`drop-partition`, which allows it for
-//!     a settled tail), and its copy opens and bootstraps.
+//!   - The old file is moved aside on the node first (`drop-partition`: the node isn't
+//!     listed, so nothing stops it), then the node is added to `replicas` (one step, under
+//!     D335 too), and its copy opens and bootstraps.
 //!   - Still open there, fenced: closed first.
-//!   - Once the file is the copy's, or gone, the event names nothing there, so an operator
-//!     who later drops the replica isn't overridden.
+//!   - Once the file is gone, the event names nothing there, so an operator who later drops
+//!     the replica isn't overridden (the coordinator's order). An add that fails after the
+//!     drop is owed and retried; only a crash or a change of writer between the two leaves
+//!     the node out, its old file aside, for the operator to add as with the flag off.
 
 use super::*;
 use crate::serve::proto::{
@@ -27,12 +29,51 @@ use crate::serve::proto::{
 };
 
 impl Node {
+    /// [`Node::tend_tails`] in a task of its own, after a lease round's duties: one pass at a
+    /// time, and a round that finds one running leaves it.
+    pub(crate) fn spawn_tend_tails(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.tending_tails.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        /// Clears `tending_tails` however the pass ends, a panic included.
+        struct Done(std::sync::Weak<Node>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                if let Some(node) = self.0.upgrade() {
+                    node.tending_tails.store(false, Ordering::Release);
+                }
+            }
+        }
+        let done = Done(Arc::downgrade(self));
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            if let Some(node) = done.0.upgrade() {
+                node.tend_tails().await;
+            }
+            drop(done);
+        });
+    }
+
     /// The writer's duty, each round: every old owner's tail it replays on its own, and
     /// every old owner it rejoins. Nothing while this node isn't the map's writer.
     pub(crate) async fn tend_tails(self: &Arc<Self>) {
         let Ok(current) = self.get_map() else {
             return;
         };
+        // Only the events still in the map keep their pacing and owed rejoins (simp724's N1).
+        let live: HashSet<(String, u64)> = current
+            .failovers
+            .iter()
+            .map(|e| (e.partition.clone(), e.to_epoch))
+            .collect();
+        self.tail_steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| live.contains(k));
+        self.rejoins().retain(|k| live.contains(k));
         if super::schema::writer(&current) != self.id {
             return;
         }
@@ -154,8 +195,10 @@ impl Node {
         Ok(())
     }
 
-    /// `e`'s old node rejoins partition `p` as a replica, a step a round, while it still
-    /// holds the old file `e` names.
+    /// `e`'s old node rejoins partition `p` as a replica: its old file moved aside first,
+    /// then the node added to `replicas`, a step a round, while it still holds the old file
+    /// `e` names. The file is the once-only condition: once it's gone, the event names
+    /// nothing on the node, so a replica the operator drops later is never added back.
     async fn rejoin(
         self: &Arc<Self>,
         current: &proto::ClusterMap,
@@ -163,7 +206,18 @@ impl Node {
         e: &proto::FailoverEvent,
     ) -> Result<(), ApiError> {
         let n = &e.from;
+        let key = (p.id.clone(), e.to_epoch);
         if p.node == *n || !current.nodes.iter().any(|x| x.id == *n) {
+            self.forget_rejoin(&key);
+            return Ok(());
+        }
+        // Dropped here for the rejoin, and not added yet (a map conflict, a lost lease): the
+        // add again, now the file is gone. Only a crash or a change of writer between the
+        // two loses this, and leaves the node out with its old file aside, as with
+        // `failover_rejoin` off.
+        if self.rejoin_owed(&key) {
+            self.add_replica(p, e).await?;
+            self.forget_rejoin(&key);
             return Ok(());
         }
         // A settled event stays in the map's last 16 long after its rejoin: its old node is
@@ -184,13 +238,35 @@ impl Node {
                 self.replays.count_auto(&p.id, "closed");
                 Ok(())
             }
-            _ if p.replicas.contains(n) => {
+            // Listed already (the operator's own rejoin, mid-way): the copy's open is theirs.
+            _ if p.replicas.contains(n) => Ok(()),
+            _ => {
                 self.on_old_node(n, &p.id, OldNodeStep::Drop).await?;
                 self.replays.count_auto(&p.id, "dropped");
+                self.owe_rejoin(&key);
+                self.add_replica(p, e).await?;
+                self.forget_rejoin(&key);
                 Ok(())
             }
-            _ => self.add_replica(p, e).await,
         }
+    }
+
+    fn rejoins(&self) -> std::sync::MutexGuard<'_, HashSet<(String, u64)>> {
+        self.rejoins_owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn rejoin_owed(&self, key: &(String, u64)) -> bool {
+        self.rejoins().contains(key)
+    }
+
+    fn owe_rejoin(&self, key: &(String, u64)) {
+        self.rejoins().insert(key.clone());
+    }
+
+    fn forget_rejoin(&self, key: &(String, u64)) {
+        self.rejoins().remove(key);
     }
 
     /// Adds `e`'s old node to `p`'s replicas, in the map as it is now.

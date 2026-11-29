@@ -1471,8 +1471,12 @@ fn an_old_owners_tail_replays_on_its_own_where_replay_tails_is_on() {
         );
         assert!(done.replayed_through > 0, "{done:?}");
         assert_eq!(get_in(a, "t0", "k1").await.unwrap(), Some(b"v1".to_vec()));
+        // Counted once each step returns, which can be a moment after the map shows it.
         for action in ["closed", "started", "done"] {
-            assert!(auto_steps(a, action).await >= 1, "{action}");
+            eventually(&format!("a's {action} step counted"), async || {
+                auto_steps(a, action).await >= 1
+            })
+            .await;
         }
         // With failover_rejoin off, c isn't added back.
         let p3 = map_of(a)
@@ -1527,7 +1531,10 @@ fn an_automatic_replay_stopped_part_way_resumes_on_its_own_and_applies_each_comm
             ),
             "{text}"
         );
-        assert!(auto_steps(a, "started").await >= 2, "one start, then the resume");
+        eventually("a's start and resume counted", async || {
+            auto_steps(a, "started").await >= 2
+        })
+        .await;
     });
 }
 
@@ -1594,7 +1601,10 @@ fn an_old_owner_rejoins_as_a_replica_once_its_tail_is_done_and_its_source_closed
         )
         .await;
         for action in ["rejoined", "dropped"] {
-            assert_eq!(auto_steps(a, action).await, 1, "{action}");
+            eventually(&format!("a's {action} step counted"), async || {
+                auto_steps(a, action).await == 1
+            })
+            .await;
         }
         // c's old file is moved aside, at the epoch the event names, not deleted.
         let aside = std::fs::read_dir(t.dirs[2].join(crate::serve::cluster::close::DROPPED))
@@ -1659,6 +1669,9 @@ fn an_old_owner_rejoins_as_a_replica_once_its_tail_is_discarded() {
         )
         .await;
         assert_eq!(get_in(a, "t0", "k1").await.unwrap(), None, "discarded");
-        assert_eq!(auto_steps(a, "rejoined").await, 1);
+        eventually("a's rejoined step counted", async || {
+            auto_steps(a, "rejoined").await == 1
+        })
+        .await;
     });
 }

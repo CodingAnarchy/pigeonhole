@@ -425,12 +425,9 @@ impl Node {
         }
         // D331 PR 6 (audit120's S1): a node the map still lists among the partition's
         // replicas keeps its copy, open or not (seeding, a failed open), now that a merge
-        // drops files with no operator looking. Two exceptions, a file at an epoch a failover
-        // event names for this node: (R1) a copy an unfinished promote stamped, which
-        // failover tells the operator to drop here (#2087); and (D336 PR 4) the old owner's
-        // file, once its tail is DONE or DISCARDED, which a rejoin as a replica drops so the
-        // copy's bootstrap can take its place.
-        let mut listed = false;
+        // drops files with no operator looking. One exception (R1): a copy an unfinished
+        // promote stamped, at an epoch a failover event names for this node, which failover
+        // tells the operator to drop here (#2087).
         if let Ok(map) = self.get_map()
             && let Some(p) = map
                 .partitions
@@ -448,15 +445,12 @@ impl Node {
             .ok()
             .flatten();
             let orphan = epoch.is_some_and(|e| {
-                use crate::serve::proto::TailState as T;
                 e != p.epoch
                     && map.failovers.iter().any(|f| {
                         f.kind() == crate::serve::proto::FailoverKind::Partition
                             && f.partition == id
-                            && ((f.to == self.id && f.to_epoch == e)
-                                || (f.from == self.id
-                                    && f.from_epoch == e
-                                    && matches!(f.tail_state(), T::Done | T::Discarded)))
+                            && f.to == self.id
+                            && f.to_epoch == e
                     })
             });
             if !orphan {
@@ -466,7 +460,6 @@ impl Node {
                     map.map_version
                 )));
             }
-            listed = true;
         }
         // A replica copy (D328) closes when a map drops it here.
         if self.replica_open(id) {
@@ -498,11 +491,6 @@ impl Node {
             "phdb serve: partition {id}'s files moved to {}: delete it once checked",
             lp.file
         );
-        // The map lists this node among its replicas (a rejoin): the copy opens now, not at
-        // the next map.
-        if listed {
-            self.open_missing_soon();
-        }
         Ok(lp)
     }
 }
