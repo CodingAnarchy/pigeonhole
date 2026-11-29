@@ -49,6 +49,49 @@ pub(crate) const RUN_BYTES: usize = 8 << 20;
 /// The default `--replica-run`.
 pub(crate) const RUN_EVENTS: usize = 256;
 
+/// The events a cluster replica copy gathers before it applies a run with no further
+/// message ready, unless the run's first event is [`COALESCE_WAIT`] old. Each apply is a
+/// cross-shard `GroupSync` on the shard threads the copy shares with the node's own
+/// partitions: applied as each message arrived, a loaded copy made thousands of small
+/// applies a second, whose thread hops and syncs were the owner's p99 at a fixed load
+/// (cli692's item 3 on #2267: about 3 → 10 ms). 128 and [`COALESCE_WAIT`]'s 2 ms were the
+/// box A/B's best (#2313; backported to 1.3.x, where every cluster copy is unacknowledged).
+const COALESCE_EVENTS: usize = 128;
+
+/// The longest a cluster replica copy holds a run for more events (see
+/// [`COALESCE_EVENTS`]): how much staler the copy may be than it would have been.
+const COALESCE_WAIT: Duration = Duration::from_millis(2);
+
+/// [`COALESCE_EVENTS`] and [`COALESCE_WAIT`] (or the tests' [`COALESCE`]) for a copy on
+/// `node`.
+fn coalesce(node: &super::cluster::Node) -> (usize, Duration) {
+    #[cfg(test)]
+    if let Some((_, most, wait)) = COALESCE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(d, _, _)| node.dir() == d)
+    {
+        return (*most, *wait);
+    }
+    #[cfg(not(test))]
+    let _ = node;
+    (COALESCE_EVENTS, COALESCE_WAIT)
+}
+
+/// Until when a run of `events` events, the first of which arrived `since`, is held for more
+/// at `now`, given `most` events and a `wait`: `None` applies it now.
+fn held_until(
+    events: usize,
+    since: Instant,
+    now: Instant,
+    most: usize,
+    wait: Duration,
+) -> Option<Instant> {
+    let until = since + wait;
+    (events < most && now < until).then_some(until)
+}
+
 /// The request header a client sends with a read on a replica to see its own writes (#1577):
 /// the seqno of its commit on the primary (`CommitInfo.seqno`, decimal). The replica waits,
 /// up to the request's deadline, until it has applied the primary's commits through it. A
@@ -605,6 +648,32 @@ pub(crate) static FAIL_PROMOTE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// as a copy that fell behind would: still fresh as of its last apply, until the bound.
 #[cfg(test)]
 pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The tests' fault seam: a replica copy on the node over one of these directories finds
+/// its owner's stream ended while it waits for the next message, as when the owner's
+/// connection drops (the owner died or was cut off). A test rig's stopped node keeps its
+/// served streams open while its process lives, so nothing else ends one there.
+#[cfg(test)]
+pub(crate) static END_STREAM: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The tests' seam: a replica copy on the node over one of these directories gathers runs
+/// with these events and wait in place of [`COALESCE_EVENTS`] and [`COALESCE_WAIT`].
+#[cfg(test)]
+pub(crate) static COALESCE: Mutex<Vec<(PathBuf, usize, Duration)>> = Mutex::new(Vec::new());
+
+/// The tests' inspection seam: for each node directory a test lists, the runs its cluster
+/// replica copies applied. Only a listed directory records, until the test removes it.
+#[cfg(test)]
+pub(crate) static WATCHED: Mutex<Vec<Watched>> = Mutex::new(Vec::new());
+
+/// What [`WATCHED`] holds for one node directory.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Watched {
+    pub dir: PathBuf,
+    /// Each run applied, by how many events it held: a queued backlog applied as one run.
+    pub runs: Vec<usize>,
+}
 
 /// The tests' inspection seam: the served database's path for each bootstrap that swapped
 /// its copy in (a failed attempt isn't one), so a test can tell a follower that resumed from
@@ -1335,14 +1404,29 @@ impl Replica {
         // waiting was made after the one read then. It's stamped with that time, not when
         // the loop got to it after an apply or a stall (#2162 item 1: a stall of D made a
         // copy look D fresher than it was).
+        // A run ready to apply, held for more until this instant, with what the last message
+        // said of the owner's frontier, checked once it's applied (#2313).
+        let mut held: Option<Held> = None;
         let mut waited_at = Instant::now();
-        loop {
+        'follow: loop {
             let queued = peeked.take().or_else(|| ready(&mut stream));
             let (next, at) = match queued {
                 Some(m) => (m, waited_at),
                 None => {
+                    let until = held.as_ref().map_or_else(Instant::now, |h| h.until);
                     let m = tokio::select! {
-                        m = stream.message() => m,
+                        m = self.message(&mut stream) => m,
+                        () = tokio::time::sleep_until(until.into()), if held.is_some() => {
+                            // Nothing more came in time: the held run applies now.
+                            let Some(h) = held.take() else { continue 'follow };
+                            if let Err(halt) = self.apply_run(&db, &mut run).await {
+                                return halt;
+                            }
+                            if let Err(halt) = self.applied_through(&db, h.caught_up, h.digest) {
+                                return halt;
+                            }
+                            continue 'follow;
+                        }
                         _ = stop.changed() => {
                             // Promote or shutdown: what arrived is applied first.
                             return match self.apply_run(&db, &mut run).await {
@@ -1357,10 +1441,22 @@ impl Replica {
             };
             let batch = match next {
                 Ok(Some(b)) => b,
-                Ok(None) => {
-                    return Halt::Failed(format!("{} ended the stream", self.primary()));
+                end => {
+                    let halt = match end {
+                        Err(status) => halt_of(&status),
+                        _ => Halt::Failed(format!("{} ended the stream", self.primary())),
+                    };
+                    // A run held for more applies before the stream's end returns, as every
+                    // run it heard did before holding: an owner that died or was fenced
+                    // leaves this copy, promoted say, with every write it had received
+                    // (feed1248's S1 on #2313).
+                    if held.take().is_some()
+                        && let Err(halt) = self.apply_run(&db, &mut run).await
+                    {
+                        return halt;
+                    }
+                    return halt;
                 }
-                Err(status) => return halt_of(&status),
             };
             {
                 let mut s = self.status();
@@ -1395,6 +1491,9 @@ impl Replica {
                     continue;
                 }
                 run.bytes += bytes.len();
+                if run.events.is_empty() {
+                    run.since = Some(at);
+                }
                 run.events.push(event);
                 if (run.events.len() >= self.config.run_events.max(1) || run.bytes >= RUN_BYTES)
                     && let Err(halt) = self.apply_run(&db, &mut run).await
@@ -1402,61 +1501,152 @@ impl Replica {
                     return halt;
                 }
             }
-            // The latency bound: no further message ready, so what arrived is applied now.
+            // The latency bound: no further message ready, so what arrived is applied now,
+            // or, on a cluster copy, held for more, up to `COALESCE_EVENTS` events or
+            // `COALESCE_WAIT` (#2313).
+            held = None;
             if !run.events.is_empty() {
                 peeked = ready(&mut stream);
-                if peeked.is_none()
-                    && let Err(halt) = self.apply_run(&db, &mut run).await
+                if peeked.is_none() {
+                    match self.hold_until(&run) {
+                        Some(until) => {
+                            held = Some(Held {
+                                until,
+                                caught_up: batch.caught_up,
+                                digest: batch.catalog_digest,
+                            });
+                        }
+                        None => {
+                            if let Err(halt) = self.apply_run(&db, &mut run).await {
+                                return halt;
+                            }
+                        }
+                    }
+                }
+            }
+            if run.events.is_empty() && peeked.is_none() {
+                if let Err(halt) = self.applied_through(&db, batch.caught_up, batch.catalog_digest)
                 {
                     return halt;
                 }
-            }
-            // Every event up to the batch's end is applied (#1853 part C2): the replica's
-            // catalog must now be its primary's at the same position. A different one is a
-            // schema change the primary's feed never delivered (one made under 1.1.x after a
-            // rollback: a drop, or a create nothing has written to, which no apply refuses),
-            // so the replica bootstraps again. A primary that sends no digest (1.2.x) isn't
-            // checked.
-            if run.events.is_empty()
-                && peeked.is_none()
-                && let Some(want) = batch.catalog_digest
-            {
-                let have = db.replication_catalog_digest();
-                if have == want {
-                    self.unconfirmed.store(false, Ordering::Relaxed);
-                } else if self.unconfirmed.load(Ordering::Relaxed) {
-                    // A fresh copy that doesn't match: the two sides' digests disagree for
-                    // another reason, which a copy won't change (cli692's S1 on #1878). The
-                    // one exception, a primary rolled back between the copy and its first
-                    // match, can't be told apart here: a restart starts confirmed, so the
-                    // message names that way out.
-                    return Halt::Failed(format!(
-                        "the replica's catalog digest {have:016x} isn't its primary's \
-                         {want:016x} right after a bootstrap: a copy won't fix it, so it \
-                         retries (report this); if the primary was rolled back since this \
-                         copy, restart the replica to take a new copy"
-                    ));
-                } else {
-                    return Halt::Expired(
-                        "the replica's tables are no longer its primary's at the same position \
-                         (a schema change the primary's feed didn't record, such as one made \
-                         while it ran 1.1.x), so it bootstraps again"
-                            .to_owned(),
-                    );
+            } else if held.is_none() && !quiet {
+                // More is queued: behind. (A run held for more isn't: it waits on nothing
+                // that has arrived.)
+                let mut s = self.status();
+                if s.caught_up {
+                    s.caught_up = false;
+                    s.behind_since = Instant::now();
                 }
             }
             let mut s = self.status();
-            let caught_up = batch.caught_up && run.events.is_empty() && peeked.is_none();
-            if caught_up {
-                s.caught_up = true;
-            } else if s.caught_up && !quiet {
-                s.caught_up = false;
-                s.behind_since = Instant::now();
-            }
             if !s.last_error.is_empty() && s.state == State::Following {
                 s.last_error.clear();
             }
         }
+    }
+
+    /// Once every event up to a message's end is applied (#1853 part C2): the replica's
+    /// catalog must now be its primary's at the same position. A different one is a schema
+    /// change the primary's feed never delivered (one made under 1.1.x after a rollback: a
+    /// drop, or a create nothing has written to, which no apply refuses), so the replica
+    /// bootstraps again. A primary that sends no digest (1.2.x) isn't checked. Then the copy
+    /// is caught up if the message said its owner had nothing more, and behind if not.
+    fn applied_through(
+        &self,
+        db: &Pigeonhole,
+        caught_up: bool,
+        digest: Option<u64>,
+    ) -> Result<(), Halt> {
+        if let Some(want) = digest {
+            let have = db.replication_catalog_digest();
+            if have == want {
+                self.unconfirmed.store(false, Ordering::Relaxed);
+            } else if self.unconfirmed.load(Ordering::Relaxed) {
+                // A fresh copy that doesn't match: the two sides' digests disagree for
+                // another reason, which a copy won't change (cli692's S1 on #1878). The
+                // one exception, a primary rolled back between the copy and its first
+                // match, can't be told apart here: a restart starts confirmed, so the
+                // message names that way out.
+                return Err(Halt::Failed(format!(
+                    "the replica's catalog digest {have:016x} isn't its primary's \
+                     {want:016x} right after a bootstrap: a copy won't fix it, so it \
+                     retries (report this); if the primary was rolled back since this \
+                     copy, restart the replica to take a new copy"
+                )));
+            } else {
+                return Err(Halt::Expired(
+                    "the replica's tables are no longer its primary's at the same position \
+                     (a schema change the primary's feed didn't record, such as one made \
+                     while it ran 1.1.x), so it bootstraps again"
+                        .to_owned(),
+                ));
+            }
+        }
+        let mut s = self.status();
+        if caught_up {
+            s.caught_up = true;
+        } else if s.caught_up {
+            s.caught_up = false;
+            s.behind_since = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Until when a run ready to apply is held for more: only on a cluster replica copy,
+    /// which shares its node's shard threads with the partitions the node owns (#2313; in
+    /// 1.3.x no write waits for a copy's apply). A single node's replica applies at once.
+    fn hold_until(&self, run: &Run) -> Option<Instant> {
+        let Upstream::Owner { node, .. } = &self.upstream else {
+            return None;
+        };
+        let node = node.upgrade()?;
+        let (most, wait) = coalesce(&node);
+        held_until(run.events.len(), run.since?, Instant::now(), most, wait)
+    }
+
+    /// Records into [`WATCHED`]'s entry for this copy's node, if a test listed it.
+    #[cfg(test)]
+    fn watched(&self, record: impl FnOnce(&mut Watched)) {
+        let Upstream::Owner { node, .. } = &self.upstream else {
+            return;
+        };
+        let Some(node) = node.upgrade() else {
+            return;
+        };
+        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(w) = watched.iter_mut().find(|w| node.dir() == w.dir) {
+            record(w);
+        }
+    }
+
+    /// The owner's next message, or the stream's end. In tests, also its end once the
+    /// copy's node is listed in [`END_STREAM`].
+    async fn message(
+        &self,
+        stream: &mut tonic::Streaming<proto::ReplicationBatch>,
+    ) -> Result<Option<proto::ReplicationBatch>, tonic::Status> {
+        #[cfg(test)]
+        loop {
+            let ended = match &self.upstream {
+                Upstream::Owner { node, .. } => node.upgrade().is_some_and(|n| {
+                    END_STREAM
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter()
+                        .any(|d| n.dir() == d)
+                }),
+                Upstream::Url => false,
+            };
+            if ended {
+                return Ok(None);
+            }
+            tokio::select! {
+                m = stream.message() => return m,
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        #[cfg(not(test))]
+        stream.message().await
     }
 
     /// Applies `run` (if any) in one call, with its last event's token. A refusal that says
@@ -1477,6 +1667,9 @@ impl Replica {
         let applied = last.primary_seqno();
         let events = std::mem::take(&mut run.events);
         run.bytes = 0;
+        run.since = None;
+        #[cfg(test)]
+        let seen = events.len();
         let db = db.clone();
         let rearm = self.ranges.pending().then(|| db.clone());
         tokio::task::spawn_blocking(move || {
@@ -1490,6 +1683,8 @@ impl Replica {
         .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
         .map_err(|e| applying("applying a run", &e))?;
         self.set_applied(applied);
+        #[cfg(test)]
+        self.watched(|w| w.runs.push(seen));
         // D331 PR 3: a gate waiting for a row (a target's serving row, a source's moved-away
         // one) looks again once the run that may have brought it is in.
         if let Some(db) = rearm {
@@ -1765,6 +1960,18 @@ impl super::download::Sink for SideFile {
 struct Run {
     events: Vec<ReplicatedEvent>,
     bytes: usize,
+    /// When its first event arrived.
+    since: Option<Instant>,
+}
+
+/// A run ready to apply, held for more ([`COALESCE_EVENTS`]).
+struct Held {
+    /// When it applies if nothing more came.
+    until: Instant,
+    /// The last message's `caught_up` and `catalog_digest`, for
+    /// [`Replica::applied_through`] once it's applied.
+    caught_up: bool,
+    digest: Option<u64>,
 }
 
 /// The next message if one is ready now, without waiting.
@@ -1823,6 +2030,25 @@ fn side_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ready_run_is_held_until_its_event_count_or_its_first_events_wait() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        assert_eq!(held_until(1, t0, t0, 64, ms(1)), Some(t0 + ms(1)));
+        // The bound is the first event's: later arrivals don't extend it.
+        assert_eq!(
+            held_until(63, t0, t0 + us(999), 64, ms(1)),
+            Some(t0 + ms(1))
+        );
+        assert_eq!(held_until(64, t0, t0, 64, ms(1)), None);
+        assert_eq!(held_until(200, t0, t0, 64, ms(1)), None);
+        assert_eq!(held_until(1, t0, t0 + ms(1), 64, ms(1)), None);
+        assert_eq!(held_until(1, t0, t0 + ms(5), 64, ms(1)), None);
+        // No wait: never held.
+        assert_eq!(held_until(1, t0, t0, 64, Duration::ZERO), None);
+    }
 
     fn status() -> Status {
         Status {
