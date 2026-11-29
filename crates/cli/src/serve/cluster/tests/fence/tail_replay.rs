@@ -333,6 +333,58 @@ fn a_tail_replays_into_the_new_owner_and_skips_tables_dropped_inside_or_after_it
     });
 }
 
+/// #2300: the replay's end reaches the new owner before c's source thread gives the source
+/// back, so c can take the DONE map while its source is still busy, and that install's close
+/// passes a busy source by. Held between the two until c has the DONE map, the source still
+/// closes as soon as it's given back, not [`TAIL_SOURCE_IDLE`] later.
+///
+/// [`TAIL_SOURCE_IDLE`]: crate::serve::cluster::tail_source::TAIL_SOURCE_IDLE
+#[test]
+fn a_tail_source_given_back_after_its_tail_settled_closes_at_once() {
+    use crate::serve::cluster::tail_source::seams::{HELD, HOLD_GIVE_BACK};
+    let t = tail_rig(&["t0"]);
+    let (a, c, c_dir) = (t.ports[0], t.ports[2], t.dirs[2].clone());
+    t.rt.block_on(async {
+        put_in(a, "t0", "k1", "v1").await;
+    });
+    let e = fail_over_to_b(&t);
+    // A run reads the tail twice: each decision row's last value, then the replay. The
+    // first stream's source goes back as ever; the replay's is held.
+    HOLD_GIVE_BACK.lock().unwrap().push((c_dir.clone(), 1));
+    let source_open =
+        async || {
+            status_of(c).await.partitions.iter().any(|lp| {
+                lp.id == "p3" && lp.role() == crate::serve::proto::PartitionRole::TailSource
+            })
+        };
+    t.rt.block_on(async {
+        let r = replay_until_done(a).await;
+        assert_eq!(r["refused"], 0, "{r:?}");
+        assert_eq!(get_in(a, "t0", "k1").await.unwrap(), Some(b"v1".to_vec()));
+        eventually("c to take the map with p3's tail DONE", async || {
+            p3_event(&map_of(c).await)
+                .is_some_and(|d| d.to_epoch == e.to_epoch && d.tail_state() == TailState::Done)
+        })
+        .await;
+        assert!(
+            HELD.lock().unwrap().contains(&c_dir),
+            "c's source thread to be held before giving the source back"
+        );
+        assert!(
+            source_open().await,
+            "the held source is still c's tail source"
+        );
+        HOLD_GIVE_BACK.lock().unwrap().retain(|(d, _)| *d != c_dir);
+        eventually_within(
+            Duration::from_secs(5),
+            "c to close p3's tail source once given back",
+            async || !source_open().await,
+        )
+        .await;
+    });
+    HOLD_GIVE_BACK.lock().unwrap().retain(|(d, _)| *d != c_dir);
+}
+
 /// Where [`share_tail`] stops the first replay run (a seam): as a crash there would.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StopAt {
