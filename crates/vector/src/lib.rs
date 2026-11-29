@@ -40,6 +40,9 @@ pub use index::{
     BulkStats, Hit, Index, IndexOptions, IndexStats, Placed, ReadIndex, Rebalance, Search,
     SearchStats,
 };
+#[cfg(feature = "__unstable-tail-replay")]
+#[doc(hidden)]
+pub use index::{TailCell, TailReplayed};
 pub use rebalancer::Rebalancer;
 
 /// The user guide's vectors page and the crate README, compiled and run as doctests.

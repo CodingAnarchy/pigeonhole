@@ -31,6 +31,10 @@ pigeonhole-io = { workspace = true }
 # front door; default-on, as there.
 default = ["async"]
 async = ["pigeonhole/async", "dep:futures-core"]
+# `Index::put_in_at` and `delete_in_at` (D336 PR 3b, ICR 0147): a partition's new owner
+# replays an old owner's tail through the index with the source cell at the tail's
+# timestamp. Hidden: not part of the API, outside the semver promise.
+__unstable-tail-replay = ["pigeonhole/__unstable-tail-replay"]
 
 [lints]
 workspace = true
