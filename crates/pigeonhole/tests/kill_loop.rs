@@ -4,8 +4,9 @@
 //! Each cycle re-executes this test binary as a writer child. Two threads in it commit
 //! batches of [`ROWS`] rows to keys of their own, at `Buffered`, `GroupSync`, or a mix with
 //! `Sync`, and print `ACK <thread> <batch>` once each commit returns. The parent SIGKILLs it
-//! (`TerminateProcess` on Windows) after a random delay, sometimes before it has finished
-//! opening, so recovery gets killed too. Then it reopens the database and checks, per thread:
+//! (`TerminateProcess` on Windows) a random delay after its first acknowledged commit, or, one
+//! cycle in eight, a short delay after it was spawned, often before it has finished opening,
+//! so recovery gets killed too. Then it reopens the database and checks, per thread:
 //! - every batch is whole: all its rows or none;
 //! - the batches present are a prefix, `0..n`, with no holes (each thread commits one at a
 //!   time, and a process kill keeps everything a returned `Buffered` commit wrote);
@@ -26,7 +27,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pigeonhole::{Durability, ErrorCode, Family, IoBackend, Options, Pigeonhole, Table};
@@ -185,14 +187,28 @@ struct Acks {
     exited: Option<String>,
 }
 
-/// Spawns the child, kills it after `delay`, and collects what it acknowledged.
+/// When a cycle's child is killed.
+#[derive(Clone, Copy, Debug)]
+enum Kill {
+    /// This long after it was spawned: often during its open.
+    Early(Duration),
+    /// This long after its first acknowledged commit, so among commits whatever the
+    /// machine's speed. A fixed delay from the spawn could pass before any commit on a slow
+    /// runner, and a run of such cycles checked no acknowledged commit at all (#2271).
+    Committing(Duration),
+}
+
+/// How long a child may take to acknowledge its first commit.
+const FIRST_ACK: Duration = Duration::from_secs(120);
+
+/// Spawns the child, kills it at `kill`, and collects what it acknowledged.
 fn run_child(
     path: &Path,
     cycle: u64,
     backend: IoBackend,
     mode: Mode,
     seed: u64,
-    delay: Duration,
+    kill: Kill,
 ) -> Acks {
     let mode = match mode {
         Mode::Buffered => "buffered",
@@ -218,6 +234,8 @@ fn run_child(
     let stderr = child.stderr.take().unwrap();
     // Read both pipes to their ends on threads of their own: after the kill they end, and
     // every line the child printed before it is still in the pipe.
+    let acked = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&acked);
     let lines = std::thread::spawn(move || {
         stdout
             .lines()
@@ -226,6 +244,11 @@ fn run_child(
                 l.find(TAG)
                     .map(|p| l[p + TAG.len()..].trim_end().to_owned())
             })
+            .inspect(|l| {
+                if l.starts_with("ACK ") {
+                    seen.store(true, Ordering::Release);
+                }
+            })
             .collect::<Vec<_>>()
     });
     let errs = std::thread::spawn(move || {
@@ -233,7 +256,21 @@ fn run_child(
         let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut s);
         s
     });
-    std::thread::sleep(delay);
+    match kill {
+        Kill::Early(delay) => std::thread::sleep(delay),
+        Kill::Committing(delay) => {
+            // Until its first acknowledgement, or its exit (a failure, reported below), or
+            // the bound (no acknowledgement: the caller fails the cycle).
+            let waited = Instant::now();
+            while !acked.load(Ordering::Acquire)
+                && child.try_wait().unwrap().is_none()
+                && waited.elapsed() < FIRST_ACK
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(delay);
+        }
+    }
     let exited = child.try_wait().unwrap();
     let _ = child.kill();
     child.wait().unwrap();
@@ -357,7 +394,7 @@ fn acknowledged_commits_survive_a_writer_killed_at_random_points() {
     let mut expected: BTreeMap<(u64, u64), u64> = BTreeMap::new();
     let mut dir: Option<PathBuf> = None;
     let started = Instant::now();
-    let (mut acked_total, mut killed_before_ready) = (0u64, 0u64);
+    let (mut acked_total, mut killed_before_ready, mut committing) = (0u64, 0u64, 0u64);
     // The database file doesn't exist yet: this cycle's child creates it (#1279).
     let mut creating = true;
     for cycle in 0..cycles {
@@ -379,15 +416,15 @@ fn acknowledged_commits_survive_a_writer_killed_at_random_points() {
             _ => Mode::Mixed,
         };
         // Mostly while it commits; one cycle in eight early, often during the open.
-        let delay = if rng.below(8) == 0 {
-            Duration::from_micros(rng.below(30_000))
+        let kill = if rng.below(8) == 0 {
+            Kill::Early(Duration::from_micros(rng.below(30_000)))
         } else {
-            Duration::from_micros(30_000 + rng.below(120_000))
+            Kill::Committing(Duration::from_micros(rng.below(120_000)))
         };
         let child_seed = rng.next();
-        let acks = run_child(&path, cycle, backend, mode, child_seed, delay);
+        let acks = run_child(&path, cycle, backend, mode, child_seed, kill);
         let at = format!(
-            "seed {seed} cycle {cycle} ({}, {mode:?}, killed after {delay:?})",
+            "seed {seed} cycle {cycle} ({}, {mode:?}, killed {kill:?})",
             backend_name(backend)
         );
         assert!(
@@ -402,6 +439,14 @@ fn acknowledged_commits_survive_a_writer_killed_at_random_points() {
         );
         if !acks.ready {
             killed_before_ready += 1;
+        }
+        // The case the test is for: this cycle's kill came after an acknowledged commit.
+        if matches!(kill, Kill::Committing(_)) {
+            assert!(
+                acks.last.iter().any(Option::is_some),
+                "{at}: the child acknowledged no commit in {FIRST_ACK:?}"
+            );
+            committing += 1;
         }
         let reopened = match Pigeonhole::open(&path, options(IoBackend::Pread)) {
             // D59: a kill inside the create, before the child reported READY (so before
@@ -464,7 +509,7 @@ fn acknowledged_commits_survive_a_writer_killed_at_random_points() {
     }
     let _ = std::fs::remove_dir(&root);
     eprintln!(
-        "kill loop: {cycles} cycles in {:?}, {acked_total} acknowledged batches checked, {killed_before_ready} kills before the open finished",
+        "kill loop: {cycles} cycles in {:?}, {acked_total} acknowledged batches checked, {committing} kills after an acknowledged commit, {killed_before_ready} kills before the open finished",
         started.elapsed()
     );
 }

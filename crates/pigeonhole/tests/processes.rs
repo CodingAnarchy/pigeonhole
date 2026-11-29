@@ -161,17 +161,21 @@ fn writer_child(path: &Path) {
                 db.flush().unwrap();
                 say("FLUSHED");
             }
-            // Batches of K rows (one commit each) until killed.
-            ["stream", k] => {
+            // Batches of K rows (one commit each) from batch `from` on, until killed. Each
+            // writer goes on where recovery left the last one, so every commit adds rows: a
+            // writer starting over at batch 0 only overwrote, and a kill among overwrites
+            // can't show in the rows (#2271).
+            ["stream", k, from] => {
                 let k: u64 = k.parse().unwrap();
+                let from: u64 = from.parse().unwrap();
                 // Until killed: far more batches than any run reaches.
-                for b in 0..u64::MAX {
+                for b in from..u64::MAX {
                     let mut wb = db.write_batch();
                     for j in 0..k {
                         wb.put(&t, format!("s{b:08}-{j}").as_bytes(), "f", b"v", &[7; 256]);
                     }
                     wb.commit_with(Durability::Buffered).unwrap();
-                    if b == 0 {
+                    if b == from {
                         say("STREAMING");
                     }
                 }
@@ -614,43 +618,72 @@ fn a_writer_killed_mid_stream_leaves_only_whole_commits() {
     const K: u64 = 8;
     let dir = Dir::new("stream-kill");
     let mut reader: Option<Peer> = None;
+    // Batches a reader saw, and batches the last recovery found: the next writer's first.
     let mut seen = 0u64;
+    let mut whole = 0u64;
     for (round, delay_ms) in [3u64, 17, 40, 1, 75].into_iter().enumerate() {
         let mut writer = Peer::spawn("writer", &dir.db());
         let r = reader.get_or_insert_with(|| Peer::spawn("reader", &dir.db()));
         let stdin = writer.stdin.as_mut().unwrap();
-        writeln!(stdin, "stream {K}").unwrap();
+        writeln!(stdin, "stream {K} {whole}").unwrap();
         stdin.flush().unwrap();
+        // Said once this writer's first batch is committed.
         assert_eq!(writer.recv(), "STREAMING");
-        // Readers only ever see whole commits while the writer streams.
+        // Readers only ever see whole commits while the writer streams (the reader checks
+        // each answer), and one that answers sees this writer's first batch (D227). `Busy`
+        // is allowed, but not from every probe: then no reader looked at the stream at all.
+        let mut answered = 0;
         for _ in 0..3 {
             let b = r.ask(&format!("batches {K}"));
-            assert!(
-                b.starts_with("BATCHES") || b == "ERR Busy",
-                "round {round}: {b}"
-            );
+            match b.strip_prefix("BATCHES ") {
+                Some(n) => {
+                    let n: u64 = n.parse().unwrap();
+                    assert!(
+                        n > whole,
+                        "round {round}: a reader saw {n} of {whole} and more"
+                    );
+                    seen = seen.max(n);
+                    answered += 1;
+                }
+                None => assert_eq!(b, "ERR Busy", "round {round}"),
+            }
         }
+        assert!(answered > 0, "round {round}: every reader probe was busy");
         std::thread::sleep(Duration::from_millis(delay_ms));
         writer.kill();
         // Still whole after the kill (the last published view), or busy.
         let b = r.ask(&format!("batches {K}"));
-        assert!(
-            b.starts_with("BATCHES") || b == "ERR Busy",
-            "round {round}: {b}"
-        );
-        if let Some(n) = b.strip_prefix("BATCHES ") {
-            seen = seen.max(n.parse().unwrap());
+        match b.strip_prefix("BATCHES ") {
+            Some(n) => seen = seen.max(n.parse().unwrap()),
+            None => assert_eq!(b, "ERR Busy", "round {round}"),
         }
-        // A new writer recovers whole commits, at least every one a reader saw.
+        // A new writer recovers whole commits and no gap: batches 0.., each with its K rows.
         let db = Pigeonhole::open(dir.db(), writer_options()).unwrap();
-        let rows = table(&db).scan_prefix(b"s").iter().unwrap().count() as u64;
+        let mut rows = 0u64;
+        for row in table(&db).scan_prefix(b"s").iter().unwrap() {
+            let row = row.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(row.key()),
+                format!("s{:08}-{}", rows / K, rows % K),
+                "round {round}: row {rows} is not the next of its batch"
+            );
+            rows += 1;
+        }
         assert_eq!(
             rows % K,
             0,
             "round {round}: recovered part of a commit ({rows} rows)"
         );
+        // At least every one a reader saw, and this writer's first, which it acknowledged
+        // (`STREAMING`): so the kill fell among commits that add rows.
         assert!(rows / K >= seen, "round {round}: lost commits a reader saw");
-        seen = rows / K;
+        assert!(
+            rows / K > whole,
+            "round {round}: lost the writer's first commit ({} of {whole} and more)",
+            rows / K
+        );
+        whole = rows / K;
+        seen = whole;
         // The reader re-attaches to the new writer's generation and agrees. Asked while that
         // writer runs: on Windows a closed writer's shared memory is gone once no process
         // maps it, so a reader can't re-attach to a generation whose writer already left.

@@ -361,6 +361,123 @@ fn damage_before_a_successor_segment_is_corruption() {
     );
 }
 
+/// A crashed database with three or more log segments after its checkpoint, the second
+/// one's header zeroed (#2283): its path, segment size, the segments as (epoch, slot) in
+/// epoch order, and the lost header.
+fn three_segments_with_the_second_lost(
+    seed: u64,
+) -> (
+    Arc<SimVfs>,
+    String,
+    u64,
+    Vec<(u32, u64)>,
+    pigeonhole_format::wal::SegmentHeader,
+) {
+    let vfs = SimVfs::new(seed);
+    let db = Engine::open(Path::new(DB), options(&vfs)).unwrap();
+    let t = db
+        .create_table("t", &[("f".into(), FamilyOptions::default())])
+        .unwrap();
+    // About 700 KiB of log after the checkpoint: three 256 KiB segments.
+    let value = vec![b'v'; 200];
+    for i in 0..3000u32 {
+        let mut wb = WriteBatch::new();
+        let row = format!("w-{i:05}");
+        wb.put(
+            t.id,
+            t.families[0].id,
+            row.as_bytes(),
+            b"q",
+            None,
+            ValueRef::Bytes(&value),
+        )
+        .unwrap();
+        db.commit(wb, Some(Durability::Buffered)).unwrap();
+    }
+    db.commit(WriteBatch::new(), Some(Durability::Sync)).ok();
+    vfs.crash(CrashKind::Process);
+    drop(db);
+    let r = check(&vfs, false);
+    assert!(r.is_ok(), "{:#?}", r.findings);
+    let w = &r.wal[0];
+    // The segments by epoch: the second is neither the one replay starts in nor the last.
+    let f = file(&vfs, w.path.to_str().unwrap());
+    let mut segments = Vec::new();
+    for slot in 0..w.len / w.segment_size {
+        let mut page = [0u8; pigeonhole_format::wal::SEGMENT_HEADER_LEN];
+        f.read_at(&mut page, slot * w.segment_size).unwrap();
+        if let Ok(h) = pigeonhole_format::wal::SegmentHeader::decode(&page) {
+            segments.push((h.epoch, slot, h));
+        }
+    }
+    segments.sort_unstable_by_key(|s| s.0);
+    assert!(segments.len() >= 3, "{segments:?}");
+    assert!(w.checkpoint.0 <= segments[0].0, "{w:#?}");
+    f.write_at(
+        &[0; pigeonhole_format::wal::SEGMENT_HEADER_LEN],
+        segments[1].1 * w.segment_size,
+    )
+    .unwrap();
+    f.sync_all().unwrap();
+    (
+        vfs,
+        w.path.to_str().unwrap().to_owned(),
+        w.segment_size,
+        segments.iter().map(|s| (s.0, s.1)).collect(),
+        segments[1].2,
+    )
+}
+
+/// #2283 (found through #2279): a segment between the checkpoint's and the newest lost its
+/// header. The check calls the later segments unreachable, and an open fails instead of
+/// ending the log before the gap and dropping the rows after it without a word.
+#[test]
+fn a_segment_header_lost_before_a_later_segment_fails_the_open() {
+    let (vfs, ..) = three_segments_with_the_second_lost(14);
+    let r = check(&vfs, false);
+    corrupt_in(&r, Structure::Wal);
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| f.message.contains("not reachable")),
+        "{:#?}",
+        r.findings
+    );
+    let Err(e) = Engine::open(Path::new(DB), options(&vfs)) else {
+        panic!("the open succeeded");
+    };
+    assert!(e.to_string().contains("unreachable"), "{e}");
+}
+
+/// D337's ruling for a file a build before it already reopened past the break: that build
+/// ended the log before the lost segment and started one at max seen + 3 (D209) chained
+/// there. The file keeps opening, and the check still reports the segment left behind.
+#[test]
+fn a_file_reopened_past_a_lost_segment_before_d337_still_opens() {
+    let (vfs, path, segment_size, segments, lost) = three_segments_with_the_second_lost(15);
+    let f = file(&vfs, &path);
+    // What that reopen wrote, here over the lost header's slot: the same link it had.
+    let reopened = pigeonhole_format::wal::SegmentHeader {
+        epoch: segments.last().unwrap().0 + 3,
+        ..lost
+    };
+    let mut frame = [0u8; pigeonhole_format::wal::FRAME_SIZE];
+    reopened.encode(&mut frame);
+    f.write_at(&frame, segments[1].1 * segment_size).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let r = check(&vfs, false);
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| f.message.contains("not reachable")),
+        "{:#?}",
+        r.findings
+    );
+    let db = Engine::open(Path::new(DB), options(&vfs)).unwrap();
+    db.close().unwrap();
+}
+
 /// No crash leaves anything the check calls corruption: crashed at random points of a
 /// workload (commits at every durability, background flushes, separated values), by a
 /// process kill and by a power loss that drops unsynced writes whole, a database checks
