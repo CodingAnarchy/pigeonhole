@@ -1316,7 +1316,8 @@ fn a_client_vector_write_after_the_replay_sorts_above_it_when_the_old_owners_clo
         assert_eq!(r["refused"], 0, "{r:?}");
         assert_eq!(nearest(a, [10.0, 10.0]).await.unwrap(), "moved");
         assert_eq!(nearest(a, [20.0, 20.0]).await.unwrap(), "gone");
-        // Through b, whose clock is an hour behind the replayed mappings.
+        // Through a, which forwards to p3's owner b, whose clock is an hour behind the
+        // replayed mappings.
         insert_vector(a, "moved", [-30.0, -30.0]).await;
         delete_vector(a, "gone").await;
         assert_eq!(nearest(a, [-30.0, -30.0]).await.unwrap(), "moved");
