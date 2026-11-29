@@ -55,6 +55,16 @@ impl Pos {
     }
 }
 
+/// The head of a partition's replicated feed: the position of the last event it holds, the
+/// settle target's one source ([`ReplicaAcks::configure`], feed1248's S1 on #2312). Every
+/// event the feed carries today is a commit (D335 PR 2a refuses a spanning transaction on a
+/// partition with `replica_acks` before any prepare), so it's the last commit's position.
+/// D335 PR 4, which replicates a prepare as an inert record at `(seqno, n > 0)`, counts
+/// those here.
+pub(crate) fn feed_head(db: &pigeonhole::Pigeonhole) -> Pos {
+    Pos::commit(db.visible_seqno())
+}
+
 impl From<&proto::Position> for Pos {
     fn from(p: &proto::Position) -> Self {
         Self {
@@ -288,7 +298,15 @@ impl ReplicaAcks {
     /// or k, or the first configuration at open, settles once the frontier under the new one
     /// reaches every write answered before it (`visible`'s commit, or the highest a write
     /// waited at): [`ReplicaAcks::settled_version`] then reports the map's version.
-    pub(crate) fn configure(&self, config: AckConfig, visible: u64) {
+    ///
+    /// `head` is read after the new k is stored, behind a fence that [`ReplicaAcks::wait`]
+    /// pairs (feed1248's S2 on #2312): a write that read the old k, and so was answered
+    /// without waiting, committed before that read, so its commit is in the target. (A raise
+    /// from 0 is the case: at k = 0 a write never waits, so `waited` misses it.)
+    ///
+    /// `head` is the feed's head position, [`feed_head`]: a share prepared since the last
+    /// commit is in it, as each is a position of the feed (feed1248's S1 on #2312).
+    pub(crate) fn configure(&self, config: AckConfig, head: impl FnOnce() -> Pos) {
         let mut inner = self.lock();
         if config.version < inner.config.version {
             return;
@@ -298,10 +316,6 @@ impl ReplicaAcks {
             || inner.config.k != config.k
             || inner.config.history != config.history
             || sorted(&inner.config.replicas) != sorted(&config.replicas);
-        if changed {
-            let to = inner.waited.max(Pos::commit(visible));
-            inner.settle_to = Some(inner.settle_to.map_or(to, |t| t.max(to)));
-        }
         if inner.config.version > 0 && inner.config.history != config.history {
             let now = Instant::now();
             for e in inner.nodes.values_mut() {
@@ -317,6 +331,14 @@ impl ReplicaAcks {
             d.recorded = None;
         }
         self.k.store(config.k, Ordering::Relaxed);
+        // Pairs with `wait`'s fence: a store-load order on both sides, so either a write's
+        // read of k sees the new one (and it waits, raising `waited`), or the visible seqno
+        // read below includes its commit.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if changed {
+            let to = inner.waited.max(head());
+            inner.settle_to = Some(inner.settle_to.map_or(to, |t| t.max(to)));
+        }
         inner.config = config;
         inner.refresh(Instant::now());
     }
@@ -442,6 +464,10 @@ impl ReplicaAcks {
     /// when `gate`'s lease ends first, or when the partition closes: the commit is durable
     /// and visible here, but a failover may lose it until replicas hold it.
     pub(crate) async fn wait(&self, pos: Pos, gate: &WriteGate) -> Result<u32, ApiError> {
+        // D335 PR 3b: pairs with `configure`'s fence (feed1248's S2 on #2312). The commit is
+        // visible by now, so a configure that stores a new k after this read of the old one
+        // reads a visible seqno that includes it.
+        std::sync::atomic::fence(Ordering::SeqCst);
         let k = self.k();
         if k == 0 {
             return Ok(0);
@@ -1061,7 +1087,7 @@ mod tests {
 
     fn configured(k: u32, of: &[&str]) -> Arc<ReplicaAcks> {
         let acks = Arc::new(ReplicaAcks::default());
-        acks.configure(config(k, of, 1), 0);
+        acks.configure(config(k, of, 1), || Pos::commit(0));
         acks
     }
 
@@ -1073,7 +1099,7 @@ mod tests {
         let acks = Arc::new(ReplicaAcks::default());
         let a = acks.attach("a");
         let b = acks.attach("b");
-        acks.configure(config(1, &["a", "b"], 1), 10);
+        acks.configure(config(1, &["a", "b"], 1), || Pos::commit(10));
         assert_eq!(
             acks.settled_version(),
             0,
@@ -1081,14 +1107,14 @@ mod tests {
         );
         a.ack(Pos::commit(10));
         assert_eq!(acks.settled_version(), 1);
-        acks.configure(config(1, &["a", "b"], 2), 11);
+        acks.configure(config(1, &["a", "b"], 2), || Pos::commit(11));
         assert_eq!(
             acks.settled_version(),
             2,
             "nothing changed: settled at once"
         );
         // a leaves: b alone must hold everything answered before.
-        acks.configure(config(1, &["b"], 3), 12);
+        acks.configure(config(1, &["b"], 3), || Pos::commit(12));
         assert_eq!(acks.settled_version(), 2);
         a.ack(Pos::commit(12));
         assert_eq!(acks.settled_version(), 2, "a no longer counts");
@@ -1098,15 +1124,45 @@ mod tests {
         assert_eq!(acks.settled_version(), 3);
         // A raise of k: two acknowledgements now, and a later map while it settles keeps
         // the target.
-        acks.configure(config(2, &["a", "b"], 4), 13);
-        acks.configure(config(2, &["a", "b"], 5), 14);
+        acks.configure(config(2, &["a", "b"], 4), || Pos::commit(13));
+        acks.configure(config(2, &["a", "b"], 5), || Pos::commit(14));
         assert_eq!(acks.settled_version(), 3);
         a.ack(Pos::commit(13));
         b.ack(Pos::commit(13));
         assert_eq!(acks.settled_version(), 5);
         // At k = 0 nothing is claimed: settled at once.
-        acks.configure(config(0, &["a"], 6), 20);
+        acks.configure(config(0, &["a"], 6), || Pos::commit(20));
         assert_eq!(acks.settled_version(), 6);
+    }
+
+    /// feed1248's S2 on #2312: a raise from k = 0 can't miss a write answered during the
+    /// install. A write at k = 0 never waits, so only the feed's head covers it, and the head
+    /// is read after the new k is stored: a write that read the old k committed before that
+    /// read (its commit is in the head), and one that reads k after it sees the raise and
+    /// waits. The head's closure is where the two meet, so it checks the order there.
+    #[test]
+    fn a_raise_from_zero_reads_the_feeds_head_only_after_the_new_k_is_stored() {
+        let acks = Arc::new(ReplicaAcks::default());
+        let a = acks.attach("a");
+        acks.configure(config(0, &["a"], 1), || Pos::commit(4));
+        assert_eq!(acks.k(), 0);
+        // A write committed at 5 and read k = 0 before the install: answered uncovered.
+        let mut read_k = None;
+        acks.configure(config(1, &["a"], 2), || {
+            // Any write that reads k from here on sees the raise.
+            read_k = Some(acks.k());
+            Pos::commit(5)
+        });
+        assert_eq!(
+            read_k,
+            Some(1),
+            "the head was read before the new k was stored"
+        );
+        assert_eq!(acks.settled_version(), 1, "the write at 5 isn't held yet");
+        a.ack(Pos::commit(4));
+        assert_eq!(acks.settled_version(), 1);
+        a.ack(Pos::commit(5));
+        assert_eq!(acks.settled_version(), 2);
     }
 
     fn config(k: u32, of: &[&str], version: u64) -> AckConfig {
@@ -1160,14 +1216,14 @@ mod tests {
             (Some(Pos { seqno: 3, n: 1 }), 2)
         );
         // An install that drops b uncounts its stream (A1): its later acks are ignored.
-        acks.configure(config(0, &["a"], 2), 0);
+        acks.configure(config(0, &["a"], 2), || Pos::commit(0));
         b.ack(Pos::commit(8));
         assert_eq!(
             acks.status(&replicas(&["a", "b"])),
             (Some(Pos::commit(3)), 1)
         );
         // An older map never replaces a newer.
-        acks.configure(config(0, &["a", "b"], 1), 0);
+        acks.configure(config(0, &["a", "b"], 1), || Pos::commit(0));
         assert_eq!(
             acks.status(&replicas(&["a", "b"])),
             (Some(Pos::commit(3)), 1)
@@ -1179,7 +1235,7 @@ mod tests {
                 history: 2,
                 ..config(0, &["a"], 3)
             },
-            0,
+            || Pos::commit(0),
         );
         assert_eq!(acks.status(&replicas(&["a"])), (None, 1));
         a.ack(Pos::commit(2));
@@ -1190,7 +1246,7 @@ mod tests {
                 history: 2,
                 ..config(0, &["a", "b"], 4)
             },
-            0,
+            || Pos::commit(0),
         );
         b.ack(Pos::commit(9));
         assert_eq!(acks.status(&replicas(&["a", "b"])).1, 2);
@@ -1307,12 +1363,12 @@ mod tests {
                 timeout: Duration::from_millis(20),
                 ..config(1, &["a"], 2)
             },
-            0,
+            || Pos::commit(0),
         );
         let e = acks.wait(Pos::commit(1), &gate).await.unwrap_err();
         assert_eq!(e.code, "OutcomeUnknown", "{e:?}");
         assert!(e.message.contains("didn't acknowledge"), "{e:?}");
-        acks.configure(config(1, &["a"], 3), 0);
+        acks.configure(config(1, &["a"], 3), || Pos::commit(0));
         let waiting = {
             let acks = Arc::clone(&acks);
             let gate = Arc::clone(&gate);
@@ -1353,7 +1409,7 @@ mod tests {
         let _b = acks.attach("b");
         acks.admit("p1").unwrap();
         // At k = 0 nothing is checked.
-        acks.configure(config(0, &["a", "b"], 2), 0);
+        acks.configure(config(0, &["a", "b"], 2), || Pos::commit(0));
         acks.admit("p1").unwrap();
         let mut out = Rendered::default();
         acks.render("p1", &mut out);
@@ -1432,7 +1488,7 @@ mod tests {
                 nodes: nodes(&["n1", "n2", "n3"]),
                 ..config(k, &["a"], 1)
             },
-            0,
+            || Pos::commit(0),
         );
         acks
     }
@@ -1475,7 +1531,7 @@ mod tests {
                 nodes: nodes(&["n1", "n2", "n3", "n4", "n5"]),
                 ..config(1, &["a"], 2)
             },
-            0,
+            || Pos::commit(0),
         );
         assert!(pending(&acks, &gate, Pos::commit(7)).await);
         // The replica is back, but hasn't acknowledged 6: no clear yet, and a write waits

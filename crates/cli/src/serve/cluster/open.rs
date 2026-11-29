@@ -775,7 +775,7 @@ impl Node {
                     .and_then(|s| s.part_opt().map(|p| Arc::clone(&p.acks)));
                 node.arm_ranges(&gate, &id, epoch, &db, || {
                     if let (Some(acks), Ok(map)) = (acks, node.get_map()) {
-                        node.arm_acks(&acks, &map, &id, db.visible_seqno());
+                        node.arm_acks(&acks, &map, &id, &db);
                     }
                     slot.store(parts)
                 })

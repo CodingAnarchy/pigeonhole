@@ -1809,7 +1809,7 @@ fn data_node_served(
         // D335: its replica acks from the map, as `run` arms them (PR 2b: the kick, and a
         // fallback this node recorded resumed).
         if let (Some(pp), Ok(map)) = (part.part_opt(), node.get_map()) {
-            node.arm_acks(&pp.acks, &map, p, db.visible_seqno());
+            node.arm_acks(&pp.acks, &map, p, &db);
         }
         parts.push((p.to_owned(), part));
         dbs.push(db);

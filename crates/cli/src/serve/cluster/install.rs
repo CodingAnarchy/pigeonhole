@@ -224,7 +224,7 @@ impl Node {
             if let Some(part) = service.part_opt() {
                 part.acks.configure(
                     crate::serve::acks::AckConfig::of(map, id, self.peers.replica_ack_timeout),
-                    part.db.visible_seqno(),
+                    || crate::serve::acks::feed_head(&part.db),
                 );
             }
         }
@@ -232,18 +232,19 @@ impl Node {
 
     /// D335: partition `id`'s replica acks as `map` has them, at its open here, before it
     /// serves; with PR 2b's kick, and its fallback resumed if this node's own grantor record
-    /// says it was in one at this epoch (simp724's P1): every write up to `visible` (its
-    /// visible seqno now) is then taken as possibly answered uncovered.
+    /// says it was in one at this epoch (simp724's P1): every write up to its visible
+    /// seqno now is then taken as possibly answered uncovered.
     pub(crate) fn arm_acks(
         &self,
         acks: &crate::serve::acks::ReplicaAcks,
         map: &ClusterMap,
         id: &str,
-        visible: u64,
+        db: &pigeonhole::Pigeonhole,
     ) {
+        let visible = db.visible_seqno();
         acks.configure(
             crate::serve::acks::AckConfig::of(map, id, self.peers.replica_ack_timeout),
-            visible,
+            || crate::serve::acks::feed_head(db),
         );
         acks.set_kick(Arc::clone(&self.fences.kick));
         if let Some(p) = map.partitions.iter().find(|p| p.id == id)

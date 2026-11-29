@@ -2782,15 +2782,29 @@ fn a_forced_removal_of_a_live_replica_closes_its_copy_only_once_the_owner_settle
             .unwrap()
             .push(dirs[1].clone());
         let _let_go = LetGo(dirs[1].clone());
-        let c = write_acked(
-            ports[2],
-            "k1",
-            ReplicationMode::Default,
-            Durability::Unspecified,
-            None,
-        )
-        .await
-        .unwrap();
+        // c may not hold p3's lease yet on a slow runner (it opened there since its peers
+        // last granted it): the same put again until it does (one row, one value).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let c = loop {
+            match write_acked(
+                ports[2],
+                "k1",
+                ReplicationMode::Default,
+                Durability::Unspecified,
+                None,
+            )
+            .await
+            {
+                Ok(c) => break c,
+                Err(e)
+                    if e.message().contains("has no lease on this node yet")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        };
         assert_eq!(c.replica_acks, 1, "{c:?}");
         // Forced: the first step. a leaves, and its copy stays open while b holds.
         client(ports[0])
