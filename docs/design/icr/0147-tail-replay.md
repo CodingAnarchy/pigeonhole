@@ -49,7 +49,7 @@ D336 (#2148) replays an old owner's unreplicated tail into the partition's new o
 2. A client insert or upsert writes it at the commit's fresh timestamp, in the same commit as its `L…:vec:{id}` write. That includes an upsert within the id's own list, and a bulk load's repeat of an id.
 3. `L…:vec:{id}` cells take the move's fresh timestamp. A move leaves a delete marker in the old list, and a marker hides every version at or below its timestamp whatever the commit order (FORMAT.md §2), so a vector moved back into that list at its old timestamp would stay hidden.
 4. D336's replay checks "nothing newer" for a vector id by reading `M{id}` raw: its newest version, the row tombstone and the `map:l` column delete. Anything strictly above the tail change's timestamp supersedes it.
-5. **A client write is told from a move by its timestamps** (PR 3b, agreed with ai1249). A client write of `id` is an `L…:vec:{id}` change with an `M{id}:map:l` change at the same timestamp, in the same commit. By 1 and 2, a move never writes that pair, except for 1's exception: there, a move reads as a client upsert of the id with its stored vector. The design note's first rule, "an `L` write with no `C{list}:meta:v` in its commit", would have lost an index's first insert, which writes list 0's version in its own commit (`write_bootstrap`). ai1249's follow-up writes the healed mapping at the moved cell's stored timestamp too, which closes the exception.
+5. **A client write is told from a move by its timestamps** (PR 3b, agreed with ai1249). A client write of `id` is an `L…:vec:{id}` change with an `M{id}:map:l` change at the same timestamp, in the same commit. By 1 and 2, a move never writes that pair, except for 1's exception: there, a move reads as a client upsert of the id with its stored vector. The design note's first rule, "an `L` write with no `C{list}:meta:v` in its commit", would have lost an index's first insert, which writes list 0's version in its own commit (`write_bootstrap`). That exception stays, documented: healing the mapping at the vector's stored timestamp would sit under the newer delete marker that left the id unmapped, and the vector crate can't read that marker's timestamp (the coordinator, dropping ai1249's heal PR). It touches only an index `verify` already reports as broken.
 
 The index's own reads (searches, `verify`, the moves' reads) are at seqno snapshots, never bounded by timestamp, so a mapping a move rewrote at an older timestamp is seen by every read after the move's commit (simp724).
 
@@ -153,7 +153,8 @@ impl Index {
     /// A cell of the index's table: a list's vector of an id, an id's mapping, or the index's own.
     pub fn tail_cell<'a>(row: &'a [u8], family: &str, qualifier: &'a [u8]) -> TailCell<'a>;
     /// A tail's client write of `id` at `ts` (its vector, or a delete), through
-    /// `insert_*_in` / `delete_in`, unless `M{id}` has anything newer than `ts`.
+    /// `insert_*_in` / `delete_in`, unless `M{id}` has anything newer than `ts`. The mapping
+    /// (or its delete) is written at `ts`; the vector at the commit's timestamp.
     pub fn replay_in(&self, tx: &mut Transaction, placed: &mut Placed, id: &[u8], ts: u64,
         vector: Option<VectorRef<'_>>) -> Result<TailReplayed>;
 }
@@ -175,6 +176,8 @@ impl Index {
 - **Vector:**
   - Each id's client write (rule 5 above, grouped by id) goes through `replay_in`. A cross-list upsert's delete and put are one write, the put.
   - The index's other rows (centroids, versions, counts, the global row, a move's cells) are skipped, and a commit with only those is skipped as `derived_only`.
+  - `M{id}` is written at the tail write's timestamp, not the replay's (ai1249's B1): the replay is that client's write, so a second tail write of the id, below this node's clock, still finds the first older and replays after it.
+  - So before a commit with vector writes, the replay raises the timestamp floor durably to its newest vector write's timestamp + 1 (`raise_ts_floor`, ICR 0141). This is an exception to D336 §5, for the index's mappings only (option 1, the owner): a client upsert or delete here after the replay must sort above the replayed `M{id}` even when this node's clock is behind the old owner's. Plain cells keep §5 and raise nothing, and a dry run raises nothing.
   - `after_commit` runs once the commit lands. A failure there only delays a rebalance.
 - **The range gate** checks the raw rows and the text sources' rows. An index's and a store's rows aren't the partition's rows. No range move carries a store's rows: a move names a table the map places, and the map refuses to place the store's own tables as tables (they follow `MemoryPlacement`, by namespace). An index that follows a table stops a move of that table's ranges (D331 PR 5's plan), so its rows don't move either (simp724's S2 on #2294).
 - **A dry run** runs each routed commit's attempt, checks included, in a transaction it drops: it reports `superseded`, the store's refusals and `text_bypass` as the replay would (simp724's S1 on #2294).

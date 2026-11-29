@@ -350,6 +350,14 @@ impl Routed<'_> {
         mut finish: impl FnMut(&mut Transaction, &mut BTreeMap<String, Table>) -> Result<(), ApiError>,
     ) -> Result<Outcome, ApiError> {
         let cells = self.cells()?;
+        // ai1249's B1, option 1 (the owner, numbers.md): a replayed vector write's mapping
+        // keeps the tail write's timestamp, which the old owner's clock gave. The floor goes
+        // above it first, durably, as a range move's target raises it: a client write here
+        // after the replay sorts after it whatever this node's clock says. A dry run
+        // ([`dry`](Self::dry)) raises nothing; a plain cell keeps D336 §5's timestamp.
+        if let Some(newest) = self.plan.vector.iter().map(|w| w.ts).max() {
+            self.db.raise_ts_floor(newest.saturating_add(1))?;
+        }
         let mut tables: BTreeMap<String, Table> = BTreeMap::new();
         for attempt in 1..=ATTEMPTS {
             let mut tx = self.db.transaction()?;

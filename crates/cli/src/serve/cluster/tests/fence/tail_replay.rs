@@ -1188,3 +1188,93 @@ fn a_vector_tail_replays_its_client_writes_and_skips_its_rebalances() {
         assert_eq!(checked.vectors, 1 + 20 + 1, "{checked:?}");
     });
 }
+
+/// The id `id` deleted from index `vi` through `port`.
+async fn delete_vector(port: u16, id: &str) {
+    vectors(port)
+        .await
+        .delete(crate::serve::proto::VectorDeleteRequest {
+            index: "vi".into(),
+            id: id.as_bytes().to_vec().into(),
+        })
+        .await
+        .unwrap();
+}
+
+/// ai1249's B1 on #2294, option 1: a replayed vector write's `M{id}` keeps the tail write's
+/// timestamp, so the replay raises the floor above it first. With the old owner's clock an
+/// hour ahead of the new owner's, a client upsert and a client delete through the new owner
+/// after the replay still sort above the replayed mappings: the upserted id is found where
+/// the client put it, the deleted one is gone, and the index verifies.
+#[test]
+fn a_client_vector_write_after_the_replay_sorts_above_it_when_the_old_owners_clock_is_ahead() {
+    let t = tail_rig_with(&["t0"], async |a| {
+        vectors(a)
+            .await
+            .create_index(crate::serve::proto::CreateVectorIndexRequest {
+                name: "vi".into(),
+                spec: Some(crate::serve::proto::VectorSpec {
+                    dim: 2,
+                    element: crate::serve::proto::Element::F32 as i32,
+                    metric: crate::serve::proto::Metric::L2 as i32,
+                }),
+                follows: "t0".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        insert_vector(a, "base", [-100.0, -100.0]).await;
+        eventually_within(Duration::from_secs(20), "vi to answer", async || {
+            nearest(a, [-100.0, -100.0])
+                .await
+                .is_ok_and(|id| id == "base")
+        })
+        .await;
+    });
+    let a = t.ports[0];
+    fail_over_to_b(&t);
+    // c's tail, written an hour ahead of every other clock here: its p3 is closed now, so
+    // its file opens here, its floor goes up an hour, and two inserts land in the tail.
+    {
+        let path = t.dirs[2].join("p3.phdb");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let db = loop {
+            match pigeonhole::Pigeonhole::open(&path, pigeonhole::Options::default()) {
+                Ok(db) => break db,
+                Err(e) if e.code() == pigeonhole::ErrorCode::WriterLocked => {
+                    assert!(std::time::Instant::now() < deadline, "{e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        db.raise_ts_floor(now + 3_600_000_000).unwrap();
+        let vi = pigeonhole_vector::Index::open(&db, "vi").unwrap();
+        vi.insert_f32(b"moved", &[10.0, 10.0]).unwrap();
+        vi.insert_f32(b"gone", &[20.0, 20.0]).unwrap();
+        drop(vi);
+        db.close().unwrap();
+    }
+    t.rt.block_on(async {
+        let r = replay_until_done(a).await;
+        assert_eq!(r["refused"], 0, "{r:?}");
+        assert_eq!(nearest(a, [10.0, 10.0]).await.unwrap(), "moved");
+        assert_eq!(nearest(a, [20.0, 20.0]).await.unwrap(), "gone");
+        // Through b, whose clock is an hour behind the replayed mappings.
+        insert_vector(a, "moved", [-30.0, -30.0]).await;
+        delete_vector(a, "gone").await;
+        assert_eq!(nearest(a, [-30.0, -30.0]).await.unwrap(), "moved");
+        assert_ne!(nearest(a, [20.0, 20.0]).await.unwrap(), "gone");
+        let checked = vectors(a)
+            .await
+            .verify(crate::serve::proto::VectorVerifyRequest { index: "vi".into() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(checked.vectors, 2, "base and moved: {checked:?}");
+    });
+}
