@@ -561,8 +561,9 @@ pub struct Stats {
     pub observed_crashes: usize,
     pub crashes: usize,
     pub mid_commit_crashes: usize,
-    /// Commits that resolved in the same poll as one that met a crash, after it, recorded as
-    /// they resolved (#860): acknowledged, and not.
+    /// Commits that resolved in the same poll as one that met a crash, recorded as they
+    /// resolved (#860): acknowledged (those taken before the crash in that poll and those
+    /// after it), and not.
     pub crash_poll_acked: usize,
     pub crash_poll_unacked: usize,
     /// D329: external prepares submitted, answered in doubt, decides submitted, commits
