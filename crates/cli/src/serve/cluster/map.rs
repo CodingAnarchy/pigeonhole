@@ -983,16 +983,26 @@ pub(crate) fn below_adopted(lacked: &[String]) -> String {
     )
 }
 
-/// Whether `m` uses any of D336's failover event fields (#2148): what needs `tail_replay` on
-/// every node.
+/// Whether `m` uses any of D336's fields (#2148): the failover events' tail fields, and PR
+/// 4's `replay_tails`, `Partition.replay_tail` and `failover_rejoin`. What needs
+/// `tail_replay` on every node.
 pub(crate) fn uses_tail_replay(m: &ClusterMap) -> bool {
-    m.failovers.iter().any(|e| {
-        !e.fork_token.is_empty()
-            || e.tail_state() != crate::serve::proto::TailState::Unspecified
-            || e.from_history_epoch != 0
-            || e.from_epoch != 0
-            || e.replayed_through != 0
-    })
+    m.replay_tails
+        || m.failover_rejoin
+        || m.partitions.iter().any(|p| p.replay_tail.is_some())
+        || m.failovers.iter().any(|e| {
+            !e.fork_token.is_empty()
+                || e.tail_state() != crate::serve::proto::TailState::Unspecified
+                || e.from_history_epoch != 0
+                || e.from_epoch != 0
+                || e.replayed_through != 0
+        })
+}
+
+/// D336 PR 4: whether the map's writer replays partition `p`'s old owners' tails on its own:
+/// its `replay_tail`, else the map's `replay_tails`.
+pub(crate) fn replays_tails(m: &ClusterMap, p: &crate::serve::proto::Partition) -> bool {
+    p.replay_tail.unwrap_or(m.replay_tails)
 }
 
 /// Whether `m` uses any of D330's failover fields: what needs `writer_terms` on every node.
@@ -1004,18 +1014,12 @@ pub(crate) fn uses_failover(m: &ClusterMap) -> bool {
         })
 }
 
-/// D330's failover fields in one map: no rejoin (the owner's Q4), at most
-/// [`FAILOVER_EVENTS`] finished events, at most one pending promote per partition and
-/// copy epoch, and in-doubt lists within [`IN_DOUBT_BYTES`].
+/// D330's failover fields in one map: at most [`FAILOVER_EVENTS`] finished events, at most
+/// one pending promote per partition and copy epoch, and in-doubt lists within
+/// [`IN_DOUBT_BYTES`]. (`failover_rejoin`, D330's reserved flag, is D336 PR 4's rejoin after
+/// the tail: allowed, gated on `tail_replay` like the tail's other fields.)
 fn validate_failover_fields(map: &ClusterMap) -> Result<(), Refusal> {
     use crate::serve::proto::{FailoverKind as K, FailoverState as S};
-    if map.failover_rejoin {
-        return Err(
-            "failover_rejoin isn't supported in this release: an old owner rejoins P as a \
-             replica only when the operator adds it to P's replicas (D330, the owner's Q4)"
-                .into(),
-        );
-    }
     let finished = map
         .failovers
         .iter()
@@ -1898,6 +1902,7 @@ mod tests {
             address: format!("127.0.0.1:{port}"),
         };
         let part = |id: &str, node: &str| Partition {
+            replay_tail: None,
             replica_ack_policy: 0,
             replica_acks: 0,
             moves_history: Default::default(),
@@ -1925,6 +1930,7 @@ mod tests {
             balance: Default::default(),
             balancer: Default::default(),
             balancer_events: Default::default(),
+            replay_tails: false,
             adopted_features: Vec::new(),
             cluster_id: "c1".into(),
             map_version: 1,
@@ -2622,6 +2628,7 @@ mod tests {
             address: "127.0.0.1:7003".into(),
         });
         ok.partitions.push(Partition {
+            replay_tail: None,
             replica_ack_policy: 0,
             replica_acks: 0,
             moves_history: Default::default(),
@@ -2733,6 +2740,7 @@ mod tests {
         assert_eq!(history(&promoted, "p1"), (4, 4));
         // A new partition's history starts at its epoch.
         moved.partitions.push(Partition {
+            replay_tail: None,
             replica_ack_policy: 0,
             replica_acks: 0,
             moves_history: Default::default(),
@@ -2934,6 +2942,33 @@ mod tests {
         m.failovers.push(pending("p1", "a", 2));
         m.failovers[0].from_epoch = 1;
         assert!(uses_tail_replay(&m));
+        // D336 PR 4's switches.
+        for set in [
+            (|m: &mut ClusterMap| m.replay_tails = true) as fn(&mut ClusterMap),
+            |m| m.failover_rejoin = true,
+            |m| m.partitions[0].replay_tail = Some(false),
+        ] {
+            let mut m = map();
+            assert!(!uses_tail_replay(&m));
+            set(&mut m);
+            assert!(uses_tail_replay(&m));
+        }
+    }
+
+    #[test]
+    fn a_partitions_replay_tail_overrides_the_maps_replay_tails() {
+        let mut m = map();
+        let p = m.partitions[0].clone();
+        assert!(!replays_tails(&m, &p));
+        m.replay_tails = true;
+        assert!(replays_tails(&m, &p));
+        let mut off = p.clone();
+        off.replay_tail = Some(false);
+        assert!(!replays_tails(&m, &off));
+        m.replay_tails = false;
+        let mut on = p;
+        on.replay_tail = Some(true);
+        assert!(replays_tails(&m, &on));
     }
 
     fn pending(p: &str, to: &str, to_epoch: u64) -> crate::serve::proto::FailoverEvent {
@@ -3264,7 +3299,7 @@ mod tests {
     fn a_maps_failover_fields_are_checked() {
         let mut m = map();
         m.failover_rejoin = true;
-        refused(validate(&m, true), "failover_rejoin");
+        validate(&m, true).unwrap();
         let mut m = map();
         m.failovers = vec![pending("p3", "a", 2), pending("p3", "a", 2)];
         refused(validate(&m, true), "two pending failovers");

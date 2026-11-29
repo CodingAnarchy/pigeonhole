@@ -328,6 +328,10 @@ impl Node {
             if let Some(node) = claimed.0.upgrade() {
                 node.maybe_fail_over().await;
             }
+            // D336 PR 4: old owners' tails replayed, and old owners rejoined, on their own.
+            if let Some(node) = claimed.0.upgrade() {
+                node.tend_tails().await;
+            }
             if let Some(node) = claimed.0.upgrade() {
                 node.maybe_adopt_features().await;
             }

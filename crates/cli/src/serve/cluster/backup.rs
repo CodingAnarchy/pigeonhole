@@ -488,6 +488,7 @@ mod tests {
             balance: Default::default(),
             balancer: Default::default(),
             balancer_events: Default::default(),
+            replay_tails: false,
             adopted_features: Vec::new(),
             cluster_id: "c1".into(),
             map_version: version,
@@ -501,6 +502,7 @@ mod tests {
             }],
             partitions: vec![
                 Partition {
+                    replay_tail: None,
                     replica_ack_policy: 0,
                     replica_acks: 0,
                     moves_history: Default::default(),
@@ -515,6 +517,7 @@ mod tests {
                     failover_count: 0,
                 },
                 Partition {
+                    replay_tail: None,
                     replica_ack_policy: 0,
                     replica_acks: 0,
                     moves_history: Default::default(),
@@ -570,6 +573,7 @@ mod tests {
         assert!(moved(&a, &map(9, 2, &["m"])).is_some_and(|w| w.contains("epoch")));
         let mut added = map(9, 1, &["m"]);
         added.partitions.push(Partition {
+            replay_tail: None,
             replica_ack_policy: 0,
             replica_acks: 0,
             moves_history: Default::default(),

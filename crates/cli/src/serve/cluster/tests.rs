@@ -136,6 +136,7 @@ fn the_map(version: u64, ports: &[u16; 3]) -> ClusterMap {
         balance: Default::default(),
         balancer: Default::default(),
         balancer_events: Default::default(),
+        replay_tails: false,
         adopted_features: Vec::new(),
         cluster_id: "c1".into(),
         map_version: version,
@@ -154,6 +155,7 @@ fn the_map(version: u64, ports: &[u16; 3]) -> ClusterMap {
         partitions: [("p1", "a"), ("p2", "b"), ("p3", "c")]
             .iter()
             .map(|(id, node)| Partition {
+                replay_tail: None,
                 replica_ack_policy: 0,
                 replica_acks: 0,
                 moves_history: Default::default(),
@@ -4903,6 +4905,7 @@ fn split_nodes(
         balance: Default::default(),
         balancer: Default::default(),
         balancer_events: Default::default(),
+        replay_tails: false,
         adopted_features: Vec::new(),
         cluster_id: "c1".into(),
         map_version: 1,
@@ -4920,6 +4923,7 @@ fn split_nodes(
             .collect(),
         partitions: (0..n)
             .map(|i| Partition {
+                replay_tail: None,
                 replica_ack_policy: 0,
                 replica_acks: 0,
                 moves_history: Default::default(),

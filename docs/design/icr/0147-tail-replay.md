@@ -183,6 +183,26 @@ impl Index {
 - **A dry run** runs each routed commit's attempt, checks included, in a transaction it drops: it reports `superseded`, the store's refusals and `text_bypass` as the replay would (simp724's S1 on #2294).
 - **A tail commit with a D329 share** that writes an index or the store is refused: no cluster transaction writes one.
 
+## D336 PR 4: automatic replay and rejoin
+
+No library call, and two wire fields plus a reserved one activated, all in `cluster.proto` and additive (numbers from the coordinator, `.coord/numbers.md`):
+- **`ClusterMap.replay_tails = 19`** (bool, off by default): the map's writer replays each PENDING tail on its own (the owner's Q1). **`Partition.replay_tail = 16`** (optional bool) overrides it per partition, and unset follows the map's. Owners' progress stays `LocalPartition.replay` (42), with no new field.
+- **`ClusterMap.failover_rejoin = 12`**, D330's reserved flag, is activated as "rejoin after the tail" (the owner's Q3): a 1.3 map setting it was refused. With it on, a DONE or DISCARDED tail's old node rejoins its partition as a replica.
+- **Mixed versions:** all three need `tail_replay` on every node, like the tail's other fields (`uses_tail_replay`). A node that doesn't know them would drop them from a map it rewrites, and no node lacking `tail_replay` can take a map that uses D336's fields.
+
+**The writer's duty** (`tail_auto.rs`), each lease round after the failovers, one step per event:
+- **A PENDING tail with replay on:**
+  - The owner reports a finished replay of it (C4's test): set DONE. `check_tails` asks the owner again before the map is taken.
+  - A replay is running: nothing.
+  - Otherwise, at most once per failover window: close the old node's partition if it's still open there, fenced (a source is a closed file, M2); else start the replay on the owner (`Cluster.ReplayTail`), which resumes from its mark.
+- **A DONE or DISCARDED tail with `failover_rejoin`,** while the old node still holds the file the event names (its `from_epoch`, closed, with no tail source open), at most once per failover window:
+  - add the node to `replicas` (one step, under D335 too);
+  - then `drop-partition` there, which now allows the old owner's file at a settled tail's `from_epoch` beside R1's promote orphan, and opens the listed copy at once;
+  - or `close` first, if the partition is still open there, fenced.
+  - The file the event names is the once-only condition: once it's moved aside, the event names nothing on the node, so an operator who drops the replica later isn't overridden.
+
+**A fix to 3a:** a dry run reported the mark it read up to, so a finished dry run met C4's test, and a hand-made DONE at its end passed `check_tails`. A dry run now reports its durable mark, and only a real replay can look finished.
+
 ## Not in this ICR
 
 - **`promoted_from`** (D336 §3) is dropped (Amendment 4). The fork token lives in the promote intent's sibling file, in a `__phdb_cluster` row written with the identity, and in the map. It's cli-only, with no format change.

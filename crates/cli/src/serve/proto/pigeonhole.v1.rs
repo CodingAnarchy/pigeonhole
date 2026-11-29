@@ -7432,8 +7432,12 @@ pub struct ClusterMap {
     /// unless the partition opts out (`Partition.failover`).
     #[prost(bool, tag = "11")]
     pub failover: bool,
-    /// D330: reserved for an old owner rejoining as a replica on its own (the owner's Q4); a
-    /// map setting it is refused in 1.3.0, where the operator rejoins it.
+    /// D330's reserved flag, activated by D336 PR 4 (the owner's Q3): a failover's old owner
+    /// rejoins its partition as a replica on its own, once the event's tail is DONE or
+    /// DISCARDED. The map's writer adds the node to `Partition.replicas` while the node still
+    /// holds the old file the event names, closed, and no tail source of it; its copy's
+    /// bootstrap replaces that file. Off: the operator rejoins it, as in 1.3. Set only once
+    /// every node keeps `tail_replay`.
     #[prost(bool, tag = "12")]
     pub failover_rejoin: bool,
     /// D330: the failovers and writer elections this map records, oldest first: the last 16
@@ -7467,6 +7471,12 @@ pub struct ClusterMap {
     /// node is refused: running a node below the cluster's adopted features is unsupported.
     #[prost(string, repeated, tag = "18")]
     pub adopted_features: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// D336 PR 4 (the owner's Q1): the map's writer replays each PENDING old owner's tail on
+    /// its own, as `phdb cluster replay-tail` does, and sets it DONE. Off by default;
+    /// `Partition.replay_tail` overrides it per partition. Set only once every node keeps
+    /// `tail_replay`.
+    #[prost(bool, tag = "19")]
+    pub replay_tails: bool,
 }
 /// D332: the balancer's bounds. A field at 0 takes the default given.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -7795,6 +7805,10 @@ pub struct Partition {
     /// (`map_features`: `replica_ack_policy`).
     #[prost(enumeration = "ReplicaAckPolicy", tag = "13")]
     pub replica_ack_policy: i32,
+    /// D336 PR 4: whether the writer replays P's old owners' tails on its own, over the map's
+    /// `replay_tails`. Unset follows the map's.
+    #[prost(bool, optional, tag = "16")]
+    pub replay_tail: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TablePlacement {

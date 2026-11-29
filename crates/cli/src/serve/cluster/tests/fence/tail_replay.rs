@@ -294,6 +294,23 @@ fn a_tail_replays_into_the_new_owner_and_skips_tables_dropped_inside_or_after_it
             None,
             "a dry run applies nothing"
         );
+        // A dry run reports its durable mark, not the end it read to, so it never looks
+        // finished: a DONE made by hand at its end is refused (C4).
+        let end = dry["source_end"].as_u64().unwrap();
+        assert!(end > 0 && dry["mark"] == 0, "{dry:?}");
+        let err = edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+            for f in m.failovers.iter_mut().filter(|f| f.partition == "p3") {
+                f.set_tail_state(TailState::Done);
+                f.fork_token = Default::default();
+                f.replayed_through = end;
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.message().contains("reports no finished replay"),
+            "{err:?}"
+        );
         let r = replay_until_done(a).await;
         assert_eq!(r["refused"], 0, "{r:?}");
         assert_eq!(get_in(a, "t0", "k1").await.unwrap(), Some(b"v1".to_vec()));
@@ -1329,5 +1346,319 @@ fn a_client_vector_write_after_the_replay_sorts_above_it_when_the_old_owners_clo
             .unwrap()
             .into_inner();
         assert_eq!(checked.vectors, 2, "base and moved: {checked:?}");
+    });
+}
+
+/// D336 PR 4: cuts c off until p3 fails over to b, then lifts b's hold and joins c again,
+/// leaving c's p3 open there, fenced, as c comes back (no close by hand, no replay): what
+/// the writer's own steps start from. Returns the event.
+fn fail_over_to_b_and_back(t: &Rig) -> crate::serve::proto::FailoverEvent {
+    let a = t.ports[0];
+    cut(t, 2, true);
+    let e = t.rt.block_on(async {
+        eventually_within(FAILOVER_WINDOW * 2, "p3 to fail over to b", async || {
+            map_of(a)
+                .await
+                .partitions
+                .iter()
+                .any(|p| p.id == "p3" && p.node == "b")
+        })
+        .await;
+        p3_event(&map_of(a).await).expect("p3's event")
+    });
+    crate::serve::replica::HOLD_APPLIES
+        .lock()
+        .unwrap()
+        .retain(|d| *d != t.dirs[1]);
+    cut(t, 2, false);
+    assert_eq!(e.tail_state(), TailState::Pending, "{e:?}");
+    e
+}
+
+/// p3's last event once it isn't PENDING, within `limit`.
+async fn settled(a: u16, limit: Duration) -> crate::serve::proto::FailoverEvent {
+    eventually_within(limit, "p3's tail to leave PENDING", async || {
+        p3_event(&map_of(a).await).is_some_and(|e| e.tail_state() != TailState::Pending)
+    })
+    .await;
+    p3_event(&map_of(a).await).unwrap()
+}
+
+/// `pigeonhole_cluster_tail_auto_total{partition="p3",action}` on node `port`: 0 if absent.
+async fn auto_steps(port: u16, action: &str) -> u64 {
+    let text = super::super::replicas::metrics_at(port).await;
+    let name =
+        format!("pigeonhole_cluster_tail_auto_total{{partition=\"p3\",action=\"{action}\"}} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(name.as_str())?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `phdb cluster replay-tail p3 --discard` through a.
+async fn discard_tail(a: u16) {
+    let args = super::super::super::cli::NodeArgs {
+        own: None,
+        node: format!("http://127.0.0.1:{a}"),
+        token_file: None,
+        ca: None,
+    };
+    super::super::super::replay_cli::run(&args, "p3", None, false, true, None)
+        .await
+        .unwrap();
+}
+
+/// Sets p3's `replay_tail` in the map at a.
+async fn p3_replay_tail(a: u16, on: Option<bool>) {
+    edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+        for p in m.partitions.iter_mut().filter(|p| p.id == "p3") {
+            p.replay_tail = on;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// D336 PR 4 (the owner's Q1): with `replay_tails` on, the writer replays an old owner's tail
+/// on its own. It closes c's p3, still open there fenced as c comes back; starts the replay
+/// on b; and sets the tail DONE, with no `replay-tail`. A partition's `replay_tail` off
+/// overrides the map's on: its tail stays PENDING, and c's p3 open, until the override goes.
+#[test]
+fn an_old_owners_tail_replays_on_its_own_where_replay_tails_is_on() {
+    use crate::serve::proto::LocalPartitionState;
+    let t = tail_rig(&["t0"]);
+    let [a, _, c] = t.ports;
+    t.rt.block_on(async {
+        edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+            m.replay_tails = true
+        })
+        .await
+        .unwrap();
+        p3_replay_tail(a, Some(false)).await;
+        put_in(a, "t0", "k1", "v1").await;
+    });
+    let e = fail_over_to_b_and_back(&t);
+    t.rt.block_on(async {
+        // Off for p3: the writer does nothing, though its first step for an event is due at
+        // once.
+        eventually_within(Duration::from_secs(20), "c to show p3 fenced", async || {
+            status_of(c)
+                .await
+                .partitions
+                .iter()
+                .any(|lp| lp.id == "p3" && lp.state() == LocalPartitionState::Fenced)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let still = p3_event(&map_of(a).await).unwrap();
+        assert_eq!(still.tail_state(), TailState::Pending, "{still:?}");
+        assert_eq!(get_in(a, "t0", "k1").await.unwrap(), None);
+        assert!(
+            status_of(c)
+                .await
+                .partitions
+                .iter()
+                .any(|lp| lp.id == "p3" && lp.state() == LocalPartitionState::Fenced),
+            "c's p3 closed with p3's replay off"
+        );
+        assert_eq!(auto_steps(a, "started").await, 0);
+        // The override goes: the map's on applies.
+        p3_replay_tail(a, None).await;
+        let done = settled(a, Duration::from_secs(45)).await;
+        assert_eq!(
+            (done.to_epoch, done.tail_state()),
+            (e.to_epoch, TailState::Done),
+            "{done:?}"
+        );
+        assert!(done.replayed_through > 0, "{done:?}");
+        assert_eq!(get_in(a, "t0", "k1").await.unwrap(), Some(b"v1".to_vec()));
+        for action in ["closed", "started", "done"] {
+            assert!(auto_steps(a, action).await >= 1, "{action}");
+        }
+        // With failover_rejoin off, c isn't added back.
+        let p3 = map_of(a)
+            .await
+            .partitions
+            .into_iter()
+            .find(|p| p.id == "p3")
+            .unwrap();
+        assert!(!p3.replicas.iter().any(|r| r == "c"), "{p3:?}");
+    });
+}
+
+/// A crash part way through an automatic replay (the stop-after-apply seam on b): the run
+/// stops after its first apply, with its mark there. The writer starts it again a failover
+/// window later; it resumes from the mark and the tail goes DONE. Each tail commit is
+/// applied once: b counts three applies in all, across the two runs.
+#[test]
+fn an_automatic_replay_stopped_part_way_resumes_on_its_own_and_applies_each_commit_once() {
+    let t = tail_rig(&["t0"]);
+    let [a, b, _] = t.ports;
+    t.rt.block_on(async {
+        edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+            m.replay_tails = true
+        })
+        .await
+        .unwrap();
+        for i in 1..=3 {
+            put_in(a, "t0", &format!("k{i}"), "v").await;
+        }
+    });
+    let stop = &crate::serve::cluster::tail_replay::seams::STOP_AFTER_APPLY;
+    stop.lock().unwrap().push(t.dirs[1].clone());
+    fail_over_to_b_and_back(&t);
+    t.rt.block_on(async {
+        let done = settled(a, Duration::from_secs(60)).await;
+        assert_eq!(done.tail_state(), TailState::Done, "{done:?}");
+        assert!(
+            !stop.lock().unwrap().contains(&t.dirs[1]),
+            "the stop never fired"
+        );
+        for i in 1..=3 {
+            assert_eq!(
+                get_in(a, "t0", &format!("k{i}")).await.unwrap(),
+                Some(b"v".to_vec()),
+                "k{i}"
+            );
+        }
+        let text = super::super::replicas::metrics_at(b).await;
+        assert!(
+            text.contains(
+                "pigeonhole_cluster_tail_replay_commits_total{partition=\"p3\",outcome=\"applied\"} 3\n"
+            ),
+            "{text}"
+        );
+        assert!(auto_steps(a, "started").await >= 2, "one start, then the resume");
+    });
+}
+
+/// D336 PR 4 (the owner's Q3): with `failover_rejoin` on, the old owner rejoins its
+/// partition as a replica only once its tail is DONE: not while it's PENDING, though c is
+/// back with its p3 closed. Once `replay-tail` sets it DONE, c's tail source closes. Then the
+/// writer adds c to p3's replicas and moves c's old file aside, and c's copy bootstraps and
+/// follows b.
+#[test]
+fn an_old_owner_rejoins_as_a_replica_once_its_tail_is_done_and_its_source_closed() {
+    use crate::serve::proto::PartitionRole;
+    let t = tail_rig(&["t0"]);
+    let [a, _, c] = t.ports;
+    t.rt.block_on(async {
+        edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+            m.failover_rejoin = true
+        })
+        .await
+        .unwrap();
+        put_in(a, "t0", "k1", "v1").await;
+    });
+    let e = fail_over_to_b(&t);
+    t.rt.block_on(async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let p3 = map_of(a)
+            .await
+            .partitions
+            .into_iter()
+            .find(|p| p.id == "p3")
+            .unwrap();
+        assert!(
+            !p3.replicas.iter().any(|r| r == "c"),
+            "c rejoined while its tail is PENDING: {p3:?}"
+        );
+        assert_eq!(auto_steps(a, "rejoined").await, 0);
+        replay_until_done(a).await;
+        eventually_within(
+            Duration::from_secs(45),
+            "c to rejoin p3 as a replica, its tail source closed",
+            async || {
+                let listed = map_of(a)
+                    .await
+                    .partitions
+                    .iter()
+                    .any(|p| p.id == "p3" && p.replicas.iter().any(|r| r == "c"));
+                let rows = status_of(c).await.partitions;
+                listed
+                    && rows
+                        .iter()
+                        .any(|lp| lp.id == "p3" && lp.role() == PartitionRole::Replica)
+                    && !rows.iter().any(|lp| lp.role() == PartitionRole::TailSource)
+            },
+        )
+        .await;
+        let last = put_in(a, "t0", "k2", "v2").await;
+        eventually_within(
+            Duration::from_secs(20),
+            "c's copy to follow b",
+            async || {
+                replica_row(c, "p3")
+                    .await
+                    .is_some_and(|lp| lp.replica_applied_seqno >= last)
+            },
+        )
+        .await;
+        for action in ["rejoined", "dropped"] {
+            assert_eq!(auto_steps(a, action).await, 1, "{action}");
+        }
+        // c's old file is moved aside, at the epoch the event names, not deleted.
+        let aside = std::fs::read_dir(t.dirs[2].join(crate::serve::cluster::close::DROPPED))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("p3-{}-", e.from_epoch))
+            });
+        assert!(aside, "c's old p3 file wasn't moved aside");
+        // Once only: an operator who drops c from p3's replicas isn't overridden. c's file is
+        // its copy's now, at p3's epoch, which the event doesn't name.
+        edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+            for p in m.partitions.iter_mut().filter(|p| p.id == "p3") {
+                p.replicas.retain(|r| r != "c");
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let p3 = map_of(a)
+            .await
+            .partitions
+            .into_iter()
+            .find(|p| p.id == "p3")
+            .unwrap();
+        assert!(
+            !p3.replicas.iter().any(|r| r == "c"),
+            "c added back: {p3:?}"
+        );
+        assert_eq!(auto_steps(a, "rejoined").await, 1);
+    });
+}
+
+/// ... and once its tail is DISCARDED, with no replay: the old owner rejoins just the same,
+/// without its tail's writes.
+#[test]
+fn an_old_owner_rejoins_as_a_replica_once_its_tail_is_discarded() {
+    let t = tail_rig(&["t0"]);
+    let [a, _, c] = t.ports;
+    t.rt.block_on(async {
+        edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+            m.failover_rejoin = true
+        })
+        .await
+        .unwrap();
+        put_in(a, "t0", "k1", "v1").await;
+    });
+    fail_over_to_b(&t);
+    t.rt.block_on(async {
+        discard_tail(a).await;
+        let last = put_in(a, "t0", "k2", "v2").await;
+        eventually_within(
+            Duration::from_secs(45),
+            "c's copy of p3 to follow b",
+            async || {
+                replica_row(c, "p3")
+                    .await
+                    .is_some_and(|lp| lp.replica_applied_seqno >= last)
+            },
+        )
+        .await;
+        assert_eq!(get_in(a, "t0", "k1").await.unwrap(), None, "discarded");
+        assert_eq!(auto_steps(a, "rejoined").await, 1);
     });
 }

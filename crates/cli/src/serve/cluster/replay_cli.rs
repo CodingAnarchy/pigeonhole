@@ -166,7 +166,12 @@ fn pick(
 
 /// `m`, a version on, with `e`'s tail set to `state`, its fork token cleared, and
 /// `replayed_through`.
-fn set_tail(m: &mut proto::ClusterMap, e: &proto::FailoverEvent, state: TailState, through: u64) {
+pub(super) fn set_tail(
+    m: &mut proto::ClusterMap,
+    e: &proto::FailoverEvent,
+    state: TailState,
+    through: u64,
+) {
     m.map_version += 1;
     for f in m.failovers.iter_mut().filter(|f| {
         f.kind == e.kind && f.partition == e.partition && f.to == e.to && f.to_epoch == e.to_epoch
