@@ -279,7 +279,7 @@ pub(crate) fn run(
             // D335: its replica acks from the map, before anything serves (an install
             // arrives only once the node serves, and then finds the partition).
             if let (Some(p), Ok(map)) = (part.part_opt(), node.get_map()) {
-                node.arm_acks(&p.acks, &map, &o.id, o.db.visible_seqno());
+                node.arm_acks(&p.acks, &map, &o.id, &o.db);
             }
             // A text index rebuild a fence or a shutdown stopped carries on once the
             // partition takes writes (#1756).

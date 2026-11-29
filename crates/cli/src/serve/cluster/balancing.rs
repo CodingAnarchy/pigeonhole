@@ -278,7 +278,9 @@ pub(crate) fn views(
                 node: p.node.clone(),
                 bytes: lp.map_or(0, |lp| lp.file_bytes),
                 load: lp.map_or(0.0, |lp| lp.load),
-                replicas: p.replicas.clone(),
+                // D335 PR 3b: a node leaving P's replicas still holds its copy, so no move
+                // lands there either.
+                replicas: super::map::failover_replicas(p).cloned().collect(),
                 pinned: p.pinned,
                 history: p
                     .moves_history

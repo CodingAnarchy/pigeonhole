@@ -774,7 +774,12 @@ impl Router {
         let replicas_of = |id: &str| {
             map.as_ref()
                 .and_then(|m| m.partitions.iter().find(|p| p.id == id))
-                .map(|p| p.replicas.clone())
+                // D335 PR 3b: a replica leaving under a two-step change still follows.
+                .map(|p| {
+                    super::cluster::map::failover_replicas(p)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default()
         };
         let parts = cluster.parts.load_full();

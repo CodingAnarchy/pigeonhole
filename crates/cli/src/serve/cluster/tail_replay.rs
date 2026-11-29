@@ -1362,7 +1362,7 @@ impl Stream for Remote {
 impl Node {
     /// Partition `partition`'s line in node `id`'s `Status` (this node's own, or a peer's
     /// within the push timeout).
-    async fn row_of(
+    pub(super) async fn row_of(
         &self,
         id: &str,
         partition: &str,

@@ -155,6 +155,8 @@ fn the_map(version: u64, ports: &[u16; 3]) -> ClusterMap {
             .iter()
             .map(|(id, node)| Partition {
                 replica_ack_policy: 0,
+                replicas_leaving: Vec::new(),
+                replica_acks_failover: None,
                 replica_acks: 0,
                 moves_history: Default::default(),
                 pinned: Default::default(),
@@ -1850,7 +1852,7 @@ fn data_node_served(
         // D335: its replica acks from the map, as `run` arms them (PR 2b: the kick, and a
         // fallback this node recorded resumed).
         if let (Some(pp), Ok(map)) = (part.part_opt(), node.get_map()) {
-            node.arm_acks(&pp.acks, &map, p, db.visible_seqno());
+            node.arm_acks(&pp.acks, &map, p, &db);
         }
         parts.push((p.to_owned(), part));
         dbs.push(db);
@@ -4921,6 +4923,8 @@ fn split_nodes(
         partitions: (0..n)
             .map(|i| Partition {
                 replica_ack_policy: 0,
+                replicas_leaving: Vec::new(),
+                replica_acks_failover: None,
                 replica_acks: 0,
                 moves_history: Default::default(),
                 pinned: Default::default(),

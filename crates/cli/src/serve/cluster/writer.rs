@@ -335,6 +335,9 @@ impl Node {
                 node.abort_orphaned_hand_overs();
             }
             if let Some(node) = claimed.0.upgrade() {
+                node.finish_two_steps().await;
+            }
+            if let Some(node) = claimed.0.upgrade() {
                 node.spawn_balance();
             }
             drop(claimed);
