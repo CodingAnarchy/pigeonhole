@@ -266,15 +266,17 @@ impl HeldPort {
 /// after its grace without ending the tasks it spawned, so in a test, where the runtime
 /// outlives the node, a call on such a connection can still be answered in full.
 async fn stopped(port: u16) {
+    // The node is taken out of the registry before the port is seen free: once it is, the
+    // OS can hand the port to another test's node, and a lookup by port would find that one.
+    let connections = {
+        let mut served = SERVED.lock().unwrap();
+        let at = served
+            .iter()
+            .rposition(|(p, _)| *p == port)
+            .expect("a node this module's `serve` or `data_node_served` started");
+        served.remove(at).1
+    };
     stopped_listening(port).await;
-    let connections = SERVED
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(p, _)| *p == port)
-        .map(|(_, c)| Arc::clone(c))
-        .expect("a node this module's `serve` or `data_node_served` started");
     eventually("the node's connections to end", async || {
         connections.open() == 0
     })

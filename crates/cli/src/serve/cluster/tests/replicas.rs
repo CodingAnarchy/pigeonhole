@@ -1175,7 +1175,7 @@ fn a_promotion_with_the_owner_unreachable_reports_the_loss_as_unknown() {
     let _ = stops.remove(2).send(());
     // Only the port: a's follower holds a `Follow` stream on c, which this rig's stop
     // doesn't end (the nodes share the test's runtime, and a server's stop leaves a
-    // connection with a stream open), so c's connections never all end (#2301).
+    // connection with a stream open), so c's connections never all end (#2308).
     rt.block_on(stopped_listening(ports[2]));
     // A stopped process renews nothing. This rig's node c keeps its lease task while the
     // process lives, so its outbound calls are cut as well: the promote waits out the
@@ -1650,7 +1650,7 @@ fn bounded_reads_answer_from_the_replica_while_the_owner_is_down() {
     let _ = stops.remove(2).send(());
     // Only the port: a's follower holds a `Follow` stream on c, which this rig's stop
     // doesn't end (the nodes share the test's runtime, and a server's stop leaves a
-    // connection with a stream open), so c's connections never all end (#2301).
+    // connection with a stream open), so c's connections never all end (#2308).
     rt.block_on(stopped_listening(ports[2]));
     rt.block_on(async {
         let multi_get = |bound: bool| {
