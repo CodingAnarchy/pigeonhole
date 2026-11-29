@@ -1722,7 +1722,8 @@ fn in_a_two_node_cluster_a_node_stops_serving_within_its_lease_when_the_other_is
     // a restarts on its directory and database: its p1 waits for both nodes' grants.
     let _ = stops[0].take().unwrap().send(());
     rt.block_on(stopped(a));
-    let l = std::net::TcpListener::bind(("127.0.0.1", a)).unwrap();
+    // Taken as soon as it's free, so a parallel test's node can't get it first (#2309).
+    let l = HeldPort::take(a).listen();
     let (stop, _) = data_node_full(
         &rt,
         &dirs[0],
