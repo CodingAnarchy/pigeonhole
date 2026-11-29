@@ -328,15 +328,17 @@ impl Node {
             if let Some(node) = claimed.0.upgrade() {
                 node.maybe_fail_over().await;
             }
-            // D336 PR 4: old owners' tails replayed, and old owners rejoined, on their own.
-            if let Some(node) = claimed.0.upgrade() {
-                node.tend_tails().await;
-            }
             if let Some(node) = claimed.0.upgrade() {
                 node.maybe_adopt_features().await;
             }
             if let Some(node) = claimed.0.upgrade() {
                 node.abort_orphaned_hand_overs();
+            }
+            // D336 PR 4: old owners' tails replayed, and old owners rejoined, on their own.
+            // After the other duties (ai1249 on #2316): it asks the owner of each PENDING tail
+            // every round, so a slow one delays it by up to the push timeout per tail.
+            if let Some(node) = claimed.0.upgrade() {
+                node.tend_tails().await;
             }
             if let Some(node) = claimed.0.upgrade() {
                 node.spawn_balance();

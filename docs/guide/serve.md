@@ -1252,6 +1252,8 @@ Any node still takes any call, before, during and after.
   - The writer adds the node to P's `replicas`, then moves its old file aside (`drop-partition`'s `.phdb-dropped`, kept for you to delete). The node's copy then opens and copies P from the owner. If P is still open there, fenced, it's closed first.
   - It does this only while the node still holds the old file the event names, closed, with no tail source open on it. So it happens once: a node you later drop from P's replicas isn't added back.
   - It never rejoins a node whose tail is PENDING.
+  - The copy brings the owner's text and vector indexes and memory stores with it, as any replica's does: nothing to rebuild.
+  - **Before you delete the moved-aside file,** look at the owner's `replay` in `phdb cluster status`. A refused commit (a memory store's, or a transaction's share that writes an index or the store) isn't on the owner, and the old file is its last copy. `replay` names the last 32, and `pigeonhole_cluster_tail_replay_commits_total{outcome="refused"}` counts them all.
 - Both need `tail_replay` adopted, like the tail's other fields. Set them with `set-map`. Turned off, the writer takes no further step, and the commands work as before.
 - **`/metrics` on the writer:** `pigeonhole_cluster_tail_auto_total{partition,action}` counts its steps: `started`, `closed`, `done`, `rejoined` and `dropped`. On the owner, `pigeonhole_cluster_tail_replay_behind{partition}` is a running replay's origin seqnos left to the source's end.
 
