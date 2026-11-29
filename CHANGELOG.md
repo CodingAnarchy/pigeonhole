@@ -1329,7 +1329,8 @@ The first release: the **Phase 1 core engine** of an embedded, single-file, wide
 - Application-owned mode still runs the default I/O backend's 2-16 I/O threads (Phase 3).
 - `pigeonhole-cli` (`phdb`) is a placeholder until Phase 4.
 
-[Unreleased]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.0...v1.3.0
 [1.2.3]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.2...v1.2.3
