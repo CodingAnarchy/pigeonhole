@@ -895,9 +895,49 @@ impl Pigeonhole {
         })
     }
 
+    /// SCRATCH, UNSAFE, MEASUREMENT ONLY (D335 item 3 (c) ceiling): [`apply_replicated`]
+    /// with its last part submitted, not waited: the returned closure waits for it. Two in
+    /// flight have no durable order (D84): never merge.
+    ///
+    /// [`apply_replicated`]: Self::apply_replicated
+    #[doc(hidden)]
+    pub fn submit_replicated(
+        &self,
+        run: &[ReplicatedEvent],
+        token: &FeedToken,
+    ) -> Result<Box<dyn FnOnce() -> Result<()> + Send>> {
+        let Some(first) = run.first() else {
+            return Err(invalid("an empty replicated run".to_owned()));
+        };
+        if run.last().map(|l| &l.token) != Some(token) {
+            return Err(invalid(
+                "the token to store must be the run's last event's".to_owned(),
+            ));
+        }
+        let mut pending = None;
+        self.applying(|engine, known| {
+            Self::chain(engine, known, first.before, primary_of(&first.token))?;
+            let (state, p) = Self::apply_run_with(engine, run, true)?;
+            pending = p;
+            Ok(state)
+        })?;
+        Ok(Box::new(move || match pending {
+            Some(p) => p.wait().map(|_| ()).map_err(Into::into),
+            None => Ok(()),
+        }))
+    }
+
     /// [`apply_replicated`](Self::apply_replicated)'s commits, once the run chains: the
     /// state its last part stored.
     fn apply_run(engine: &Engine, run: &[ReplicatedEvent]) -> Result<State> {
+        Self::apply_run_with(engine, run, false).map(|(s, _)| s)
+    }
+
+    fn apply_run_with(
+        engine: &Engine,
+        run: &[ReplicatedEvent],
+        submit_last: bool,
+    ) -> Result<(State, Option<pigeonhole_engine::PendingCommit>)> {
         let mut batch = WriteBatch::new();
         let mut cells: HashSet<Cell<'_>> = HashSet::new();
         let mut max_ts = 0;
@@ -966,9 +1006,18 @@ impl Pigeonhole {
                 token: Some(end.token.clone()),
             };
             engine.store_replication_state(&state.encode())?;
-            return Ok(state);
+            return Ok((state, None));
         }
-        commit_part(engine, batch, end, max_ts)
+        if submit_last {
+            let state = State {
+                primary: primary_of(&end.token),
+                after: end.after,
+                token: Some(end.token.clone()),
+            };
+            let p = engine.submit_replicated_with(batch, &state.encode(), max_ts, end.xid())?;
+            return Ok((state, Some(p)));
+        }
+        commit_part(engine, batch, end, max_ts).map(|s| (s, None))
     }
 
     /// Raises the timestamp floor to at least `ts`, durably (D331, ICR 0141): a range move's

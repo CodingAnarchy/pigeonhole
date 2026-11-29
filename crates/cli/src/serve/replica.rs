@@ -59,6 +59,28 @@ pub(crate) const RUN_EVENTS: usize = 256;
 /// #2293 (64 and 1 ms got about half the p99 back).
 const COALESCE_EVENTS: usize = 128;
 
+/// SCRATCH, UNSAFE, MEASUREMENT ONLY (D335 item 3 (c) ceiling).
+type Inflight = (
+    u64,
+    usize,
+    Box<dyn FnOnce() -> pigeonhole::Result<()> + Send>,
+);
+
+/// SCRATCH: [`Inflight`] in the replica's state.
+struct InflightSlot(Inflight);
+
+impl std::fmt::Debug for InflightSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InflightSlot({})", self.0.0)
+    }
+}
+
+/// SCRATCH: `PHDB_SCRATCH_PIPELINE=1` keeps one apply in flight behind the next.
+fn pipelined() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PHDB_SCRATCH_PIPELINE").is_ok_and(|v| v == "1"))
+}
+
 thread_local! {
     /// Set on a replica loop's own thread ([`Replica::start`]): its applies run inline.
     static OWN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -623,6 +645,9 @@ pub(crate) struct Replica {
     /// skips the next pause.
     wake: tokio::sync::Notify,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// SCRATCH, UNSAFE (item 3 (c) ceiling): the run submitted and not yet waited for, with
+    /// the primary seqno it applies through.
+    inflight: Mutex<Option<InflightSlot>>,
     /// The primary's seqno applied through, as `Status::applied`, for reads waiting on it
     /// (#1577). It goes back to 0 only when a bootstrap swaps another copy in.
     applied: watch::Sender<u64>,
@@ -791,6 +816,7 @@ impl Replica {
             stop: watch::channel(false).0,
             wake: tokio::sync::Notify::new(),
             task: Mutex::new(None),
+            inflight: Mutex::new(None),
             applied: watch::channel(0).0,
         })
     }
@@ -1512,6 +1538,16 @@ impl Replica {
             let (next, at) = match queued {
                 Some(m) => (m, waited_at),
                 None => {
+                    // SCRATCH (item 3 (c)): nothing ready, so the run in flight is waited for
+                    // and acknowledged before the loop waits.
+                    match self.settle_inflight() {
+                        Ok(true) => {
+                            self.ack(&mut acker);
+                            continue 'follow;
+                        }
+                        Ok(false) => {}
+                        Err(halt) => return halt,
+                    }
                     let m = loop {
                         // D335: an acknowledgement the queue had no room for goes as soon
                         // as it has, while the loop waits for the owner.
@@ -1547,7 +1583,10 @@ impl Replica {
                             _ = stop.changed() => {
                                 // Promote or shutdown: what arrived is applied first.
                                 return match self.apply_run(&db, &mut run).await {
-                                    Ok(()) => Halt::Stopped,
+                                    Ok(()) => match self.settle_inflight() {
+                                        Ok(_) => Halt::Stopped,
+                                        Err(halt) => halt,
+                                    },
                                     Err(halt) => halt,
                                 };
                             }
@@ -1574,6 +1613,10 @@ impl Replica {
                         }
                         self.ack(&mut acker);
                     }
+                    if let Err(halt) = self.settle_inflight() {
+                        return halt;
+                    }
+                    self.ack(&mut acker);
                     return halt;
                 }
             };
@@ -1841,6 +1884,32 @@ impl Replica {
         }
     }
 
+    /// SCRATCH: waits for a submitted run and marks it applied.
+    fn finish(&self, (applied, seen, wait): Inflight) -> Result<(), Halt> {
+        wait().map_err(|e| applying("applying a run", &e))?;
+        self.set_applied(applied);
+        #[cfg(test)]
+        self.watched(|w| {
+            w.runs.push(seen);
+            w.inline.push(true);
+        });
+        let _ = seen;
+        Ok(())
+    }
+
+    /// SCRATCH: waits for the run in flight, if any.
+    fn settle_inflight(&self) -> Result<bool, Halt> {
+        let prev = self
+            .inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match prev {
+            Some(InflightSlot(p)) => self.finish(p).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
     /// Applies `run` (if any) in one call, with its last event's token. A refusal that says
     /// the replica's tables aren't its primary's ([`diverged`]) bootstraps again.
     async fn apply_run(&self, db: &Pigeonhole, run: &mut Run) -> Result<(), Halt> {
@@ -1872,6 +1941,25 @@ impl Replica {
         let seen = events.len();
         let db = db.clone();
         let rearm = self.ranges.pending().then(|| db.clone());
+        if pipelined() && OWN_THREAD.get() {
+            let token = events.last().map(|e| e.token().clone());
+            let Some(t) = token else { return Ok(()) };
+            let wait = db
+                .submit_replicated(&events, &t)
+                .map_err(|e| applying("applying a run", &e))?;
+            let prev = self
+                .inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(InflightSlot((applied, events.len(), wait)));
+            if let Some(InflightSlot(prev)) = prev {
+                self.finish(prev)?;
+            }
+            if let Some(db) = rearm {
+                let _ = db;
+            }
+            return Ok(());
+        }
         let apply = move || {
             let token = events.last().map(|e| e.token().clone());
             match token {
@@ -1913,6 +2001,7 @@ impl Replica {
     /// Applies a catalog change, then drops the service's cached table handles: a table
     /// dropped (or dropped and made again) on the primary must not serve from its old one.
     async fn apply_catalog(&self, on: &On<'_>, event: ReplicatedEvent) -> Result<(), Halt> {
+        self.settle_inflight()?; // SCRATCH (item 3 (c))
         let applied = event.primary_seqno();
         let db = on
             .service
@@ -1933,6 +2022,7 @@ impl Replica {
     /// Applies a range drop (D331): the primary's dropped rows go from this copy too, so a
     /// later move of the range back finds nothing of them here.
     async fn apply_range_drop(&self, on: &On<'_>, event: ReplicatedEvent) -> Result<(), Halt> {
+        self.settle_inflight()?; // SCRATCH (item 3 (c))
         let applied = event.primary_seqno();
         let db = on
             .service

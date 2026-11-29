@@ -2573,6 +2573,38 @@ impl Engine {
             .commit_blocking_with(batch, Some(Durability::GroupSync), xid)
     }
 
+    /// SCRATCH, UNSAFE, MEASUREMENT ONLY (D335 item 3 (c) ceiling): [`apply_replicated_with`]
+    /// without waiting. Two in flight have no durable order (D84): never merge.
+    ///
+    /// [`apply_replicated_with`]: Self::apply_replicated_with
+    #[doc(hidden)]
+    pub fn submit_replicated_with(
+        &self,
+        mut batch: WriteBatch,
+        state: &[u8],
+        max_ts: Timestamp,
+        xid: Option<&[u8]>,
+    ) -> Result<PendingCommit> {
+        if batch.is_empty() || !batch.logged() || !batch.row_deletes.is_empty() {
+            return Err(Error::InvalidArgument(
+                "a replicated run is a non-empty batch of logged mutations".to_owned(),
+            ));
+        }
+        self.push_replication_state(&mut batch, state)?;
+        self.inner.shared.clock.seed_ts(max_ts);
+        self.inner
+            .route_and_send(
+                batch,
+                Some(Durability::GroupSync),
+                None,
+                None,
+                xid,
+                NoAdmission,
+            )
+            .and_then(|routed| self.inner.submission(routed))
+            .map(PendingCommit::from)
+    }
+
     /// Commits `batch`, every mutation [`push_logged`](WriteBatch::push_logged), on a
     /// primary (D331 PR 4, ICR 0141): a range move's target writes the source's changes
     /// exactly as the source logged them, with the source's kinds, timestamps and stored
