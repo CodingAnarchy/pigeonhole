@@ -7723,9 +7723,9 @@ pub struct FailoverEvent {
     /// as acknowledged (UNSPECIFIED with `replica_acks` 0, or from a writer before D335 PR 3).
     #[prost(enumeration = "FailoverCoverage", tag = "20")]
     pub coverage: i32,
-    /// D335 PR 3a: PARTITION, NOT_COVERED or FORCED_LOSS: the position the old owner had
-    /// answered writes through that the copy may not hold (the owner's acknowledged position,
-    /// or its `degraded_from` in an ASYNC fallback), when known.
+    /// D335 PR 3a: PARTITION, NOT_COVERED or FORCED_LOSS: the first position whose
+    /// acknowledged writes the copy may not hold (the owner's `degraded_from` in an ASYNC
+    /// fallback, or just past what the copy applied), when known.
     #[prost(message, optional, tag = "21")]
     pub lost_from: ::core::option::Option<Position>,
 }

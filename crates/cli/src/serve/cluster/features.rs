@@ -55,10 +55,13 @@ pub(crate) fn tail_replay_refusal() -> String {
 /// node reports it.
 pub(crate) const REPLICA_ACK_WAIT_FEATURE: &str = "replica_ack_wait";
 
-/// Whether `map` sets any partition's `replica_acks` (D335): what needs
-/// [`REPLICA_ACK_WAIT_FEATURE`] on every node.
+/// Whether `map` sets any partition's `replica_acks` (D335), or holds a failover event that
+/// recorded one (PR 3a's `replica_acks`, `coverage` and `lost_from`, set only then): what
+/// needs [`REPLICA_ACK_WAIT_FEATURE`] on every node. So a partition set back to 0 keeps
+/// its events' coverage from an older node, which would drop it (feed1248's Q1 on #2305).
 pub(crate) fn uses_replica_acks(map: &ClusterMap) -> bool {
     map.partitions.iter().any(|p| p.replica_acks > 0)
+        || map.failovers.iter().any(|e| e.replica_acks > 0)
 }
 
 /// [`MAP_FEATURES`]' name for D335 PR 2b's map field, `Partition.replica_ack_policy`, and
@@ -495,5 +498,36 @@ impl Node {
                 lacking.join(", ")
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::proto::{FailoverEvent, Partition};
+
+    /// A map whose failover events recorded `replica_acks` still needs the feature with every
+    /// partition back at 0: an older node would drop the events' coverage (feed1248's Q1 on
+    /// #2305).
+    #[test]
+    fn a_failover_event_with_replica_acks_keeps_the_feature_needed() {
+        let mut m = ClusterMap {
+            partitions: vec![Partition {
+                id: "p1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!uses_replica_acks(&m));
+        m.failovers.push(FailoverEvent {
+            partition: "p1".into(),
+            ..Default::default()
+        });
+        assert!(!uses_replica_acks(&m), "an event from before D335");
+        m.failovers[0].replica_acks = 1;
+        assert!(uses_replica_acks(&m));
+        m.failovers.clear();
+        m.partitions[0].replica_acks = 1;
+        assert!(uses_replica_acks(&m));
     }
 }

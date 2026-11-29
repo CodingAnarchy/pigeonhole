@@ -376,8 +376,9 @@ pub(crate) enum Coverage {
     NotCovered(Pos),
     /// No grantor answered flagged, but no majority answered clear either.
     Unknown,
-    /// `phdb cluster promote --allow-loss` went ahead where the rule refused.
-    ForcedLoss,
+    /// `phdb cluster promote --allow-loss` went ahead where the rule refused: writes
+    /// acknowledged from this position may be lost, when it's known (feed1248's S1 on #2305).
+    ForcedLoss(Option<Pos>),
 }
 
 impl From<Coverage> for proto::FailoverCoverage {
@@ -387,7 +388,7 @@ impl From<Coverage> for proto::FailoverCoverage {
             Coverage::Covered => Self::Covered,
             Coverage::NotCovered(_) => Self::NotCovered,
             Coverage::Unknown => Self::Unknown,
-            Coverage::ForcedLoss => Self::ForcedLoss,
+            Coverage::ForcedLoss(_) => Self::ForcedLoss,
         }
     }
 }
@@ -405,7 +406,24 @@ impl Coverage {
                 )
             }
             Self::Unknown => "unknown: no majority knew the partition clear of a fallback".into(),
-            Self::ForcedLoss => "forced: --allow-loss, acknowledged writes may be lost".into(),
+            Self::ForcedLoss(None) => {
+                "forced: --allow-loss, acknowledged writes may be lost".into()
+            }
+            Self::ForcedLoss(Some(from)) => format!(
+                "forced: --allow-loss, writes acknowledged from {} may be lost",
+                shown(*from)
+            ),
+        }
+    }
+
+    /// The event's `lost_from`: where acknowledged writes may be lost from, when known. A
+    /// flag recorded without its position is from an unknown start, not from (0, 0)
+    /// (feed1248's N1 on #2305).
+    pub(crate) fn lost_from(&self) -> Option<Pos> {
+        match self {
+            Self::NotCovered(from) => known(*from),
+            Self::ForcedLoss(from) => *from,
+            Self::Unspecified | Self::Covered | Self::Unknown => None,
         }
     }
 }
@@ -423,7 +441,18 @@ pub(crate) struct Choice {
 /// (`NodeStatus.degraded`, PR 2b): covered once a majority of the map's nodes answer clear
 /// and none answers flagged. Before the owner's first write without replica acks, a
 /// majority recorded where that began, and a clear majority meets it in a node that would
-/// have answered flagged (simp724's M1).
+/// have answered flagged (simp724's M1). While the map changes its node set
+/// (`previous_nodes`), the start may have been recorded by a majority of either set, so a
+/// clear majority of each is needed, and a flag from a node of either counts (simp724's S1
+/// on #2305).
+///
+/// A record names the epoch alone, though a partition dropped and created again may reuse
+/// one (simp724's Q2 on #2305). A grantor keeps one record per partition, and a newer
+/// history's replaces an older's (`degraded::apply`), so a stale record of the dropped one
+/// lasts only on a node that recorded nothing of the new one, outside the majority that
+/// recorded any fallback of it. A clear majority meets that majority (of each node set, as
+/// above) in a node that answers the new one's flag, or the clear that ended it. So a stale
+/// clear counts only where nothing was answered uncovered, and a stale flag only understates.
 pub(crate) fn coverage(
     map: &ClusterMap,
     p: &proto::Partition,
@@ -432,30 +461,51 @@ pub(crate) fn coverage(
     if p.replica_acks == 0 {
         return Coverage::Unspecified;
     }
-    let mut clear = 0;
-    let mut flagged: Option<Pos> = None;
-    for n in &map.nodes {
-        let Some(r) = statuses.get(&n.id).and_then(|st| {
+    let state = |id: &str| {
+        statuses.get(id).and_then(|st| {
             st.degraded
                 .iter()
                 .find(|r| r.partition == p.id && r.epoch == p.epoch)
-        }) else {
-            continue;
-        };
-        match r.state() {
-            DegradedState::Clear => clear += 1,
-            DegradedState::Flagged => {
-                // A flag without its position: from the start, as far as anyone can say.
-                let from = r.degraded_from.as_ref().map(Pos::from).unwrap_or_default();
-                flagged = Some(flagged.map_or(from, |f| f.min(from)));
-            }
-            DegradedState::Unknown => {}
+        })
+    };
+    let mut flagged: Option<Pos> = None;
+    for n in map.nodes.iter().chain(&map.previous_nodes) {
+        if let Some(r) = state(&n.id)
+            && r.state() == DegradedState::Flagged
+        {
+            // A flag without its position: from the start, as far as anyone can say.
+            let from = r.degraded_from.as_ref().map(Pos::from).unwrap_or_default();
+            flagged = Some(flagged.map_or(from, |f| f.min(from)));
         }
     }
+    let clear_majority = |nodes: &[proto::Node]| {
+        let clear = nodes
+            .iter()
+            .filter(|n| state(&n.id).is_some_and(|r| r.state() == DegradedState::Clear))
+            .count();
+        clear * 2 > nodes.len()
+    };
     match flagged {
         Some(from) => Coverage::NotCovered(from),
-        None if clear * 2 > map.nodes.len() => Coverage::Covered,
+        None if clear_majority(&map.nodes)
+            && (map.previous_nodes.is_empty() || clear_majority(&map.previous_nodes)) =>
+        {
+            Coverage::Covered
+        }
         None => Coverage::Unknown,
+    }
+}
+
+/// `p`, unless it's the unknown start (a flag recorded without its position).
+pub(crate) fn known(p: Pos) -> Option<Pos> {
+    (p != Pos::default()).then_some(p)
+}
+
+/// The first position past `p`: everything after what a copy at `p` applied.
+pub(crate) fn past(p: Pos) -> Pos {
+    Pos {
+        seqno: p.seqno,
+        n: p.n.saturating_add(1),
     }
 }
 
@@ -487,10 +537,11 @@ fn covered_choice(
 
 /// Design §8's candidate rule (the writer's failover and `promote --old-unreachable`): at
 /// least `R − k + 1` of P's replicas answer with a copy in P's history (simp724's M2: a copy
-/// left from an older history could answer high), or `Err` with why not. Of them, only those
-/// at M, the highest applied position, can take P, if they pass D330's other checks. A copy
-/// bootstrapping, or behind, answers low: that only understates, so it counts. Below M a
-/// failover would lose acknowledged writes.
+/// left from an older history could answer high), following or behind, or `Err` with why
+/// not. Of them, only those at M, the highest applied position, can take P, if they pass
+/// D330's other checks. Below M a failover would lose acknowledged writes. A copy in any
+/// other state doesn't count: one bootstrapping again answers below what it acknowledged,
+/// and counted, it could leave M under a write only it held (simp724's B1 on #2305).
 pub(crate) fn candidates(
     map: &ClusterMap,
     p: &proto::Partition,
@@ -518,6 +569,13 @@ pub(crate) fn candidates(
                 "{r}: its copy is at epoch {}, outside P's history",
                 lp.epoch
             ));
+            continue;
+        }
+        if !matches!(
+            lp.replica_state(),
+            ReplicaState::Following | ReplicaState::Behind
+        ) {
+            why.push(format!("{r}: {:?}", lp.replica_state()));
             continue;
         }
         counted.push((r, lp, st));
@@ -548,13 +606,6 @@ pub(crate) fn candidates(
     let mut why = Vec::new();
     for (r, lp, st) in counted.iter().filter(|(_, lp, _)| applied(lp) == m) {
         at_m.push(r.as_str());
-        if !matches!(
-            lp.replica_state(),
-            ReplicaState::Following | ReplicaState::Behind
-        ) {
-            why.push(format!("{r}: {:?}", lp.replica_state()));
-            continue;
-        }
         if (st.writer_term, st.map_version) != (map.writer_term, map.map_version) {
             why.push(format!(
                 "{r}: holds map version {} at term {}, not the writer's",
@@ -583,7 +634,9 @@ pub(crate) fn candidates(
 
 /// The replica down partition `p` fails over to, or why none: the module doc's rules, the
 /// pure part of [`Node::maybe_fail_over`], which the seeded model calls too (simp724 on
-/// #2070). `renewed` is [`Check::Survey`]'s, `statuses` the survey's (the writer's own
+/// #2070). `unknown_until`: with `replica_acks`, while no majority answers whether P is
+/// clear of a fallback ([`Coverage::Unknown`]), it waits until then, on the lease clock, for
+/// one to (a grantor restarting), before it takes D330's rule (simp724's S2 on #2305). `renewed` is [`Check::Survey`]'s, `statuses` the survey's (the writer's own
 /// included), `now` the writer's lease clock, and `max_lag` `--cluster-failover-max-lag-ms`.
 pub(crate) fn qualify(
     map: &ClusterMap,
@@ -592,6 +645,7 @@ pub(crate) fn qualify(
     statuses: &HashMap<String, NodeStatus>,
     now: u64,
     max_lag: Option<Duration>,
+    unknown_until: u64,
 ) -> Result<Choice, String> {
     if let Some(st) = statuses.get(&p.node)
         && let Some(lp) = st.partitions.iter().find(|lp| lp.id == p.id)
@@ -680,6 +734,14 @@ pub(crate) fn qualify(
     let coverage = coverage(map, p, statuses);
     if coverage == Coverage::Covered {
         return covered_choice(map, p, statuses).map(|to| Choice { to, coverage });
+    }
+    if coverage == Coverage::Unknown && now < unknown_until {
+        return Err(format!(
+            "waiting: no majority of the map's nodes knows {} clear of a replica-ack fallback \
+             yet ({} ms before the failover takes the rule without acks)",
+            p.id,
+            millis(unknown_until - now)
+        ));
     }
     // Freshness as of the owner's last renewal: its grant here began a lease before it
     // ended. `replica_lag_ms` is the replica's own monotonic clock since its last fresh
@@ -1024,6 +1086,14 @@ impl Node {
                 nanos(Duration::from_millis(g.remaining_ms))
             });
             due.push((d.p.id.clone(), now.saturating_add(again)));
+            // With `replica_acks` and no majority's answer on its fallback: until a lease
+            // and a heartbeat past the owner's last renewal seen here (else this node's
+            // start), about one heartbeat past when its lease lapsed (simp724's S2 on #2305).
+            let unknown_until = d
+                .renewed
+                .unwrap_or_else(|| self.grants.started())
+                .saturating_add(lease)
+                .saturating_add(nanos(HEARTBEAT));
             match qualify(
                 &map,
                 &d.p,
@@ -1031,6 +1101,7 @@ impl Node {
                 &statuses,
                 now,
                 self.peers.failover_max_lag,
+                unknown_until,
             ) {
                 Ok(c) if chosen.is_none() => chosen = Some((d, c)),
                 // One promote at a time: the others wait for a later round.
@@ -1440,6 +1511,7 @@ mod tests {
                 &none,
                 0,
                 None,
+                0,
             )
             .unwrap_err();
             assert!(why.contains("range move mv1"), "{why}");
@@ -1448,7 +1520,7 @@ mod tests {
                 MovePhase::HandedOver,
                 MovePhase::Cleaning,
             ] {
-                let why = qualify(&at(phase, from, to), &d.p, None, &none, 0, None)
+                let why = qualify(&at(phase, from, to), &d.p, None, &none, 0, None, 0)
                     .err()
                     .unwrap_or_default();
                 assert!(!why.contains("at its hand-over"), "{phase:?}: {why}");
@@ -1667,6 +1739,24 @@ mod tests {
         let mut bare = clear(&["a", "b", "d"]);
         bare.push(("e", record(5, Flagged, None)));
         assert_eq!(at(&bare), Coverage::NotCovered(Pos::default()));
+        // A map changing its node set: a clear majority of each set, and a flag from a
+        // node of either counts (simp724's S1 on #2305).
+        let mut moving = map.clone();
+        moving.previous_nodes = ["a", "b", "f", "g", "h"]
+            .into_iter()
+            .map(|id| proto::Node {
+                id: id.into(),
+                ..Default::default()
+            })
+            .collect();
+        let during = |ids: &[(&'static str, proto::DegradedRecord)]| {
+            coverage(&moving, &p, &survey(ids, &[]))
+        };
+        assert_eq!(during(&clear(&["a", "b", "d"])), Coverage::Unknown);
+        assert_eq!(during(&clear(&["a", "b", "d", "f"])), Coverage::Covered);
+        let mut old_flag = clear(&["a", "b", "d", "f"]);
+        old_flag.push(("g", record(5, Flagged, Some(Pos::commit(12)))));
+        assert_eq!(during(&old_flag), Coverage::NotCovered(Pos::commit(12)));
         let mut k0 = p.clone();
         k0.replica_acks = 0;
         assert_eq!(
@@ -1691,6 +1781,7 @@ mod tests {
                 &survey(&records, copies),
                 0,
                 Some(Duration::ZERO),
+                0,
             )
         };
         // R − k + 1 = 2: one answer isn't enough, even with the highest position.
@@ -1725,18 +1816,35 @@ mod tests {
             ],
         );
         stale.get_mut("r1").unwrap().map_version = 8;
-        let why = qualify(&map, &p, None, &stale, 0, None).unwrap_err();
+        let why = qualify(&map, &p, None, &stale, 0, None, 0).unwrap_err();
         assert!(
             why.contains(
                 "replica r1 holds the newest writes, at (60, 0), but r1: holds map version 8"
             ),
             "{why}"
         );
-        // A bootstrapping copy counts toward the answers, though it can't be chosen.
+        // A copy bootstrapping again doesn't count (simp724's B1 on #2305): r2 acknowledged
+        // the writes through 50, but mid-bootstrap reports 10, so with it counted M would be
+        // r3's 20 and the failover would lose 21..50. P waits for another answer instead.
         let mut boot = copy(5, Pos::commit(10));
         boot.set_replica_state(ReplicaState::Bootstrapping);
-        let c = pick(&[("r2", boot), ("r3", copy(5, Pos::commit(20)))]).unwrap();
-        assert_eq!(c.to, "r3");
+        let why = pick(&[("r2", boot.clone()), ("r3", copy(5, Pos::commit(20)))]).unwrap_err();
+        assert!(
+            why.contains("1 of 3") && why.contains("r2: Bootstrapping"),
+            "{why}"
+        );
+        // Once it follows again, it answers its real position, and it's chosen.
+        let c = pick(&[
+            ("r2", copy(5, Pos::commit(50))),
+            ("r3", copy(5, Pos::commit(20))),
+        ])
+        .unwrap();
+        assert_eq!(c.to, "r2");
+        // A copy behind still counts: it answers what it applied, at least what it acked.
+        let mut behind = copy(5, Pos::commit(20));
+        behind.set_replica_state(ReplicaState::Behind);
+        let c = pick(&[("r1", behind), ("r3", copy(5, Pos::commit(10)))]).unwrap();
+        assert_eq!(c.to, "r1");
     }
 
     /// A partition no majority knows clear takes D330's rule: the freshest replica within
@@ -1749,15 +1857,41 @@ mod tests {
         fresh.replica_lag_ms = 0;
         let copies = [("r1", copy(5, Pos::commit(60))), ("r3", fresh)];
         let records = [("a", record(5, Clear, None))];
-        let c = qualify(&map, &p, Some(0), &survey(&records, &copies), 0, None).unwrap();
+        // Unknown: it waits until `unknown_until` for a majority to answer (simp724's S2 on
+        // #2305), then takes D330's rule.
+        let why = qualify(
+            &map,
+            &p,
+            Some(0),
+            &survey(&records, &copies),
+            0,
+            None,
+            2_000_000,
+        )
+        .unwrap_err();
+        assert!(
+            why.contains("waiting: no majority of the map's nodes knows p1 clear")
+                && why.contains("2 ms"),
+            "{why}"
+        );
+        let c = qualify(
+            &map,
+            &p,
+            Some(0),
+            &survey(&records, &copies),
+            2_000_000,
+            None,
+            2_000_000,
+        )
+        .unwrap();
         assert_eq!((c.to.as_str(), c.coverage), ("r3", Coverage::Unknown));
         let records = [
             ("a", record(5, Clear, None)),
             ("b", record(5, Flagged, Some(Pos::commit(15)))),
         ];
-        let c = qualify(&map, &p, Some(0), &survey(&records, &copies), 0, None).unwrap();
+        let c = qualify(&map, &p, Some(0), &survey(&records, &copies), 0, None, 0).unwrap();
         assert_eq!(c.coverage, Coverage::NotCovered(Pos::commit(15)));
         // And it still needs a renewal seen here.
-        assert!(qualify(&map, &p, None, &survey(&records, &copies), 0, None).is_err());
+        assert!(qualify(&map, &p, None, &survey(&records, &copies), 0, None, 0).is_err());
     }
 }

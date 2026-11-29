@@ -257,7 +257,7 @@ pub(crate) async fn promote(
         lp
     };
     // D335 PR 3a: a partition with `replica_acks` loses no write its owner acknowledged.
-    let coverage = if p.replica_acks > 0 {
+    let checked = if p.replica_acks > 0 {
         let to_url = url(to).unwrap_or_default();
         covered(
             args,
@@ -270,8 +270,9 @@ pub(crate) async fn promote(
         )
         .await?
     } else {
-        Coverage::Unspecified
+        Checked::of(Coverage::Unspecified)
     };
+    let coverage = checked.coverage;
     // A fenced owner takes no commit and still streams its feed (Follow is lease-gated,
     // not fence-gated, D328's M1). The operator's fence, once more, answers when the owner's
     // durable frontier is final (feed1248's S1 on #2184: a fed `Buffered` commit passes it
@@ -299,6 +300,8 @@ pub(crate) async fn promote(
     let how = How::Manual {
         old_unreachable,
         coverage,
+        in_doubt_xids: checked.in_doubt_xids,
+        in_doubt_count: checked.in_doubt_count,
     };
     let done = run(&ops, &m, partition, to, &how).await?;
     for w in &done.warnings {
@@ -393,12 +396,15 @@ async fn covered(
     owner: Option<&proto::LocalPartition>,
     allow_loss: bool,
     timeout: Option<Duration>,
-) -> Result<Coverage, Failure> {
+) -> Result<Checked, Failure> {
     use proto::LocalPartitionState as S;
-    let refuse = |why: String| {
+    let ok = |coverage: Coverage| Ok(Checked::of(coverage));
+    // `lost`: the first position whose acknowledged writes the copy may not hold, when known
+    // (feed1248's S1 on #2305).
+    let refuse = |why: String, lost: Option<Pos>| {
         if allow_loss {
             eprintln!("phdb cluster promote: warning: --allow-loss: {why}");
-            Ok(Coverage::ForcedLoss)
+            Ok(Checked::of(Coverage::ForcedLoss(lost)))
         } else {
             Err(Failure::usage(&format!(
                 "{why}. --allow-loss promotes it anyway, recording that acknowledged writes \
@@ -407,35 +413,59 @@ async fn covered(
         }
     };
     let copy = row_on(args, to_url, &p.id).await?;
+    // A copy that isn't a following replica, closed or stamped by an earlier run of this
+    // promote, was checked then, and that run's pending event keeps what it claimed. Without
+    // one, it's checked as any copy (feed1248's S2 on #2305): the rule below finds it isn't a
+    // replica at M.
     if !copy
         .as_ref()
         .is_some_and(|lp| lp.role() == proto::PartitionRole::Replica)
+        && m.failovers.iter().any(|e| {
+            e.kind() == proto::FailoverKind::Partition
+                && e.partition == p.id
+                && e.state() == proto::FailoverState::Pending
+                && e.to == to
+        })
     {
-        return Ok(Coverage::Unspecified);
+        return ok(Coverage::Unspecified);
     }
     if let Some(lp) = owner
         .filter(|lp| lp.state() == S::Fenced && lp.fence_reason() == proto::FenceReason::Operator)
     {
         if lp.in_doubt > 0 {
-            return refuse(format!(
-                "node {:?} holds {} transaction share(s) of {} in doubt (oldest {}): replicas \
-                 don't hold prepares yet, so the promote would drop them. Decide them first \
-                 (phdb cluster txn-decide)",
-                p.node, lp.in_doubt, p.id, lp.in_doubt_oldest_xid
-            ));
+            // Forced, the event names the shares dropped, as a failover's does (feed1248's
+            // N2 on #2305).
+            return refuse(
+                format!(
+                    "node {:?} holds {} transaction share(s) of {} in doubt (oldest {}): \
+                     replicas don't hold prepares yet, so the promote would drop them. Decide \
+                     them first (phdb cluster txn-decide)",
+                    p.node, lp.in_doubt, p.id, lp.in_doubt_oldest_xid
+                ),
+                None,
+            )
+            .map(|c| Checked {
+                in_doubt_xids: lp.in_doubt_shares.iter().map(|s| s.xid.clone()).collect(),
+                in_doubt_count: u64::from(lp.in_doubt),
+                ..c
+            });
         }
         if let Some(from) = &lp.degraded_from {
-            return refuse(format!(
-                "node {:?} answered writes of {} without replica acks from {} (its ASYNC \
-                 fallback), so the copy may lack them",
-                p.node,
-                p.id,
-                failover::shown(Pos::from(from))
-            ));
+            let from = Pos::from(from);
+            return refuse(
+                format!(
+                    "node {:?} answered writes of {} without replica acks from {} (its ASYNC \
+                     fallback), so the copy may lack them",
+                    p.node,
+                    p.id,
+                    failover::shown(from)
+                ),
+                Some(from),
+            );
         }
         let Some(target) = lp.acked_position.as_ref().map(Pos::from) else {
             // No replica ever acknowledged: with `replica_acks`, no write was answered.
-            return Ok(Coverage::Covered);
+            return ok(Coverage::Covered);
         };
         let wait = timeout.unwrap_or(ACK_WAIT);
         let since = tokio::time::Instant::now();
@@ -447,16 +477,19 @@ async fn covered(
                 .map(Pos::from)
                 .unwrap_or_default();
             if at >= target {
-                return Ok(Coverage::Covered);
+                return ok(Coverage::Covered);
             }
             if since.elapsed() > wait {
-                return refuse(format!(
-                    "node {to:?}'s copy of {} applied through {} in {wait:?}, short of {}, \
-                     which its owner acknowledged",
-                    p.id,
-                    failover::shown(at),
-                    failover::shown(target)
-                ));
+                return refuse(
+                    format!(
+                        "node {to:?}'s copy of {} applied through {} in {wait:?}, short of {}, \
+                         which its owner acknowledged",
+                        p.id,
+                        failover::shown(at),
+                        failover::shown(target)
+                    ),
+                    Some(failover::past(at)),
+                );
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -472,30 +505,64 @@ async fn covered(
         .into_iter()
         .filter_map(|(id, st)| st.map(|st| (id, st)))
         .collect();
+    // What `to`'s copy applied, as the survey has it: past it, a forced promote may lose
+    // acknowledged writes.
+    let past_to = statuses
+        .get(to)
+        .and_then(|st| st.partitions.iter().find(|lp| lp.id == p.id))
+        .and_then(|lp| lp.replica_applied_position.as_ref())
+        .map(|at| failover::past(Pos::from(at)));
     match failover::coverage(m, p, &statuses) {
         Coverage::Covered => match failover::candidates(m, p, &statuses) {
-            Ok(at) if at.eligible.iter().any(|r| r == to) => Ok(Coverage::Covered),
-            Ok(at) if at.eligible.is_empty() => refuse(at.why),
-            Ok(at) => refuse(format!(
-                "node {to:?} isn't at the newest acknowledged writes of {}, {}: promote {} \
-                 instead",
-                p.id,
-                failover::shown(at.m),
-                at.eligible.join(" or ")
-            )),
-            Err(why) => refuse(why),
+            Ok(at) if at.eligible.iter().any(|r| r == to) => ok(Coverage::Covered),
+            Ok(at) if at.eligible.is_empty() => refuse(at.why, None),
+            Ok(at) => refuse(
+                format!(
+                    "node {to:?} isn't at the newest acknowledged writes of {}, {}: promote {} \
+                     instead",
+                    p.id,
+                    failover::shown(at.m),
+                    at.eligible.join(" or ")
+                ),
+                past_to,
+            ),
+            Err(why) => refuse(why, None),
         },
-        Coverage::NotCovered(from) => refuse(format!(
-            "{}'s owner answered writes without replica acks from {} (its ASYNC fallback), so \
-             they may be lost",
-            p.id,
-            failover::shown(from)
-        )),
-        _ => refuse(format!(
-            "no majority of the map's nodes knows {} clear of a fallback at epoch {}, so the \
-             promote can't tell that no acknowledged write is lost",
-            p.id, p.epoch
-        )),
+        Coverage::NotCovered(from) => refuse(
+            format!(
+                "{}'s owner answered writes without replica acks from {} (its ASYNC fallback), \
+                 so they may be lost",
+                p.id,
+                failover::shown(from)
+            ),
+            failover::known(from),
+        ),
+        _ => refuse(
+            format!(
+                "no majority of the map's nodes knows {} clear of a fallback at epoch {}, so \
+                 the promote can't tell that no acknowledged write is lost",
+                p.id, p.epoch
+            ),
+            None,
+        ),
+    }
+}
+
+/// What [`covered`] found: the coverage, and, forced over in-doubt shares, those shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Checked {
+    coverage: Coverage,
+    in_doubt_xids: Vec<String>,
+    in_doubt_count: u64,
+}
+
+impl Checked {
+    fn of(coverage: Coverage) -> Self {
+        Self {
+            coverage,
+            in_doubt_xids: Vec::new(),
+            in_doubt_count: 0,
+        }
     }
 }
 
@@ -508,6 +575,10 @@ pub(crate) enum How {
         old_unreachable: bool,
         /// What the promote claims about acknowledged writes (D335 PR 3a), for the event.
         coverage: Coverage,
+        /// With `--allow-loss` over an owner's in-doubt shares: those shares, for the event
+        /// (feed1248's N2 on #2305). Empty otherwise.
+        in_doubt_xids: Vec<String>,
+        in_doubt_count: u64,
     },
     /// The map's writer failing a down partition over (D330 PR 2): the in-doubt shares the
     /// old owner last reported, for the event, and the partition's failover count rises.
@@ -1061,8 +1132,12 @@ pub(crate) async fn run(
                 e.set_state(St::Abandoned);
             }
             let (in_doubt_xids, in_doubt_count) = match how {
-                How::Manual { .. } => (Vec::new(), 0),
-                How::Failover {
+                How::Manual {
+                    in_doubt_xids,
+                    in_doubt_count,
+                    ..
+                }
+                | How::Failover {
                     in_doubt_xids,
                     in_doubt_count,
                     ..
@@ -1081,10 +1156,7 @@ pub(crate) async fn run(
                 in_doubt_count,
                 to_epoch: target,
                 replica_acks: p.replica_acks,
-                lost_from: match how.coverage() {
-                    Coverage::NotCovered(from) => Some(from.into()),
-                    _ => None,
-                },
+                lost_from: how.coverage().lost_from().map(Into::into),
                 ..proto::FailoverEvent::default()
             };
             e.set_kind(K::Partition);
@@ -1829,6 +1901,8 @@ mod tests {
         let how = How::Manual {
             old_unreachable: true,
             coverage: Coverage::Unspecified,
+            in_doubt_xids: Vec::new(),
+            in_doubt_count: 0,
         };
         let f = fake(
             vec![granted(4_000), quiet(10_000), quiet(10_000)],
@@ -1870,6 +1944,8 @@ mod tests {
         let how = How::Manual {
             old_unreachable: false,
             coverage: Coverage::Unspecified,
+            in_doubt_xids: Vec::new(),
+            in_doubt_count: 0,
         };
         block_on(run(&f, &three(), "p3", "b", &how)).unwrap();
         assert!(f.stamped.get());
@@ -1886,8 +1962,21 @@ mod tests {
                 proto::FailoverCoverage::NotCovered,
                 Some(proto::Position { seqno: 7, n: 2 }),
             ),
+            // A flag recorded without its position: no `lost_from`, not (0, 0) (feed1248's
+            // N1 on #2305).
             (
-                Coverage::ForcedLoss,
+                Coverage::NotCovered(Pos::default()),
+                proto::FailoverCoverage::NotCovered,
+                None,
+            ),
+            // Forced, with where the loss may begin when the check knew it (feed1248's S1).
+            (
+                Coverage::ForcedLoss(Some(Pos { seqno: 9, n: 1 })),
+                proto::FailoverCoverage::ForcedLoss,
+                Some(proto::Position { seqno: 9, n: 1 }),
+            ),
+            (
+                Coverage::ForcedLoss(None),
                 proto::FailoverCoverage::ForcedLoss,
                 None,
             ),
@@ -1898,9 +1987,17 @@ mod tests {
                 q.replica_acks = 1;
             }
             *f.map.borrow_mut() = m.clone();
+            // Forced over an owner's in-doubt shares, the event names them (feed1248's N2).
+            let forced = matches!(coverage, Coverage::ForcedLoss(None));
             let how = How::Manual {
                 old_unreachable: false,
                 coverage,
+                in_doubt_xids: if forced {
+                    vec!["x1".into()]
+                } else {
+                    Vec::new()
+                },
+                in_doubt_count: u64::from(forced),
             };
             block_on(run(&f, &m, "p3", "b", &how)).unwrap();
             let map = f.map.borrow();
@@ -1914,6 +2011,8 @@ mod tests {
                 (1, want, lost),
                 "{e:?}"
             );
+            assert_eq!(e.in_doubt_count, u64::from(forced), "{e:?}");
+            assert_eq!(e.in_doubt_xids.len(), usize::from(forced), "{e:?}");
         }
     }
 
@@ -2202,10 +2301,14 @@ mod tail_tests {
         let unreachable = How::Manual {
             old_unreachable: true,
             coverage: Coverage::Unspecified,
+            in_doubt_xids: Vec::new(),
+            in_doubt_count: 0,
         };
         let reachable = How::Manual {
             old_unreachable: false,
             coverage: Coverage::Unspecified,
+            in_doubt_xids: Vec::new(),
+            in_doubt_count: 0,
         };
         assert_eq!(tail_state(&failover, &e), proto::TailState::Pending);
         assert_eq!(tail_state(&unreachable, &e), proto::TailState::Pending);
