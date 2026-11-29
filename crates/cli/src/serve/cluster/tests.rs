@@ -5449,8 +5449,10 @@ fn a_forced_map_replaces_a_writer_thats_down_and_the_old_writer_follows_it() {
     // The writer stops.
     let _ = stops[0].take().unwrap().send(());
     let a_db = dbs[0].take();
+    rt.block_on(stopped(ports[0]));
+    // Held for a's restart, so a parallel test's node can't take it meanwhile (#2309).
+    let held = HeldPort::take(ports[0]);
     rt.block_on(async {
-        stopped(ports[0]).await;
         let e = schema(ports[2])
             .await
             .create_table(create("t1", "p3"))
@@ -5543,7 +5545,7 @@ fn a_forced_map_replaces_a_writer_thats_down_and_the_old_writer_follows_it() {
         .await;
     });
     // a comes back with its old map, takes the forced one, and follows it.
-    let l = std::net::TcpListener::bind(("127.0.0.1", ports[0])).unwrap();
+    let l = held.listen();
     let (stop, _) = data_node_full(&rt, &dirs[0], "a", Some("p1"), l, "", limits, a_db, true);
     stops[0] = Some(stop);
     rt.block_on(async {
