@@ -1481,7 +1481,7 @@ mod model {
             let Some((p, renewed, to)) = down.into_iter().find_map(|(p, renewed)| {
                 failover::qualify(&map, &p, renewed, &statuses, now, None)
                     .ok()
-                    .map(|to| (p, renewed, to))
+                    .map(|c| (p, renewed, c.to))
             }) else {
                 return;
             };
