@@ -8156,8 +8156,10 @@ pub struct LocalPartition {
     /// D331: the range moves naming this partition, as source or target.
     #[prost(message, repeated, tag = "27")]
     pub moves: ::prost::alloc::vec::Vec<MoveStatus>,
-    /// D331: for a move's target, its range follower's lag behind the source, in milliseconds
-    /// (0 when it has none).
+    /// D331: for a move's target, its range followers' lag behind the source, in milliseconds:
+    /// the largest of the moves catching up into it (CATCHING_UP), 0 when none is. A follower
+    /// that doesn't run here, or hasn't had an event from the source since its catch-up started,
+    /// reports UINT64_MAX (unknown), never 0. 1.3.0 to 1.3.2 never set it (they report 0).
     #[prost(uint64, tag = "28")]
     pub move_follower_lag_ms: u64,
     /// D332: the partition's load on this node, for the cluster balancer, each an exponential

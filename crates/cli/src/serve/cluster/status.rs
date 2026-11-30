@@ -363,6 +363,24 @@ impl Node {
                     }
                 }
                 if let Some(follows) = self.range_follows() {
+                    // The catch-up gate's lag (range_move's CATCHING_UP): the largest of the
+                    // moves catching up into this partition, and unknown for one whose
+                    // follower doesn't run here or hasn't measured it yet. It was never set
+                    // before, so the gate read 0 and fenced the source as soon as the copy
+                    // was done.
+                    lp.move_follower_lag_ms = lp
+                        .moves
+                        .iter()
+                        .filter(|s| !s.source && s.phase() == proto::MovePhase::CatchingUp)
+                        .map(|s| {
+                            follows
+                                .progress(&s.id)
+                                .map_or(super::range_follow::LAG_UNKNOWN, |p| {
+                                    p.lag_ms.load(std::sync::atomic::Ordering::Relaxed)
+                                })
+                        })
+                        .max()
+                        .unwrap_or(0);
                     for s in lp.moves.iter_mut().filter(|s| !s.source) {
                         if let Some(p) = follows.progress(&s.id) {
                             s.copied_bytes =

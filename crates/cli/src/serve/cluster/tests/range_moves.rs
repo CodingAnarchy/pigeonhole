@@ -1833,6 +1833,78 @@ fn move_range_moves_a_range_under_writes_end_to_end() {
     assert!(src.get(b"a", "f", b"q").unwrap().is_some());
 }
 
+/// The CATCHING_UP gate waits for the target's catch-up (in 1.3.0 to 1.3.2, nothing set
+/// `move_follower_lag_ms`, so the gate read 0 and fenced the source as soon as the copy was
+/// done, and the range stayed fenced through the whole catch-up). With b's catch-up held
+/// before its first event, its lag is unknown: the move stays in CATCHING_UP and p1 serves
+/// the range. Released, the catch-up measures its lag and the move finishes.
+#[test]
+fn a_move_stays_unfenced_in_catching_up_until_its_targets_catch_up_reports_a_lag() {
+    let t = three();
+    let (a, b, c) = (t.ports[0], t.ports[1], t.ports[2]);
+    t.rt.block_on(async {
+        for i in 0..20 {
+            try_put(c, &format!("d{i:02}"), "0").await.unwrap();
+        }
+        let (release, held) = tokio::sync::oneshot::channel();
+        super::super::range_follow::HOLD_CATCH_UP
+            .lock()
+            .unwrap()
+            .push(((t.dirs[1].clone(), 0), held));
+        let spec = super::super::range_move::Spec {
+            table: "users".into(),
+            from: "p1".into(),
+            to: "p2".into(),
+            start: Some(b"c".to_vec()),
+            end: Some(b"f".to_vec()),
+        };
+        let args = super::backup::args(a);
+        let driver = tokio::spawn(async move {
+            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true).await
+        });
+        // Past COPYING: CATCHING_UP, or (main's bug) further already.
+        eventually("the move's copy is done", async || {
+            map_of(a)
+                .await
+                .moves
+                .first()
+                .is_some_and(|r| super::super::map::phase(r) != MovePhase::Copying)
+        })
+        .await;
+        let lag = || async {
+            client(b)
+                .await
+                .status(StatusRequest::default())
+                .await
+                .unwrap()
+                .into_inner()
+                .partitions
+                .into_iter()
+                .find(|lp| lp.id == "p2")
+                .unwrap()
+                .move_follower_lag_ms
+        };
+        // Several of the driver's polls: it never fences while the lag is unknown.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let r = map_of(a).await.moves.first().cloned().expect("the move");
+            assert_eq!(
+                super::super::map::phase(&r),
+                MovePhase::CatchingUp,
+                "the source fenced before the catch-up began: {r:?}"
+            );
+            assert_eq!(lag().await, u64::MAX, "b's lag is unknown while held");
+            try_put(c, "d05", "1")
+                .await
+                .expect("p1 still takes the range's writes");
+        }
+        let _ = release.send(());
+        driver.await.unwrap().unwrap();
+        assert!(map_of(a).await.moves.is_empty());
+        assert_eq!(get_row(c, "d05").await.unwrap(), Some(b"1".to_vec()));
+    });
+}
+
 /// `row`'s puts of `cells` values of `bytes` each, qualifiers `q0`.. (one commit).
 fn wide_row(row: &str, cells: usize, bytes: usize) -> crate::serve::proto::RowWrites {
     use crate::serve::proto::{Put, RowKey, RowWrites, Value, Write, value, write};

@@ -71,8 +71,12 @@ const MAP_TICK: Duration = Duration::from_millis(200);
 const MIN_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
+/// [`Progress::lag_ms`] before the catch-up has measured one: no commit or progress event
+/// from the source yet.
+pub(crate) const LAG_UNKNOWN: u64 = u64::MAX;
+
 /// One move's follower, as status and PR 5's driver read it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Progress {
     /// Bytes of the range copied so far (`MoveStatus.copied_bytes`).
     pub copied_bytes: AtomicU64,
@@ -80,7 +84,9 @@ pub(crate) struct Progress {
     pub copy_done: AtomicBool,
     /// The source's seqno the catch-up has passed (`MoveStatus.source_applied_seqno`).
     pub applied: AtomicU64,
-    /// How far behind the source's commits the catch-up applies, in milliseconds.
+    /// How far behind the source's commits the catch-up applies, in milliseconds:
+    /// [`LAG_UNKNOWN`] until its first event, so a catch-up that hasn't started never reads
+    /// as caught up.
     pub lag_ms: AtomicU64,
     /// It applied the source's history through the move's `final_seqno`.
     pub done: AtomicBool,
@@ -89,6 +95,20 @@ pub(crate) struct Progress {
     /// What it waits for before it copies (`MoveStatus.follower_waiting`, D331 PR 5): an
     /// earlier move's drop of an overlapping range here. Empty when it waits for nothing.
     pub waiting: Mutex<String>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            copied_bytes: AtomicU64::new(0),
+            copy_done: AtomicBool::new(false),
+            applied: AtomicU64::new(0),
+            lag_ms: AtomicU64::new(LAG_UNKNOWN),
+            done: AtomicBool::new(false),
+            failed: Mutex::new(None),
+            waiting: Mutex::new(String::new()),
+        }
+    }
 }
 
 /// The range followers this node runs, by move id.
@@ -239,7 +259,13 @@ impl Followers {
     pub(crate) fn render_metrics(&self, text: &mut String) {
         use std::fmt::Write as _;
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if running.is_empty() {
+        // A follower that hasn't measured its lag yet has no sample.
+        let measured: Vec<(&String, u64)> = running
+            .iter()
+            .map(|(id, r)| (id, r.progress.lag_ms.load(Ordering::Relaxed)))
+            .filter(|(_, lag)| *lag != LAG_UNKNOWN)
+            .collect();
+        if measured.is_empty() {
             return;
         }
         let _ = writeln!(
@@ -248,11 +274,10 @@ impl Followers {
              on its target is behind the source's commits (D331).\n# TYPE \
              pigeonhole_cluster_move_follower_lag_ms gauge"
         );
-        for (id, r) in running.iter() {
+        for (id, lag) in measured {
             let _ = writeln!(
                 text,
-                "pigeonhole_cluster_move_follower_lag_ms{{move=\"{id}\"}} {}",
-                r.progress.lag_ms.load(Ordering::Relaxed)
+                "pigeonhole_cluster_move_follower_lag_ms{{move=\"{id}\"}} {lag}"
             );
         }
     }
@@ -641,6 +666,8 @@ impl Follower {
     /// Applies the source's history of the range from the copy's token (or the catch-up's
     /// own), until the move's `final_seqno` is passed.
     async fn catch_up(&mut self, cx: &Ctx, head: &Head) -> Result<Step, Failed> {
+        #[cfg(test)]
+        hold_at(&HOLD_CATCH_UP, &cx.shared, 0, &mut self.stop).await;
         let chunks = read_chunks(&cx.db, &self.id)?;
         let token = read_follow(&cx.db, &self.id)?.unwrap_or_else(|| head.first.clone());
         if self.finished(&cx.m, &token) {
@@ -907,6 +934,11 @@ pub(crate) static HOLD_COMMIT: Mutex<Vec<HeldChunk>> = Mutex::new(Vec::new());
 /// chunk: a stop that comes while it waits meets the row.
 #[cfg(test)]
 pub(crate) static HOLD_ROW: Mutex<Vec<HeldChunk>> = Mutex::new(Vec::new());
+
+/// [`HOLD_CHUNK`]'s seam before the catch-up reads its first event (the chunk's number is
+/// 0): its lag stays unknown while it waits.
+#[cfg(test)]
+pub(crate) static HOLD_CATCH_UP: Mutex<Vec<HeldChunk>> = Mutex::new(Vec::new());
 
 /// [`HOLD_CHUNK`]'s entry: the node's cluster directory and the chunk's number, and the
 /// release.
