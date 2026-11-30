@@ -159,6 +159,9 @@ pub(crate) struct PartView {
     pub(crate) ranges: Vec<KeySpan>,
     /// The tables' pinned ranges that overlap its own (`TablePlacement.pinned_ranges`).
     pub(crate) pinned_ranges: Vec<KeySpan>,
+    /// #2340 (D335 PR 2b): its owner reports it in its `ASYNC` fallback: no move, split or
+    /// merge names it until it's clear (one would only wait), and the pass says so.
+    pub(crate) degraded: bool,
 }
 
 /// A key range of one table, `[start, end)`: `end` `None` to the table's end.
@@ -602,7 +605,8 @@ pub(crate) fn decide(
     let count = stats.len() as f64;
     let mean_load = stats.iter().map(|s| s.1).sum::<f64>() / count;
     let mean_size = stats.iter().map(|s| s.2).sum::<f64>() / count;
-    let eligible = |p: &PartView| !p.pinned && !p.busy && !p.tail_pending && is_fresh(&p.node);
+    let eligible =
+        |p: &PartView| !p.pinned && !p.busy && !p.tail_pending && !p.degraded && is_fresh(&p.node);
     // The coldest fresh node by the measure, other than `not`, holding none of `avoid`.
     let coldest = |counters: &Counters, by_load: bool, not: &str, avoid: &[String]| {
         stats
@@ -919,9 +923,20 @@ pub(crate) fn decide(
             )
         })
     };
+    // #2340: a partition in its ASYNC fallback is named the same way, last.
+    let fallback = || {
+        parts.iter().find(|p| p.degraded).map(|p| {
+            format!(
+                "{} is in its ASYNC fallback: no split, move or merge names it until its \
+                 replicas are back and it's clear (phdb cluster status shows degraded_from)",
+                p.id
+            )
+        })
+    };
     Decision::Skip(
         skip.or(incomplete)
             .or_else(tail)
+            .or_else(fallback)
             .unwrap_or_else(|| "within bounds".into()),
     )
 }
@@ -1003,6 +1018,36 @@ mod tests {
         assert!(why.contains("p2 has an old owner's tail pending"), "{why}");
         // Once it isn't pending, the merge goes ahead.
         held.tail_pending = false;
+        let (mut c, mut t) = (Counters::default(), 0);
+        let d = run(&nodes, &[small, held], &b, &mut c, &mut t, 10);
+        assert!(matches!(d, Decision::Act(Action::Merge { .. }, _)), "{d:?}");
+    }
+
+    /// #2340 (D335 PR 2b): a partition in its ASYNC fallback is no merge or move end until it's
+    /// clear, and the pass says so rather than starting a move that would only wait.
+    #[test]
+    fn a_partition_in_its_async_fallback_is_no_merge_or_move_end() {
+        let nodes = [node("a"), node("b")];
+        let b = Bounds::default();
+        let mut small = part("p1", "a", 0.001, 1 << 20);
+        small.neighbours = vec!["p2".into()];
+        let mut held = part("p2", "b", 0.001, 1 << 20);
+        held.neighbours = vec!["p1".into()];
+        held.degraded = true;
+        let (mut c, mut t) = (Counters::default(), 0);
+        let d = run(
+            &nodes,
+            &[small.clone(), held.clone()],
+            &b,
+            &mut c,
+            &mut t,
+            10,
+        );
+        let Decision::Skip(why) = d else {
+            panic!("{d:?}");
+        };
+        assert!(why.contains("p2 is in its ASYNC fallback"), "{why}");
+        held.degraded = false;
         let (mut c, mut t) = (Counters::default(), 0);
         let d = run(&nodes, &[small, held], &b, &mut c, &mut t, 10);
         assert!(matches!(d, Decision::Act(Action::Merge { .. }, _)), "{d:?}");

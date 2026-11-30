@@ -493,6 +493,8 @@ impl Node {
             // D336 PR 3a: a tail goes DONE only as its owner reports it (C4), and its old
             // node stays in the map while it's PENDING (C3).
             self.check_tails(&current, &map).await?;
+            // #2340: no epoch raise within a history while the partition is in its fallback.
+            self.check_no_fallback_lost(&current, &map).await?;
             // A node the map adds must report each adopted feature, and the writer adopts
             // what every node reports now.
             self.new_nodes_keep_adopted(&current, &map).await?;

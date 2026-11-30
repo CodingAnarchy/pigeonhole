@@ -1171,6 +1171,15 @@ Any node still takes any call, before, during and after.
     - **Ending it:** once k replicas keep up again and hold every write answered without them, the owner records the end the same way. Writes in between wait for their acknowledgements as usual.
     - **After a restart:** an owner that restarts in the fallback resumes it, and ends it only once its replicas hold every write it had.
     - **The records:** each node keeps them in `DIR/cluster-degraded.json`. Don't delete it: a node whose file doesn't parse refuses to start.
+    - **Moves wait for it** (1.4.0, #2340). A move would raise the partition's epoch, and its new epoch would start with no record of the fallback, so a later failover could claim nothing was lost.
+      - `phdb cluster move`, and `move-range`, `split` or `merge` out of the partition, wait while it's in the fallback. The partition serves meanwhile: a `move-range` or `split` waits at CATCHING_UP, unfenced.
+      - Each says why, and stops at its `--timeout`. Run it again once the fallback has ended.
+      - The map's writer refuses such a change from any command, a `relocate --copy` included, naming the partition.
+      - The balancer starts no move, split or merge of it. Its `state` says "P is in its ASYNC fallback". A balancer move already under way waits the same way (`state`: "waiting: move … is in flight").
+    - **If a fallback lasts** (a replica's node down for long), every move of the partition waits with it. To unblock:
+      1. **Bring the replicas back.** Restart the replica's node, or let its copy catch up. Once k replicas keep up and hold every write answered without them, the fallback ends (`degraded_from` goes from `phdb cluster status`), and waiting moves go on.
+      2. **Or lower `replica_acks`** with `set-map`, which takes effect at once. At 0 the partition claims no cover, so it moves at once, and a later failover claims nothing either. Raise k again afterwards, in two steps. At a lower k above 0 the fallback ends once that many replicas keep up.
+      3. **Or force the map** (`set-map --force`). That's a recovery, not a move: the partition starts a new feed history, so feed subscribers start again from it, replica copies bootstrap afresh, and a promote or failover counts it again from zero. Writes answered during the fallback that no replica holds stay only on the old owner's file.
   - **Setting it:** set `replica_ack_policy` in the partition's map entry with `phdb cluster set-map`. A map sets it (either value) only once every node runs a build with it.
   - **Watching it:** `pigeonhole_cluster_replica_ack_degraded{partition}` is 1 while in the fallback, and `pigeonhole_cluster_replica_ack_degraded_total{partition}` counts entries into it.
 - **Opting out per write:** `replication: REPLICATION_MODE_ASYNC` on `Mutate`, `MutateReturning`, `CheckAndMutate`, `Batch` and a transaction's `Commit`, or the header `x-pigeonhole-replication: async` on any call (HTTP or gRPC). Such a write is answered once it's durable on the owner, with `replica_acks` 0. Use it for writes you can redo, such as bulk loads.

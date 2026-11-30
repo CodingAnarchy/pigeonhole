@@ -260,6 +260,77 @@ fn apply(r: Option<Record>, epoch: u64, history: u64, ask: Ask) -> Option<Record
     (next != r).then_some(next)
 }
 
+impl super::Node {
+    /// #2340 (D335 PR 2b): a map that raises an owner partition's epoch within its history
+    /// (a whole-partition move, a relocate by copy, a range move's hand-over raising its
+    /// source's) while the partition is in its `ASYNC` fallback is refused. Each grantor
+    /// keeps the fallback's record per epoch, and the first grant at the new epoch records
+    /// CLEAR, so the new epoch would start clear and a later failover would claim COVERED
+    /// for writes acknowledged without replica acks. A failover or promote starts a new
+    /// history, and a forced map never gets here.
+    ///
+    /// The fallback is read as a failover reads it ([`super::failover::coverage`]), from
+    /// every node's records: a majority must answer clear and none flagged. That holds for
+    /// an owner that's closed too, whose own `Status` reports nothing. Every move driver
+    /// waits for this before it gets here; this catches any other, an older `phdb`'s.
+    pub(super) async fn check_no_fallback_lost(
+        self: &std::sync::Arc<Self>,
+        current: &ClusterMap,
+        new: &ClusterMap,
+    ) -> Result<(), crate::serve::errors::ApiError> {
+        use super::failover::Coverage;
+        let raised: Vec<&super::proto::Partition> = current
+            .partitions
+            .iter()
+            .filter(|p| {
+                super::map::failover_acks(p) >= 1
+                    && new.partitions.iter().any(|q| {
+                        q.id == p.id && q.history_epoch == p.history_epoch && q.epoch > p.epoch
+                    })
+            })
+            .collect();
+        if raised.is_empty() {
+            return Ok(());
+        }
+        let mut statuses: std::collections::HashMap<String, super::proto::NodeStatus> = self
+            .survey(current)
+            .await
+            .into_iter()
+            .filter_map(|(id, st)| st.map(|st| (id, st)))
+            .collect();
+        let own = std::sync::Arc::clone(self);
+        let mine = tokio::task::spawn_blocking(move || own.status())
+            .await
+            .map_err(|e| crate::serve::errors::ApiError::internal(e.to_string()))?;
+        statuses.insert(self.id.clone(), mine);
+        for p in raised {
+            let why = match super::failover::coverage(current, p, &statuses) {
+                Coverage::NotCovered(from) => format!(
+                    "is in its ASYNC fallback, answering writes without replica acks from \
+                     position {}",
+                    super::failover::shown(from)
+                ),
+                Coverage::Unknown => "may be in its ASYNC fallback: no majority of the map's \
+                                      nodes answers it clear"
+                    .to_owned(),
+                _ => continue,
+            };
+            return Err(crate::serve::errors::ApiError::failed_precondition(
+                format!(
+                    "partition {:?} {why} (D335, #2340). A change that raises its epoch (a move, a \
+                 relocate by copy, a range move's hand-over) would start the new epoch clear, \
+                 and a later failover would claim no acknowledged write lost. Wait until it's \
+                 clear: bring its replicas back, with the partition open and leased on node \
+                 {:?}, until phdb cluster status shows no degraded_from. Or force the map \
+                 (set-map --force), which starts a new feed history",
+                    p.id, p.node
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
