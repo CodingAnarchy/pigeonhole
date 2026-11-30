@@ -138,8 +138,23 @@ pub(super) fn following(
     Vec<tokio::sync::oneshot::Sender<()>>,
     Vec<pigeonhole::Pigeonhole>,
 ) {
+    following_on(rt, rt)
+}
+
+/// [`following`] with c, p3's owner, on `owner`: a test that stops c shuts that runtime
+/// down too, so c's tasks and connections end as a stopped process's do. On the shared
+/// runtime, c would go on serving the `Follow` stream a's copy holds (#2308).
+pub(super) fn following_on(
+    rt: &tokio::runtime::Runtime,
+    owner: &tokio::runtime::Runtime,
+) -> (
+    [PathBuf; 3],
+    Vec<u16>,
+    Vec<tokio::sync::oneshot::Sender<()>>,
+    Vec<pigeonhole::Pigeonhole>,
+) {
     let dirs = [test_dir(), test_dir(), test_dir()];
-    let (stops, ports, dbs) = three_nodes_in(rt, &dirs);
+    let (stops, ports, dbs) = three_nodes_on([rt, rt, owner], 256 << 20, false, &dirs, None);
     rt.block_on(async {
         table_on_p3(ports[0]).await;
         let first = put_in(ports[1], "r", "k1").await;
@@ -359,6 +374,15 @@ pub(super) fn three_leased(
     rt: &tokio::runtime::Runtime,
     dirs: &[PathBuf; 3],
 ) -> (Vec<tokio::sync::oneshot::Sender<()>>, Vec<u16>) {
+    three_leased_on([rt, rt, rt], dirs)
+}
+
+/// [`three_leased`] with a's, b's and c's nodes on `rts`, for a test that stops one as a
+/// process stops: by shutting its runtime down.
+fn three_leased_on(
+    rts: [&tokio::runtime::Runtime; 3],
+    dirs: &[PathBuf; 3],
+) -> (Vec<tokio::sync::oneshot::Sender<()>>, Vec<u16>) {
     let listeners: Vec<std::net::TcpListener> = (0..3)
         .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -368,11 +392,12 @@ pub(super) fn three_leased(
         .collect();
     let map = three_way(&[ports[0], ports[1], ports[2]]);
     let mut stops = Vec::new();
-    for (((l, id), p), dir) in listeners
+    for ((((l, id), p), dir), rt) in listeners
         .into_iter()
         .zip(["a", "b", "c"])
         .zip(["p1", "p2", "p3"])
         .zip(dirs)
+        .zip(rts)
     {
         super::super::write_map(dir, &super::super::map::canonical_json(&map)).unwrap();
         let (stop, _) = data_node_full(
@@ -389,6 +414,15 @@ pub(super) fn three_leased(
         stops.push(stop);
     }
     (stops, ports)
+}
+
+/// A runtime for one node, so the node can be stopped with it.
+pub(super) fn node_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 /// simp724's M1: the owner serves `Follow` only under P's lease. Cut off from the other
@@ -1166,8 +1200,10 @@ fn a_promotion_needs_a_replica_and_an_owner_that_stopped_serving() {
 #[test]
 fn a_promotion_with_the_owner_unreachable_reports_the_loss_as_unknown() {
     let rt = tokio::runtime::Runtime::new().unwrap();
+    // c on a runtime of its own, to stop with it.
+    let owner = node_runtime();
     let dirs = [test_dir(), test_dir(), test_dir()];
-    let (mut stops, ports) = three_leased(&rt, &dirs);
+    let (mut stops, ports) = three_leased_on([&rt, &rt, &owner], &dirs);
     rt.block_on(async {
         table_on_p3(ports[0]).await;
         let first = put_after_move(ports[1], "r", "k1").await;
@@ -1179,22 +1215,14 @@ fn a_promotion_with_the_owner_unreachable_reports_the_loss_as_unknown() {
         })
         .await;
     });
+    // c stops as a process does: its server, then every task it had, which ends the
+    // `Follow` stream a's copy holds on it (#2308).
     let _ = stops.remove(2).send(());
-    // Only the port: a's follower holds a `Follow` stream on c, which this rig's stop
-    // doesn't end (the nodes share the test's runtime, and a server's stop leaves a
-    // connection with a stream open), so c's connections never all end (#2308).
-    rt.block_on(stopped_listening(ports[2]));
-    // A stopped process renews nothing. This rig's node c keeps its lease task while the
-    // process lives, so its outbound calls are cut as well: the promote waits out the
-    // others' grants to it, which a renewing owner would keep live (#2152).
-    let down: Vec<_> = [ports[0], ports[1]]
-        .iter()
-        .map(|p| (dirs[2].clone(), format!("127.0.0.1:{p}")))
-        .collect();
-    super::super::CUT_BETWEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .extend(down.clone());
+    owner.shutdown_background();
+    rt.block_on(stopped(ports[2]));
+    // A stopped process renews nothing, and c's lease task went with its runtime: the
+    // promote waits out the others' grants to it, which a renewing owner would keep live
+    // (#2152).
     rt.block_on(async {
         let r = within(super::super::promote::promote(
             &args_at(ports[0]),
@@ -1218,10 +1246,6 @@ fn a_promotion_with_the_owner_unreachable_reports_the_loss_as_unknown() {
         let (value, _, _) = read_through(ports[1], "k1", None, None).await.unwrap();
         assert_eq!(value.as_deref(), Some(&b"v"[..]));
     });
-    super::super::CUT_BETWEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|e| !down.contains(e));
 }
 
 /// S4 (D328 PR 3): a move of p3 onto a, which holds p3's replica, takes a out of p3's
@@ -1650,18 +1674,20 @@ fn a_bounded_scan_reads_a_replica_and_goes_on_at_the_owner_if_it_falls_behind() 
 #[test]
 fn bounded_reads_answer_from_the_replica_while_the_owner_is_down() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (_dirs, ports, mut stops, _dbs) = following(&rt);
+    // c on a runtime of its own, to stop with it.
+    let owner = node_runtime();
+    let (_dirs, ports, mut stops, _dbs) = following_on(&rt, &owner);
     // Fresh first (a bounded read is the replica's), then the owner goes.
     rt.block_on(eventually("a's copy to be fresh", async || {
         read_through(ports[1], "k1", Some(60_000), None)
             .await
             .is_ok_and(|(_, by, _)| by.as_deref() == Some("replica"))
     }));
+    // c stops as a process does: its server, then every task it had, which ends the
+    // `Follow` stream a's copy holds on it (#2308).
     let _ = stops.remove(2).send(());
-    // Only the port: a's follower holds a `Follow` stream on c, which this rig's stop
-    // doesn't end (the nodes share the test's runtime, and a server's stop leaves a
-    // connection with a stream open), so c's connections never all end (#2308).
-    rt.block_on(stopped_listening(ports[2]));
+    owner.shutdown_background();
+    rt.block_on(stopped(ports[2]));
     rt.block_on(async {
         let multi_get = |bound: bool| {
             let mut req = tonic::Request::new(crate::serve::proto::MultiGetRequest {
@@ -2546,32 +2572,43 @@ fn runs_of(dir: &Path) -> Vec<usize> {
 }
 
 /// Item 3 (f) on #2267 (feed1248's N3 on #2313): a run held for more applies once its first
-/// event is the wait old, with nothing more arriving.
+/// event is the wait old, with nothing more arriving. One write, so no later write can miss
+/// the wait on a slow runner (three in a row took longer than a 50 ms wait on Windows, and
+/// applied as [1, 2]). The run's wait starts when the copy reads the write, after it was
+/// sent, so the copy can't have applied it before `wait` has passed since: a copy that
+/// applied at once would, on any runner fast enough to notice.
 #[test]
 fn a_held_run_applies_once_its_first_event_is_the_wait_old() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (dirs, ports, _stops, _dbs) = following(&rt);
-    let wait = Duration::from_millis(50);
-    let (_, last) = three_held(&rt, &dirs, &ports, 100, wait);
-    rt.block_on(async {
-        eventually_why(
-            FOLLOW,
-            "a's copy of p3 to apply the three writes",
-            async || {
-                let copy = copy_of(ports[0], "p3").await;
-                if copy.as_ref().is_some_and(|c| {
-                    c.replica_applied_seqno >= last
-                        && c.replica_state() == crate::serve::proto::ReplicaState::Following
-                }) {
-                    return Ok(());
-                }
-                Err(format!("{copy:?}"))
-            },
-        )
+    let wait = Duration::from_millis(300);
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .push((dirs[0].clone(), 100, wait));
+    watch(&dirs[0]);
+    let took = rt.block_on(async {
+        let sent = std::time::Instant::now();
+        let write = put_in(ports[2], "r", "h1").await;
+        eventually_why(FOLLOW, "a's copy of p3 to apply the write", async || {
+            let copy = copy_of(ports[0], "p3").await;
+            if copy.as_ref().is_some_and(|c| {
+                c.replica_applied_seqno >= write
+                    && c.replica_state() == crate::serve::proto::ReplicaState::Following
+            }) {
+                return Ok(());
+            }
+            Err(format!("{copy:?}"))
+        })
         .await;
+        sent.elapsed()
     });
-    // One run of the three: held until its wait, not applied as each arrived.
-    assert_eq!(runs_of(&dirs[0]), vec![3]);
+    assert!(
+        took >= wait,
+        "applied {took:?} after the write was sent, within its {wait:?} hold"
+    );
+    // One run of the one write: held until its wait.
+    assert_eq!(runs_of(&dirs[0]), vec![1]);
     crate::serve::replica::COALESCE
         .lock()
         .unwrap()

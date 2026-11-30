@@ -1015,16 +1015,34 @@ fn a_round_dropped_by_recovery(seed: u64) -> Dropped {
 /// [`a_round_dropped_by_recovery`], its PREPAREs first in their streams with `first`, and a
 /// token taken in its session before it.
 fn dropped_round(seed: u64, first: bool) -> (Dropped, Vec<u8>) {
-    // Which stream coordinates, and whether the other one's PREPARE reached the disk before
-    // the power loss, varies from run to run: a few seeds and both streams.
-    for seed in seed..seed + 8 {
+    first_kept(seed, |vfs, sync_on_a| {
+        round_dropped_by_recovery(vfs, sync_on_a, first)
+    })
+}
+
+/// How many seeds [`first_kept`] tries, each with both streams. It stops at the first run
+/// kept, so the width costs only a search that needs it.
+const SEARCH_SEEDS: u64 = 64;
+
+/// The first run `build` keeps, over seeds from `seed` and both streams. Which stream
+/// coordinates, and whether the other one's PREPARE and the Decision reached the disk
+/// before the power loss, varies from run to run (the engine's threads, not the seed
+/// alone), so one seed isn't enough, and 8 weren't always: #2312's Linux job met none in
+/// 16 runs once [`decision_kept`] stopped keeping a round whose Decision was torn (#2269).
+fn first_kept<T>(seed: u64, build: impl Fn(&Arc<SimVfs>, bool) -> Option<T>) -> T {
+    for seed in seed..seed + SEARCH_SEEDS {
         for sync_on_a in [true, false] {
-            if let Some(got) = round_dropped_by_recovery(&SimVfs::new(seed), sync_on_a, first) {
+            if let Some(got) = build(&SimVfs::new(seed), sync_on_a) {
                 return got;
             }
         }
     }
-    panic!("no run kept the Decision without the other share");
+    panic!(
+        "none of {} runs (seeds {seed} to {}, both streams) kept the Decision without the \
+         other share",
+        SEARCH_SEEDS * 2,
+        seed + SEARCH_SEEDS - 1
+    );
 }
 
 /// #2191 (option B): a round recovery dropped (its Decision kept, a `Buffered` share torn by
@@ -1220,17 +1238,8 @@ fn round_dropped_late_in_a_long_session(
 /// first segments only expires here.
 #[test]
 fn a_round_dropped_late_in_a_long_session_is_passed_over() {
-    let mut found = None;
-    'seeds: for seed in 3214..3222 {
-        for sync_on_a in [true, false] {
-            if let Some(got) = round_dropped_late_in_a_long_session(&SimVfs::new(seed), sync_on_a) {
-                found = Some(got);
-                break 'seeds;
-            }
-        }
-    }
     let ((db, a, b, decided, after), token) =
-        found.expect("no run kept the Decision without the other share");
+        first_kept(3214, round_dropped_late_in_a_long_session);
     let mut r = db.feed(spec(&[&a, &b], FeedStart::Token(token))).unwrap();
     let got = drain_seqnos(&mut r);
     assert!(got.contains(&after), "the single after the round: {got:?}");
