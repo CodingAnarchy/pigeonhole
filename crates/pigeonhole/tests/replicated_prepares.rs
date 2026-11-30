@@ -226,16 +226,32 @@ fn a_share_decided_before_a_token_is_not_delivered_from_it() {
     // records: they are read again, and x5's Decision with them.
     let t = p.primary.table("t").unwrap().open().unwrap();
     let mut txn = p.primary.transaction().unwrap();
-    txn.put(&t, b"k", "f", b"q", b"y5");
-    txn.put(&t, b"zz", "f", b"q", b"y5");
+    // On both shards (`b` beside `a`, `y` beside `z`): it pins both streams' re-read start
+    // before the x5 records (simp724: the start is per stream).
+    txn.put(&t, b"b", "f", b"q", b"y5");
+    txn.put(&t, b"y", "f", b"q", b"y5");
     txn.prepare(b"y5", Durability::GroupSync).unwrap();
     drop(t);
     // Several shares decided before the token, so some have their coordinator (and
     // Decision) on the stream the resume reads first: their other participant's record is
     // then read after the Decision, and must be passed over too.
+    // The coordinator is the shard of a share's first row (simp724): both row orders, so
+    // some x5 shares have their Decision on the stream the resume reads first, and their
+    // other part is read after it.
     for i in 0..8u8 {
         let xid = [b'x', b'5', b'0' + i];
-        p.prepare(&xid);
+        let t = p.primary.table("t").unwrap().open().unwrap();
+        let mut txn = p.primary.transaction().unwrap();
+        let rows: [&[u8]; 2] = if i % 2 == 0 {
+            [b"a", b"z"]
+        } else {
+            [b"z", b"a"]
+        };
+        for row in rows {
+            txn.put(&t, row, "f", b"q", &xid);
+        }
+        txn.prepare(&xid, Durability::GroupSync).unwrap();
+        drop(t);
         p.primary.decide(&xid, true).unwrap().unwrap();
     }
     p.put(b"after");
