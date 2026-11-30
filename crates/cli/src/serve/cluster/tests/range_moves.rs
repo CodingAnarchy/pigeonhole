@@ -1782,6 +1782,218 @@ fn move_range_moves_a_range_under_writes_end_to_end() {
     assert!(src.get(b"a", "f", b"q").unwrap().is_some());
 }
 
+/// #2330's moves: `[c, f)` of `users` from p1 (on a) to p2 (on b), driven by the CLI's
+/// driver in a task of its own.
+fn spawn_move(
+    a: u16,
+) -> tokio::task::JoinHandle<Result<crate::output::Report, crate::exit::Failure>> {
+    let spec = super::super::range_move::Spec {
+        table: "users".into(),
+        from: "p1".into(),
+        to: "p2".into(),
+        start: Some(b"c".to_vec()),
+        end: Some(b"f".to_vec()),
+    };
+    let args = super::backup::args(a);
+    tokio::spawn(async move {
+        super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true).await
+    })
+}
+
+/// Puts to `row` through `port` every 20 ms until the flag is set: p1's head keeps moving.
+fn keep_writing(
+    port: u16,
+    row: &'static str,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let stop = std::sync::Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut i = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                try_put(port, row, &i.to_string()).await.ok();
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    (stop, writer)
+}
+
+/// Waits until the move's copy is done: CATCHING_UP, or further already.
+async fn past_copying(a: u16) {
+    eventually("the move's copy is done", async || {
+        map_of(a)
+            .await
+            .moves
+            .first()
+            .is_some_and(|r| super::super::map::phase(r) != MovePhase::Copying)
+    })
+    .await;
+}
+
+/// Port `port`'s p2 `move_follower_lag_ms`.
+async fn p2_lag(port: u16) -> u64 {
+    client(port)
+        .await
+        .status(StatusRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .partitions
+        .into_iter()
+        .find(|lp| lp.id == "p2")
+        .unwrap()
+        .move_follower_lag_ms
+}
+
+/// The CATCHING_UP gate waits for the target's catch-up (#2330: in 1.3.0 to 1.3.2 it read a
+/// field nothing set, and fenced the source as soon as the copy was done, so the range stayed
+/// fenced through the whole catch-up). With b's catch-up held before its first event while
+/// p1 takes writes, b never reaches p1's head: the move stays in CATCHING_UP and p1 serves
+/// the range. Released, it catches up and the move finishes.
+#[test]
+fn a_move_stays_unfenced_in_catching_up_until_its_target_reaches_the_sources_head() {
+    let t = three();
+    let (a, b, c) = (t.ports[0], t.ports[1], t.ports[2]);
+    t.rt.block_on(async {
+        for i in 0..20 {
+            try_put(c, &format!("d{i:02}"), "0").await.unwrap();
+        }
+        let (release, held) = tokio::sync::oneshot::channel();
+        super::super::range_follow::HOLD_CATCH_UP
+            .lock()
+            .unwrap()
+            .push(((t.dirs[1].clone(), 0), held));
+        let (stop, writer) = keep_writing(c, "a");
+        let driver = spawn_move(a);
+        past_copying(a).await;
+        // Several of the driver's polls: it never fences while b is behind p1's head.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let r = map_of(a).await.moves.first().cloned().expect("the move");
+            assert_eq!(
+                super::super::map::phase(&r),
+                MovePhase::CatchingUp,
+                "the source fenced before the catch-up began: {r:?}"
+            );
+            assert_eq!(p2_lag(b).await, u64::MAX, "b's lag is unknown while held");
+            try_put(c, "d05", "1")
+                .await
+                .expect("p1 still takes the range's writes");
+        }
+        let _ = release.send(());
+        driver.await.unwrap().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.await.unwrap();
+        assert!(map_of(a).await.moves.is_empty());
+        assert_eq!(get_row(c, "d05").await.unwrap(), Some(b"1".to_vec()));
+    });
+}
+
+/// #2330: the gate compares no clocks. With b's clock 5 s ahead of a's (a seam on the lag
+/// it measures), `move_follower_lag_ms` reads about 5 s, which a gate on it would never
+/// pass, and the move under writes to its range still finishes.
+#[test]
+fn a_move_finishes_with_its_targets_clock_ahead_of_its_sources() {
+    let t = three();
+    let (a, b, c) = (t.ports[0], t.ports[1], t.ports[2]);
+    super::super::range_follow::CLOCK_AHEAD
+        .lock()
+        .unwrap()
+        .push((t.dirs[1].clone(), 5_000_000));
+    t.rt.block_on(async {
+        for i in 0..20 {
+            try_put(c, &format!("d{i:02}"), "0").await.unwrap();
+        }
+        let (stop, writer) = keep_writing(c, "d07");
+        let driver = spawn_move(a);
+        // The skew shows in b's lag while it catches up, unless the move outran the poll.
+        let mut seen = 0;
+        while !driver.is_finished() {
+            let lag = p2_lag(b).await;
+            if lag != u64::MAX {
+                seen = seen.max(lag);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        driver.await.unwrap().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.await.unwrap();
+        assert!(map_of(a).await.moves.is_empty());
+        assert!(
+            seen == 0 || seen >= 4_000,
+            "b's lag shows its clock: {seen} ms"
+        );
+    });
+}
+
+/// #2330: an S that reports no head (a build before it) gives the driver no measure, and it
+/// doesn't wait, as 1.3.0 to 1.3.2 didn't: with b's catch-up held, the move still reaches
+/// HANDING_OVER. Released, it finishes.
+#[test]
+fn a_move_from_a_source_reporting_no_head_doesnt_wait_in_catching_up() {
+    let t = three();
+    let (a, c) = (t.ports[0], t.ports[2]);
+    super::super::seams::OLD_MOVE_HEAD
+        .lock()
+        .unwrap()
+        .push(t.dirs[0].clone());
+    t.rt.block_on(async {
+        for i in 0..20 {
+            try_put(c, &format!("d{i:02}"), "0").await.unwrap();
+        }
+        let (release, held) = tokio::sync::oneshot::channel();
+        super::super::range_follow::HOLD_CATCH_UP
+            .lock()
+            .unwrap()
+            .push(((t.dirs[1].clone(), 0), held));
+        let (stop, writer) = keep_writing(c, "a");
+        let driver = spawn_move(a);
+        eventually("the move fences without a measure", async || {
+            map_of(a)
+                .await
+                .moves
+                .first()
+                .is_some_and(|r| super::super::map::phase(r) == MovePhase::HandingOver)
+        })
+        .await;
+        let _ = release.send(());
+        driver.await.unwrap().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.await.unwrap();
+        assert!(map_of(a).await.moves.is_empty());
+    });
+}
+
+/// #2330, cli692's (2): with writes only outside the moving range, b's applied seqno moves
+/// past p1's other commits at each `Progress` (every `--feed-quiet`, 10 s here), so the
+/// gate passes within about that, and the move finishes.
+#[test]
+fn a_move_finishes_while_its_source_takes_writes_only_outside_the_range() {
+    let t = three();
+    let (a, c) = (t.ports[0], t.ports[2]);
+    t.rt.block_on(async {
+        for i in 0..20 {
+            try_put(c, &format!("d{i:02}"), "0").await.unwrap();
+        }
+        let (stop, writer) = keep_writing(c, "a");
+        let begun = tokio::time::Instant::now();
+        spawn_move(a).await.unwrap().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.await.unwrap();
+        assert!(map_of(a).await.moves.is_empty());
+        assert!(
+            begun.elapsed() < Duration::from_secs(60),
+            "the move took {:?}",
+            begun.elapsed()
+        );
+    });
+}
+
 /// `row`'s puts of `cells` values of `bytes` each, qualifiers `q0`.. (one commit).
 fn wide_row(row: &str, cells: usize, bytes: usize) -> crate::serve::proto::RowWrites {
     use crate::serve::proto::{Put, RowKey, RowWrites, Value, Write, value, write};
