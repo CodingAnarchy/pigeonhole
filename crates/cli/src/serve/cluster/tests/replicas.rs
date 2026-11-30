@@ -2079,32 +2079,43 @@ fn runs_of(dir: &Path) -> Vec<usize> {
 }
 
 /// Item 3 (f) on #2267 (feed1248's N3 on #2313): a run held for more applies once its first
-/// event is the wait old, with nothing more arriving.
+/// event is the wait old, with nothing more arriving. One write, so no later write can miss
+/// the wait on a slow runner (three in a row took longer than a 50 ms wait on Windows, and
+/// applied as [1, 2]). The run's wait starts when the copy reads the write, after it was
+/// sent, so the copy can't have applied it before `wait` has passed since: a copy that
+/// applied at once would, on any runner fast enough to notice.
 #[test]
 fn a_held_run_applies_once_its_first_event_is_the_wait_old() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (dirs, ports, _stops, _dbs) = following(&rt);
-    let wait = Duration::from_millis(50);
-    let (_, last) = three_held(&rt, &dirs, &ports, 100, wait);
-    rt.block_on(async {
-        eventually_why(
-            FOLLOW,
-            "a's copy of p3 to apply the three writes",
-            async || {
-                let copy = copy_of(ports[0], "p3").await;
-                if copy.as_ref().is_some_and(|c| {
-                    c.replica_applied_seqno >= last
-                        && c.replica_state() == crate::serve::proto::ReplicaState::Following
-                }) {
-                    return Ok(());
-                }
-                Err(format!("{copy:?}"))
-            },
-        )
+    let wait = Duration::from_millis(300);
+    crate::serve::replica::COALESCE
+        .lock()
+        .unwrap()
+        .push((dirs[0].clone(), 100, wait));
+    watch(&dirs[0]);
+    let took = rt.block_on(async {
+        let sent = std::time::Instant::now();
+        let write = put_in(ports[2], "r", "h1").await;
+        eventually_why(FOLLOW, "a's copy of p3 to apply the write", async || {
+            let copy = copy_of(ports[0], "p3").await;
+            if copy.as_ref().is_some_and(|c| {
+                c.replica_applied_seqno >= write
+                    && c.replica_state() == crate::serve::proto::ReplicaState::Following
+            }) {
+                return Ok(());
+            }
+            Err(format!("{copy:?}"))
+        })
         .await;
+        sent.elapsed()
     });
-    // One run of the three: held until its wait, not applied as each arrived.
-    assert_eq!(runs_of(&dirs[0]), vec![3]);
+    assert!(
+        took >= wait,
+        "applied {took:?} after the write was sent, within its {wait:?} hold"
+    );
+    // One run of the one write: held until its wait.
+    assert_eq!(runs_of(&dirs[0]), vec![1]);
     crate::serve::replica::COALESCE
         .lock()
         .unwrap()
