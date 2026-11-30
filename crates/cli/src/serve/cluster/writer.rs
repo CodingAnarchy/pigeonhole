@@ -334,6 +334,12 @@ impl Node {
             if let Some(node) = claimed.0.upgrade() {
                 node.abort_orphaned_hand_overs();
             }
+            // D336 PR 4: old owners' tails replayed, and old owners rejoined, on their own, in
+            // a task of their own (simp724's S1 and ai1249 on #2316): its calls to old nodes
+            // and owners never delay the next round's failovers.
+            if let Some(node) = claimed.0.upgrade() {
+                node.spawn_tend_tails();
+            }
             if let Some(node) = claimed.0.upgrade() {
                 node.finish_two_steps().await;
             }

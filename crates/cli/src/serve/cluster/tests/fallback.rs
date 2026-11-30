@@ -39,7 +39,7 @@ fn follow_p3(rt: &tokio::runtime::Runtime, ports: &[u16]) {
             },
         )
         .await;
-        table_on_p3(ports[0]).await;
+        table_on_p3(ports).await;
         let first = put_in(ports[1], "r", "k1").await;
         set_replicas(ports[0], "p3", &["a"]).await;
         eventually_why(FOLLOW, "a's replica of p3 to follow c", async || {
@@ -333,12 +333,29 @@ fn an_async_partition_answers_uncovered_only_once_a_majority_recorded_its_fallba
             .and_then(|lp| lp.degraded_from)
             .unwrap()
             .seqno;
+        // A majority recorded it before writes went uncovered (`ReplicaAcks::marked` needs a
+        // majority's synced echo), so at least 2 of the 3 hold it already (audit120's S1 on
+        // #2326). The third grantor records it on its own grant, which may come in a later
+        // round.
+        let mut recorded = Vec::new();
         for &port in &ports {
-            assert_eq!(
-                record_at(port, "p3").await,
-                (DegradedState::Flagged, Some(from)),
-                "node at {port}"
-            );
+            recorded.push(record_at(port, "p3").await);
+        }
+        let flagged = recorded
+            .iter()
+            .filter(|&&r| r == (DegradedState::Flagged, Some(from)))
+            .count();
+        assert!(flagged >= 2, "no majority's record at {from}: {recorded:?}");
+        for &port in &ports {
+            eventually_why(
+                FOLLOW,
+                "every node to record p3's fallback",
+                async || match record_at(port, "p3").await {
+                    r if r == (DegradedState::Flagged, Some(from)) => Ok(()),
+                    other => Err(format!("node at {port}: {other:?}")),
+                },
+            )
+            .await;
         }
         let text = metrics_at(ports[2]).await;
         assert!(

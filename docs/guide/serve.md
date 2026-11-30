@@ -1208,7 +1208,7 @@ Any node still takes any call, before, during and after.
   - Either way, no write the owner acknowledges is lost to the promote.
 - **During a rolling upgrade to 1.3.1,** a 1.3.0 node grants the lease whatever the map's pending promotes. Until every node runs 1.3.1, an owner that comes back after the promote's checks and before its last map can still take writes the promote then loses.
 - **If it comes back after,** it takes the newer map, finds P on another node and serves nothing for it. Its file stays at the old epoch.
-  - It doesn't rejoin on its own. From 1.4.0, if its tail is PENDING, replay it or discard it first ([Replaying an old owner's tail](#replaying-an-old-owners-tail)): until then no map can place P on it. Then drop the file (`phdb cluster drop-partition P --node <old owner>`), and add the node to P's `replicas` with `set-map`. It copies P again from the new owner.
+  - It rejoins on its own only with `failover_rejoin` on (from 1.4.0, [below](#replaying-on-its-own-and-rejoining)). Otherwise, from 1.4.0, if its tail is PENDING, replay it or discard it first ([Replaying an old owner's tail](#replaying-an-old-owners-tail)): until then no map can place P on it. Then drop the file (`phdb cluster drop-partition P --node <old owner>`), and add the node to P's `replicas` with `set-map`. It copies P again from the new owner.
 - **An old writer that comes back** takes the elected map, which has a higher term, and follows it. The nodes that voted refuse every map and writer lease below the new term, so the old writer can't change the map at its old one.
 
 #### Seeing it
@@ -1224,7 +1224,7 @@ Any node still takes any call, before, during and after.
 #### Replaying an old owner's tail
 **New in 1.4.0 (D336, PRs 3a and 3b).** `phdb cluster replay-tail P --node <URL>` replays P's PENDING tail into its current owner: each commit the old owner made after the fork point becomes one new commit there, with its cells' timestamps kept, so a newer write to the same cell still wins.
 1. **Close P on the old node.** Once the old owner holds the newer map it serves nothing for P, but its file stays open, fenced, until closed: `phdb cluster close P --node <old owner>`. A replay before that stops and says so. Don't drop the file: it's the tail.
-2. **Look first:** `phdb cluster replay-tail P --dry-run` judges every commit and reports what it would apply, skip and refuse, and changes nothing.
+2. **Look first:** `phdb cluster replay-tail P --dry-run` judges every commit and reports what it would apply, skip and refuse, and changes nothing. Its `mark` stays the replay's durable one, so a dry run never counts as a finished replay.
 3. **Replay:** `phdb cluster replay-tail P`. It waits up to `--timeout` (60 s by default) and reports the owner's progress. The replay goes on past the timeout; run the command again to wait for it. Once the owner reports the whole tail replayed, the command sets the tail DONE through the map's writer, which asks the owner again first. A tail is set DONE only this way: a hand-made map that sets it is refused.
    - `--event EPOCH` picks a tail by the epoch its failover gave P, when P has more than one PENDING (oldest first otherwise).
    - Each replayed commit carries its mark (`replay/<history epoch>` in `__phdb_cluster`) in the same commit, so a stop at any point (a crash, a lost lease, a move of P) resumes from the mark with nothing applied twice.
@@ -1250,6 +1250,23 @@ Any node still takes any call, before, during and after.
   - An abort marker is replayed only over no decision.
 - **The feed:** a replayed commit is a new commit on the new owner, at a new seqno, and carries `replayed` (its origin: the old history's epoch and its seqno there). A subscriber grouping a transaction's shares by `xid` gets a replayed share alone.
 - **Clock skew:** cells keep the old owner's timestamps. A cell written on the new owner after the failover with an earlier timestamp (its clock behind the old owner's) is overwritten by the replayed one.
+
+#### Replaying on its own, and rejoining
+**New in 1.4.0 (D336 PR 4).** Two map switches, both off by default, hand the steps above to the map's writer. It takes one step per lease round, after the failovers.
+- **`replay_tails`** (the map's; a partition's `replay_tail` overrides it either way, and unset follows the map's): the writer replays each PENDING tail itself.
+  - If the old node holds P open, fenced, it closes it there (step 1).
+  - It starts the replay on P's owner (step 3), and sets the tail DONE once the owner reports it finished, as the command does.
+  - A replay that stops (an unreachable source, a lost lease, a crash, an `in_doubt` share) starts again from its mark. Those starts, and the asks of the old node, come at most once per failover window (`--cluster-failover-after-ms`), so a node that's down isn't asked every round.
+  - A refused commit doesn't stop it: the tail goes DONE with the refusals in `status`'s `replay`, as with the command. Turn it on only if that's what you'd do by hand. Otherwise leave it off and run `replay-tail --dry-run` first.
+- **`failover_rejoin`** (the map's; D330 reserved it, and 1.4.0 activates it): once a tail is DONE or DISCARDED, its old node rejoins P as a replica.
+  - The writer moves the node's old file aside (`drop-partition`'s `.phdb-dropped`, kept for you to delete), then adds the node to P's `replicas`. The node's copy then opens and copies P from the owner. If P is still open there, fenced, it's closed first.
+  - It does this only while the node still holds the old file the event names, closed, with no tail source open on it. So it happens once: a node you later drop from P's replicas isn't added back.
+  - If the writer crashes, or another node takes over as writer, between the move and the add, the node stays out of P's replicas with its old file aside. Add it with `set-map`, as with `failover_rejoin` off. The writer's log has a line for the move with no line for the add after it, and the old node's log says where the file went (`.phdb-dropped`).
+  - It never rejoins a node whose tail is PENDING, nor one still holding a copy of P: listed in `replicas`, or in `replicas_leaving` under a two-step change (D335).
+  - The copy brings the owner's text and vector indexes and memory stores with it, as any replica's does: nothing to rebuild.
+  - **Before you delete the moved-aside file,** look at the owner's `replay` in `phdb cluster status`. A refused commit (a memory store's, or a transaction's share that writes an index or the store) isn't on the owner, and the old file is its last copy. `replay` names the last 32, and `pigeonhole_cluster_tail_replay_commits_total{outcome="refused"}` counts them all.
+- Both need `tail_replay` adopted, like the tail's other fields. Set them with `set-map`. Turned off, the writer takes no further step, and the commands work as before.
+- **`/metrics` on the writer:** `pigeonhole_cluster_tail_auto_total{partition,action}` counts its steps: `started`, `closed`, `done`, `rejoined` and `dropped`. On the owner, `pigeonhole_cluster_tail_replay_behind{partition}` is a running replay's origin seqnos left to the source's end.
 
 **The old node's file:** the replay reads it through `Cluster.ReadTail`, opened as a tail source (`phdb cluster status` shows the role and `tail_kept`). It closes 60 s after the last read. While it's open, `drop-partition` refuses it.
 

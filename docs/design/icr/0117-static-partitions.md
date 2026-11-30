@@ -702,7 +702,7 @@ Its steps:
 **With the map's `failover` on, the writer promotes a down partition's freshest replica, through D328's promote path, and records it in the map.** Off by default. Additive on the wire.
 
 **Proto** (numbers from the coordinator, `.coord/numbers.md`):
-- `ClusterMap.failover_rejoin = 12`: reserved (the owner's Q4); a map setting it is refused.
+- `ClusterMap.failover_rejoin = 12`: reserved (the owner's Q4); a map setting it is refused. (1.4.0 activates it as D336's rejoin after the tail: ICR 0147's PR 4 section.)
 - `ClusterMap.failovers = 13`: repeated `FailoverEvent`, a new message with its fields numbered from 1:
   - `kind` (`FailoverKind`: PARTITION or WRITER), `partition`, `from`, `to`;
   - `at_ms` (the writer's wall clock, never compared), `writer`, `writer_term`;

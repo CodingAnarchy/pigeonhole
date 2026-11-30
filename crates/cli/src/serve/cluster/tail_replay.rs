@@ -52,6 +52,9 @@ pub(crate) struct Replays {
     runs: Mutex<BTreeMap<String, Arc<Run>>>,
     /// `pigeonhole_cluster_tail_replay_commits_total`, by (partition, outcome).
     counts: Mutex<BTreeMap<(String, &'static str), u64>>,
+    /// D336 PR 4: `pigeonhole_cluster_tail_auto_total`, the map's writer's own steps, by
+    /// (partition, action).
+    auto: Mutex<BTreeMap<(String, &'static str), u64>>,
 }
 
 /// One replay of one event's tail: its progress, and whether it runs.
@@ -116,11 +119,70 @@ impl Replays {
             .or_default() += 1;
     }
 
-    /// `pigeonhole_cluster_tail_replay_commits_total{partition,outcome}` (§9): tail commits
-    /// a replay here applied, found already applied, skipped or refused (a dry run counts
-    /// nothing).
+    /// D336 PR 4: one of the map's writer's own steps on partition `partition`'s old owners'
+    /// tails ([`tail_auto`](super::tail_auto)).
+    pub(crate) fn count_auto(&self, partition: &str, action: &'static str) {
+        *self
+            .auto
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((partition.to_owned(), action))
+            .or_default() += 1;
+    }
+
+    /// The replays' metrics (§9, and D336 PR 4's):
+    /// - `pigeonhole_cluster_tail_replay_commits_total{partition,outcome}`: tail commits a
+    ///   replay here applied, found already applied, skipped or refused (a dry run counts
+    ///   nothing);
+    /// - `pigeonhole_cluster_tail_replay_behind{partition}`: a running replay's origin
+    ///   seqnos from its mark to the source's end, once the end is known;
+    /// - `pigeonhole_cluster_tail_auto_total{partition,action}`: what this node did as the
+    ///   map's writer on its own: replays `started`, old partitions `closed`, tails set
+    ///   `done`, old nodes `rejoined` and old files `dropped`.
     pub(crate) fn render_metrics(&self, text: &mut String) {
         use std::fmt::Write as _;
+        let behind: Vec<(String, u64)> = self
+            .runs()
+            .iter()
+            .filter(|(_, r)| !r.dry_run && !*r.ended.borrow())
+            .filter_map(|(id, r)| {
+                let p = r.progress();
+                (p.source_end > 0).then(|| (id.clone(), p.source_end.saturating_sub(p.mark)))
+            })
+            .collect();
+        if !behind.is_empty() {
+            let _ = writeln!(
+                text,
+                "# HELP pigeonhole_cluster_tail_replay_behind A running tail replay's origin \
+                 seqnos from its mark to the source's end (D336).\n\
+                 # TYPE pigeonhole_cluster_tail_replay_behind gauge"
+            );
+            for (partition, n) in &behind {
+                let _ = writeln!(
+                    text,
+                    "pigeonhole_cluster_tail_replay_behind{{partition=\"{partition}\"}} {n}"
+                );
+            }
+        }
+        {
+            let auto = self.auto.lock().unwrap_or_else(PoisonError::into_inner);
+            if !auto.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "# HELP pigeonhole_cluster_tail_auto_total The map's writer's own steps on \
+                     old owners' tails: replays started, old partitions closed, tails set \
+                     DONE, old nodes rejoined and old files dropped (D336).\n\
+                     # TYPE pigeonhole_cluster_tail_auto_total counter"
+                );
+                for ((partition, action), n) in auto.iter() {
+                    let _ = writeln!(
+                        text,
+                        "pigeonhole_cluster_tail_auto_total{{partition=\"{partition}\",\
+                         action=\"{action}\"}} {n}"
+                    );
+                }
+            }
+        }
         let counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         if counts.is_empty() {
             return;
@@ -538,7 +600,12 @@ impl Node {
                         let cx = self.replay_ctx(id)?;
                         self.commit_mark_only(&cx, h, &mark).await?;
                     }
-                    run.progress().mark = mark.seqno.max(end.last_seqno);
+                    // A dry run reports the mark it started from, its durable one: a mark
+                    // at the source's end is what makes a run finished for DONE (C4, and the
+                    // writer's own replay), which a dry run never is.
+                    if !run.dry_run {
+                        run.progress().mark = mark.seqno.max(end.last_seqno);
+                    }
                     return Ok(());
                 }
                 Some(Event::Commit(c)) => {
@@ -1176,7 +1243,9 @@ impl Node {
                 "refused" => p.refused += 1,
                 _ => p.skipped += 1,
             }
-            p.mark = mark.seqno;
+            if !run.dry_run {
+                p.mark = mark.seqno;
+            }
         }
         match refused {
             Some(r) => run.named(seqno, r),
