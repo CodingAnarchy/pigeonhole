@@ -3353,8 +3353,7 @@ fn between_the_hand_over_and_cleaning_a_resume_waits_rather_than_expiring() {
             };
             let mut s = subscribe_known(c, req(None)).await;
             let last = put_order(c, "a1").await;
-            let (seen, _) = commits(&mut s, 1).await;
-            let token = seen[0].token.clone().unwrap();
+            commits(&mut s, 1).await;
             move_orders_to(&ports, "m", last, MovePhase::HandedOver).await;
             // Not rerouted. A commit below the moved range has the merge polled, so it has
             // looked at the hand-over's map when it sends it: a quiet merge isn't polled, and
