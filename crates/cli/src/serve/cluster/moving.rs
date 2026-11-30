@@ -689,11 +689,11 @@ pub(super) async fn run_as(
     let closed_at = Instant::now();
     if lp.state() != LocalPartitionState::Closed {
         // #2340 (D335 PR 2b): not while P is in its ASYNC fallback. The move raises P's
-        // epoch, and P opens afresh on NEW, so the new epoch would start clear, and a later failover would claim covered what P
-        // acknowledged without replica acks. It waits, P serving meanwhile, before the fence,
-        // and again if the fallback began before the fence took: a fence this move set is
-        // lifted for that wait, as a closed P could never clear. The writer refuses the
-        // move's map otherwise.
+        // epoch, and P opens afresh on NEW, so the new epoch would start clear, and a later
+        // failover would claim covered what P acknowledged without replica acks. It waits, P
+        // serving meanwhile, before the fence, and again if the fallback began before the
+        // fence took: a fence this move set is lifted for that wait, as a closed P could
+        // never clear. The writer refuses the move's map otherwise.
         let serving = lp.state() == LocalPartitionState::Serving;
         let mut wait = Waiting::new(
             format!("moving partition {partition}"),
@@ -789,7 +789,7 @@ pub(super) async fn run_as(
         )
         .await
         {
-            Err(f) if f.message().contains("may be in its ASYNC fallback") => {
+            Err(f) if f.message().contains(super::degraded::MAYBE_IN_FALLBACK) => {
                 unknown.tick(f.message()).await?;
             }
             r => break r?,

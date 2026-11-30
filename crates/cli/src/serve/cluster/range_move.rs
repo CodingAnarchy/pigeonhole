@@ -823,7 +823,7 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                         // so, say just after an epoch raise or with nodes down), or saw a
                         // fallback S's line didn't show yet: wait under the bound below, as
                         // for S's own line, rather than end fenced (cli692's N2 on #2350).
-                        Err(f) if f.message().contains("#2340") => {
+                        Err(f) if f.message().contains(super::degraded::FALLBACK_REFUSAL) => {
                             writer_refused = Some(f.message().to_owned());
                         }
                         Err(f) => return Err(f),

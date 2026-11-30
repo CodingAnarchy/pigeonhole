@@ -260,6 +260,14 @@ fn apply(r: Option<Record>, epoch: u64, history: u64, ask: Ask) -> Option<Record
     (next != r).then_some(next)
 }
 
+/// #2340: the tag every refusal of [`super::Node::check_no_fallback_lost`] carries, which
+/// the range driver matches to wait on it.
+pub(super) const FALLBACK_REFUSAL: &str = "(D335, #2340)";
+
+/// #2340: the refusal's words where the writer can't tell the partition clear
+/// (`Coverage::Unknown`), which the node move matches to wait on it after its fence.
+pub(super) const MAYBE_IN_FALLBACK: &str = "may be in its ASYNC fallback";
+
 impl super::Node {
     /// #2340 (D335 PR 2b): a map that raises an owner partition's epoch within its history
     /// (a whole-partition move, a relocate by copy, a range move's hand-over raising its
@@ -317,14 +325,14 @@ impl super::Node {
                      position {}",
                     super::failover::shown(from)
                 ),
-                Coverage::Unknown => "may be in its ASYNC fallback: no majority of the map's \
-                                      nodes answers it clear"
-                    .to_owned(),
+                Coverage::Unknown => {
+                    format!("{MAYBE_IN_FALLBACK}: no majority of the map's nodes answers it clear")
+                }
                 _ => continue,
             };
             return Err(crate::serve::errors::ApiError::failed_precondition(
                 format!(
-                    "partition {:?} {why} (D335, #2340). A change that raises its epoch (a move, a \
+                    "partition {:?} {why} {FALLBACK_REFUSAL}. A change that raises its epoch (a move, a \
                  relocate by copy, a range move's hand-over) could start the new epoch clear, \
                  and a later failover would claim no acknowledged write lost. Wait until it's \
                  clear: bring its replicas back, with the partition open and leased on node \
