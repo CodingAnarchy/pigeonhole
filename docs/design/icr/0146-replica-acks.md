@@ -190,7 +190,9 @@ The network API (`pigeonhole.v1`), additive, all in `cluster.proto`:
 - **Leaving:**
   - Once k replicas are healthy and the frontier has passed every write answered uncovered, each round carries `degraded_clear`, and writes wait for their acknowledgements as usual.
   - Once a majority echoes the clear, the fallback is over.
-  - Short again first: the clear is given up, and the start and its record are kept.
+  - **Short again (#2332):** the clear is given up, and the start is kept, but its record isn't. Once a round has carried the clear, the grantors that answered it may hold `CLEAR`, which overwrote their record of the start, so the owner's earlier record no longer means a majority holds it. Nothing is answered uncovered until a majority records the start again. A round starts at once to ask for it.
+  - A round's start counts only if no clear was handed to a round after it was taken. Rounds can overlap, so a round that carried the start across the clear could otherwise record it on echoes the clear has since overwritten.
+  - The clear's own echoes, counted after the owner went short again, end nothing.
 - **A grantor's records (simp724's M1, Q2):**
   - **First grant:** a grantor records `CLEAR` when it first grants a `replica_acks` partition at an epoch, so a partition with no record is only ever unknown.
   - **Order:** records compare by epoch first, then state. A lower epoch's round never changes one, so an old owner's late round can't lower what a promoted owner's rounds recorded.
