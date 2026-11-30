@@ -15,6 +15,14 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("PHDB_SCRATCH_TIMERS").is_ok_and(|v| v == "1"))
 }
 
+/// The apply mode: `PHDB_SCRATCH_APPLY=base` (spawn_blocking on the request runtime, main
+/// before #2319), `bip` (block_in_place on the request runtime), anything else or unset: the
+/// loop's own thread (#2319).
+pub(crate) fn apply_mode() -> &'static str {
+    static MODE: OnceLock<String> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var("PHDB_SCRATCH_APPLY").unwrap_or_default())
+}
+
 /// The copy's shard count override, if any.
 pub(crate) fn copy_shards() -> Option<usize> {
     std::env::var("PHDB_SCRATCH_COPY_SHARDS")

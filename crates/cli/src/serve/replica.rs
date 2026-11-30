@@ -1148,6 +1148,13 @@ impl Replica {
                 self.0.stop.send_replace(true);
             }
         }
+        // SCRATCH: base and bip run the loop on the current runtime, as before #2319.
+        if matches!(crate::serve::scratch_tmr::apply_mode(), "base" | "bip") {
+            let me = Arc::clone(self);
+            let task = tokio::spawn(async move { run(me).await });
+            *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+            return;
+        }
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let me = Arc::clone(self);
         let run = Arc::new(Mutex::new(Some(run)));
@@ -1896,6 +1903,11 @@ impl Replica {
         // On the loop's own thread, inline ([`start`](Self::start)).
         let applied_run = if OWN_THREAD.get() {
             apply()
+        } else if crate::serve::scratch_tmr::apply_mode() == "bip"
+            && tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(apply)
         } else {
             tokio::task::spawn_blocking(apply)
                 .await
