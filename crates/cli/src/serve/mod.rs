@@ -765,6 +765,43 @@ fn serve_shared(s: Serving<'_>, stderr: &mut dyn std::io::Write) -> Result<ExitS
             connections: Arc::clone(&shared.router.service.connections),
             first_byte: shared.limits.request_timeout,
         };
+        #[cfg(not(test))]
+        if let Some(off) = scratch_tmr::repl_offset() {
+            let mut at = addr;
+            at.set_port(addr.port() + off);
+            let std_listener = std::net::TcpListener::bind(at)
+                .map_err(|e| Failure::io(&format!("scratch repl listen on {at}"), &e))?;
+            std_listener
+                .set_nonblocking(true)
+                .map_err(|e| Failure::io("scratch repl listen", &e))?;
+            let (tls, app, p) = (tls.clone(), http::router(Arc::clone(&shared)), Arc::clone(&placement));
+            let bounds = listener::Bounds {
+                connections: Arc::clone(&shared.router.service.connections),
+                first_byte: shared.limits.request_timeout,
+            };
+            let send_buffer = args.http2_send_buffer.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+            let threads = scratch_tmr::repl_threads();
+            let _ = writeln!(stderr, "SCRATCH: replication served on {at}, {threads} threads of its own");
+            std::thread::Builder::new()
+                .name("phdb-scratch-repl-main".into())
+                .spawn(move || {
+                    let (ps, pu) = (Arc::clone(&p), Arc::clone(&p));
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(threads)
+                        .thread_name("phdb-scratch-repl")
+                        .enable_all()
+                        .on_thread_start(move || ps.enter_network())
+                        .on_thread_park(placement::refresh)
+                        .on_thread_unpark(move || pu.unpark_network())
+                        .build()
+                        .expect("scratch repl runtime");
+                    rt.block_on(async move {
+                        let l = tokio::net::TcpListener::from_std(std_listener).expect("scratch repl listener");
+                        listener::serve(l, tls, app, std::future::pending::<()>(), Duration::from_secs(1), send_buffer, bounds).await;
+                    });
+                })
+                .map_err(|e| Failure::io("scratch repl thread", &e))?;
+        }
         listener::serve(listener, tls, http::router(Arc::clone(&shared)), signal, Duration::from_millis(args.shutdown_grace_ms), args.http2_send_buffer.map(|n| usize::try_from(n).unwrap_or(usize::MAX)), bounds).await;
         if let Some(r) = &replica {
             r.stop().await;

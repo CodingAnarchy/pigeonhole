@@ -1409,7 +1409,9 @@ impl Replica {
                 .ok_or_else(|| "the node is stopping".to_owned())?;
             let (owner, address) = node.owner_of(partition)?;
             *self.now.lock().unwrap_or_else(PoisonError::into_inner) = (owner, address.clone());
-            return node.peer_channel(&address).await;
+            return node
+                .peer_channel(&super::scratch_tmr::repl_address(&address))
+                .await;
         }
         let mut endpoint = tonic::transport::Endpoint::from_shared(self.config.primary.clone())
             .map_err(|e| format!("--replica-of {}: {e}", self.config.primary))?

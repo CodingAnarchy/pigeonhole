@@ -86,3 +86,34 @@ pub(crate) fn ack_runtime() -> Option<tokio::runtime::Handle> {
     })
     .clone()
 }
+
+/// `PHDB_SCRATCH_REPLPORT=<offset>`: the owner also serves on its listen port + offset, on a
+/// multi-thread runtime of its own (`PHDB_SCRATCH_REPLTHREADS`, 2 by default), and a
+/// cluster replica copy's follower dials that port. The ceiling of taking replication's
+/// HTTP/2 connections (FollowAcked's send, its acks and the pump) off the shared runtime.
+pub(crate) fn repl_offset() -> Option<u16> {
+    static OFF: OnceLock<Option<u16>> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("PHDB_SCRATCH_REPLPORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+pub(crate) fn repl_threads() -> usize {
+    std::env::var("PHDB_SCRATCH_REPLTHREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2)
+}
+
+/// `address` (`host:port`) with the port moved by [`repl_offset`], if set.
+pub(crate) fn repl_address(address: &str) -> String {
+    match (repl_offset(), address.rsplit_once(':')) {
+        (Some(off), Some((host, port))) => match port.parse::<u16>() {
+            Ok(p) => format!("{host}:{}", p + off),
+            Err(_) => address.to_owned(),
+        },
+        _ => address.to_owned(),
+    }
+}
