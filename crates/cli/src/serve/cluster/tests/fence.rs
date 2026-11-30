@@ -1711,21 +1711,26 @@ fn a_restarted_node_grants_nothing_in_its_start_grace_and_a_majority_still_serve
             status.grace_remaining_ms > 0 && status.grace_remaining_ms <= 1515,
             "{status:?}"
         );
+        // Still inside b's own grace when it serves: on a's and c's grants alone. The grace
+        // is read from the Status that first shows p2 serving, so nothing the test does
+        // after it counts against the grace. Without this, a p2 that served only once the
+        // grace ended would pass (#2306).
+        let mut grace = 0;
         eventually("p2 to serve on b", async || {
-            state(b, "p2").await == LocalPartitionState::Serving
+            let st = client(b)
+                .await
+                .status(StatusRequest::default())
+                .await
+                .unwrap()
+                .into_inner();
+            grace = st.grace_remaining_ms;
+            st.partitions
+                .iter()
+                .any(|lp| lp.id == "p2" && lp.state() == LocalPartitionState::Serving)
         })
         .await;
-        try_put(b, "hank", "1").await.unwrap();
-        // Still inside b's own grace: it serves on a's and c's grants alone. Without this,
-        // a p2 that served only once the grace ended would pass (#2306).
-        let grace = client(b)
-            .await
-            .status(StatusRequest::default())
-            .await
-            .unwrap()
-            .into_inner()
-            .grace_remaining_ms;
         assert!(grace > 0, "p2 served only after b's own grace: {grace}");
+        try_put(b, "hank", "1").await.unwrap();
         eventually("b's grace to end", async || {
             client(b)
                 .await
