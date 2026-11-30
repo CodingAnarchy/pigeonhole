@@ -232,13 +232,11 @@ fn the_writer_adds_a_memory_store_only_once_every_node_keeps_it() {
     let mut listeners = listeners.into_iter();
     let _a = serve(&rt, &nodes[0], listeners.next().unwrap());
     let _b = serve(&rt, &nodes[1], listeners.next().unwrap());
-    let held_c = listeners.next().unwrap();
-    // c's port, closed: nothing answers there.
-    let c_listener = {
-        let addr = held_c.local_addr().unwrap();
-        drop(held_c);
-        addr
-    };
+    // c's port, closed: nothing answers there. Held (bound, not listening) until c starts,
+    // so a parallel test's node can't take it meanwhile: it would answer in c's place, or
+    // fail c's start with AddrInUse (#2306).
+    drop(listeners.next().unwrap());
+    let held_c = HeldPort::take(ports[2]);
     rt.block_on(async {
         let set = async |expected: u64, map: ClusterMap| {
             client(ports[0])
@@ -267,8 +265,7 @@ fn the_writer_adds_a_memory_store_only_once_every_node_keeps_it() {
         assert!(e.message().contains("Finish the upgrade"), "{e:?}");
         assert_eq!(version(ports[0]).await, 1);
         // c is up, on this build: the store goes in.
-        let listener = std::net::TcpListener::bind(c_listener).unwrap();
-        let _c = serve(&rt, &nodes[2], listener);
+        let _c = serve(&rt, &nodes[2], held_c.listen());
         set(1, v2).await.unwrap();
         assert_eq!(version(ports[0]).await, 2);
     });
@@ -725,6 +722,9 @@ fn a_split_memory_write_names_what_applied_and_says_when_a_part_may_have() {
             drop(lb);
             None
         };
+        // The closed port stays held (bound, not listening), so a parallel test's node
+        // can't take it and answer as b (#2306).
+        let _closed = (!silent).then(|| HeldPort::take(ports[1]));
         let mut limits = crate::serve::server_tests::limits();
         limits.request_timeout = std::time::Duration::from_millis(800);
         let start = |dir: &Path, id: &str, local: Option<&str>, listener| {
