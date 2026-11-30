@@ -1620,6 +1620,16 @@ fn a_promotion_gives_up_waiting_at_its_timeout() {
     });
 }
 
+/// The pages the `BEHIND_AFTER_PAGES` seam still lets the replica copy under `dir` read.
+fn behind_pages_left(dir: &Path) -> Option<usize> {
+    crate::serve::service::BEHIND_AFTER_PAGES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(d, _)| d == dir)
+        .map(|(_, left)| *left)
+}
+
 /// Every row of a scan of `r` through node `port`, with the staleness bound, a page at most
 /// `page_bytes`: the rows' keys in order, and each page's `served_seqno`.
 async fn scan_through(port: u16, max_lag_ms: u64, page_bytes: u64) -> (Vec<Vec<u8>>, Vec<u64>) {
@@ -1679,8 +1689,13 @@ fn a_bounded_scan_reads_a_replica_and_goes_on_at_the_owner_if_it_falls_behind() 
             .lock()
             .unwrap()
             .push((dirs[0].clone(), 2));
-        let (keys, _) = scan_through(ports[1], 60_000, 256).await;
+        let (keys, served) = scan_through(ports[1], 60_000, 256).await;
         assert_eq!(keys, want, "every row once, in order");
+        // The source did change: the replica read its two pages (the seam's count ran
+        // out), and the scan had more. Without this, a scan the owner served alone would
+        // pass (#2306).
+        assert_eq!(behind_pages_left(&dirs[0]), Some(0));
+        assert!(served.len() > 2, "{served:?}");
     });
     crate::serve::service::BEHIND_AFTER_PAGES
         .lock()
@@ -1799,6 +1814,9 @@ fn a_scan_never_goes_back_in_time_across_a_source_change() {
             served.windows(2).all(|w| w[0] <= w[1] || w[1] == 0),
             "a page older than one before it: {served:?}"
         );
+        // The source did change: a read its two pages, and the scan had more (#2306).
+        assert_eq!(behind_pages_left(&dirs[0]), Some(0));
+        assert!(served.len() > 2, "{served:?}");
     });
     crate::serve::replica::HOLD_APPLIES
         .lock()
