@@ -198,6 +198,7 @@ No library call, and two wire fields plus a reserved one activated, all in `clus
 - **A DONE or DISCARDED tail with `failover_rejoin`,** while the old node still holds the file the event names (its `from_epoch`, closed, with no tail source open), at most once per failover window:
   - `drop-partition` there first (the node isn't listed, so its checks pass as they stand), then add the node to `replicas` (one step, under D335 too), whose install opens the copy;
   - or `close` first, if the partition is still open there, fenced.
+  - A node holding a copy (`map::holds_copy`: in `replicas`, or in D335's `replicas_leaving`) is left alone: neither re-added nor its file moved.
   - The file the event names is the once-only condition: once it's moved aside, the event names nothing on the node, so an operator who drops the replica later isn't overridden.
   - **The window between the two** (the coordinator's choice of order over a marker field): an add that fails after the drop is owed in the writer's memory and retried. Only a crash or a change of writer in between loses it, and leaves the node out with its old file aside, which the operator adds back as with the flag off. No write is at stake: the tail is DONE or DISCARDED.
 

@@ -1675,3 +1675,55 @@ fn an_old_owner_rejoins_as_a_replica_once_its_tail_is_discarded() {
         .await;
     });
 }
+
+/// D336 PR 4 on D335 PR 3b (the coordinator's ruling): a node in P's `replicas_leaving`
+/// still holds a copy, so rejoin leaves it alone. c's tail is DISCARDED with c listed as
+/// leaving p3 (the writer's second step held). Over two failover windows the writer neither
+/// adds c to the replicas nor moves its old file aside.
+#[test]
+fn a_node_leaving_its_partitions_replicas_is_neither_rejoined_nor_dropped() {
+    let t = tail_rig(&["t0"]);
+    let [a, _, c] = t.ports;
+    t.rt.block_on(async {
+        put_in(a, "t0", "k1", "v1").await;
+    });
+    let e = fail_over_to_b(&t);
+    let hold = &crate::serve::cluster::settle::HOLD_SETTLE;
+    hold.lock().unwrap().push(t.dirs[0].clone());
+    t.rt.block_on(async {
+        discard_tail(a).await;
+        edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+            for p in m.partitions.iter_mut().filter(|p| p.id == "p3") {
+                p.replicas_leaving.push("c".into());
+            }
+        })
+        .await
+        .unwrap();
+        edited(a, &|m: &mut crate::serve::proto::ClusterMap| {
+            m.failover_rejoin = true
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let p3 = map_of(a)
+            .await
+            .partitions
+            .into_iter()
+            .find(|p| p.id == "p3")
+            .unwrap();
+        assert!(!p3.replicas.iter().any(|r| r == "c"), "c re-added: {p3:?}");
+        assert_eq!(p3.replicas_leaving, ["c"], "{p3:?}");
+        assert_eq!(auto_steps(a, "rejoined").await, 0);
+        assert_eq!(auto_steps(a, "dropped").await, 0);
+        // c's old file is still there, at the epoch the event names.
+        assert!(
+            status_of(c)
+                .await
+                .partitions
+                .iter()
+                .any(|lp| lp.id == "p3" && lp.epoch == e.from_epoch),
+            "c's old p3 file moved"
+        );
+    });
+    hold.lock().unwrap().retain(|d| *d != t.dirs[0]);
+}

@@ -238,8 +238,10 @@ impl Node {
                 self.replays.count_auto(&p.id, "closed");
                 Ok(())
             }
-            // Listed already (the operator's own rejoin, mid-way): the copy's open is theirs.
-            _ if p.replicas.contains(n) => Ok(()),
+            // Holding a copy already: listed (the operator's own rejoin, mid-way), or leaving
+            // under D335's two steps, whose copy stays open until the writer's second step
+            // (the coordinator's ruling on #2316). Neither re-added nor its file moved.
+            _ if map::holds_copy(p, n) => Ok(()),
             _ => {
                 self.on_old_node(n, &p.id, OldNodeStep::Drop).await?;
                 self.replays.count_auto(&p.id, "dropped");
@@ -284,7 +286,7 @@ impl Node {
         else {
             return Ok(());
         };
-        if q.replicas.contains(&e.from) {
+        if map::holds_copy(q, &e.from) {
             return Ok(());
         }
         q.replicas.push(e.from.clone());
