@@ -61,6 +61,11 @@ pub(crate) static OLD_BULK_LOAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static OLD_FOLLOW: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// A fault seam (tests): nodes acting as a build before #2330, by cluster directory: a
+/// range move's source reports no `MoveStatus.source_head_seqno`.
+#[cfg(test)]
+pub(crate) static OLD_MOVE_HEAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// A hold seam (tests): owners, by cluster directory, that hold back the acknowledgements
 /// their replicas send (D335 PR 2), as a replica that stopped acknowledging would. While
 /// listed, a stream keeps only its latest; once lifted, that one counts within a tick.
