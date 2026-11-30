@@ -675,20 +675,16 @@ fn share_xid(event: &ReplicatedEvent) -> Option<&[u8]> {
     }
 }
 
-/// Appends a prepared share's inert row, or an abort's delete, to a run's part (D338, ICR
-/// 0149).
+/// The value of a share event's inert row (D338, ICR 0149): a prepared share's encoded
+/// shares, or `None` for an abort's delete.
 #[cold]
 #[inline(never)]
-fn push_share(engine: &Engine, batch: &mut WriteBatch, event: &ReplicatedEvent) -> Result<()> {
+fn share_value(event: &ReplicatedEvent) -> Option<Vec<u8>> {
     match &event.body {
-        Body::Prepared(p) => {
-            let value = pigeonhole_engine::encode_prepared_shares(&p.shares);
-            engine.push_replicated_share(batch, &p.xid, Some(&value))?;
-        }
-        Body::Aborted(a) => engine.push_replicated_share(batch, &a.xid, None)?,
+        Body::Prepared(p) => Some(pigeonhole_engine::encode_prepared_shares(&p.shares)),
+        Body::Aborted(_) => None,
         _ => unreachable!("only a share's events"),
     }
-    Ok(())
 }
 
 /// The replica state `engine`'s cell holds; `None` on a database that isn't a replica.
@@ -1058,8 +1054,13 @@ impl Pigeonhole {
                 // (an xid) is kept apart, and a second change to one share's row starts a new
                 // part.
                 if let Some(xid) = share_xid(event) {
+                    // Counted against the byte cap as a commit's changes are (perf2 on #2337).
+                    let value = share_value(event);
+                    let bytes = xid.len() + value.as_ref().map_or(0, Vec::len) + 32;
                     if let Some(end) = part_end
-                        && (end.xid().is_some() || share_rows.contains(xid))
+                        && (part_bytes + bytes > cap
+                            || end.xid().is_some()
+                            || share_rows.contains(xid))
                     {
                         commit_part(engine, std::mem::take(&mut batch), end, max_ts)?;
                         cells.clear();
@@ -1067,7 +1068,8 @@ impl Pigeonhole {
                         max_ts = 0;
                         part_bytes = 0;
                     }
-                    push_share(engine, &mut batch, event)?;
+                    engine.push_replicated_share(&mut batch, xid, value.as_deref())?;
+                    part_bytes += bytes;
                     share_rows.insert(xid);
                     part_end = Some(event);
                     continue;
@@ -1726,6 +1728,56 @@ mod tests {
         assert_eq!((got.value(), got.timestamp()), (&b"d"[..], 7));
         assert_eq!(replica.replicated_token().unwrap().as_ref(), Some(token));
         drop((r, t, feed));
+        replica.close().unwrap();
+        primary.close().unwrap();
+    }
+
+    /// perf2 on #2337 (ICR 0149): a prepared share's inert row counts against a part's byte
+    /// cap as a commit's changes do. Two shares of about 48 KiB each pass the replica's
+    /// 64 KiB cap together, so the run splits between them: failing its second part leaves
+    /// the replica at the first share's token.
+    #[test]
+    fn prepared_shares_count_against_a_parts_byte_cap() {
+        let vfs = pigeonhole_io::sim::SimVfs::new(23371);
+        let primary = Pigeonhole::open("/p/data.phdb", options(&vfs)).unwrap();
+        let mut feed = primary.feed().open().unwrap();
+        feed.include_prepares().unwrap();
+        // The smallest cap: a quarter of a shard's share of the budget is under 64 KiB.
+        let replica =
+            Pigeonhole::open("/r/data.phdb", options(&vfs).memtable_budget(256 << 10)).unwrap();
+        put(&primary, 0..1);
+        apply(&replica, &ready(&mut feed)).unwrap();
+        let t = primary.table("t").unwrap().open().unwrap();
+        for xid in [&b"x1"[..], b"x2"] {
+            let mut txn = primary.transaction().unwrap();
+            for i in 0..48u32 {
+                txn.put(
+                    &t,
+                    format!("{}{i}", xid[1]).as_bytes(),
+                    "f",
+                    b"q",
+                    &[7u8; 1024],
+                );
+            }
+            txn.prepare(xid, crate::Durability::GroupSync).unwrap();
+        }
+        let run = ready(&mut feed);
+        assert_eq!(run.len(), 2, "{run:?}");
+        assert!(run.iter().all(|e| matches!(e.body, Body::Prepared(_))));
+        let token = run.last().unwrap().token();
+        FAIL_PART.with(|n| n.set(2));
+        let e = replica.apply_replicated(&run, token).unwrap_err();
+        FAIL_PART.with(|n| n.set(0));
+        assert_eq!(e.code(), ErrorCode::Io, "{e}");
+        assert_eq!(
+            replica.replicated_token().unwrap().as_ref(),
+            Some(run[0].token()),
+            "the first share's part committed alone"
+        );
+        for xid in [&b"x1"[..], b"x2"] {
+            primary.decide(xid, false).unwrap();
+        }
+        drop((t, feed));
         replica.close().unwrap();
         primary.close().unwrap();
     }

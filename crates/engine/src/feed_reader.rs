@@ -838,7 +838,8 @@ pub struct FeedReader {
     /// Each external share's participant records read so far, by its id.
     prepare_parts: HashMap<Seqno, PrepareParts>,
     /// Prepared shares queued in read order, taken with
-    /// [`take_prepared`](Self::take_prepared).
+    /// [`take_prepared`](Self::take_prepared) once each is takeable
+    /// ([`prepared_takeable`](Self::prepared_takeable)).
     prepared_out: VecDeque<(Seqno, PreparedEvent)>,
     /// The ids queued or delivered as prepared, with their xid: an abort of one is delivered.
     prepared_ids: HashMap<Seqno, Arc<[u8]>>,
@@ -1566,7 +1567,8 @@ impl FeedReader {
         if !self.prepared_released {
             return None;
         }
-        self.prepared_out.pop_front().map(|(_, ev)| ev)
+        let i = self.first_takeable()?;
+        self.prepared_out.remove(i).map(|(_, ev)| ev)
     }
 
     /// The xid of the share the empty commit last delivered aborts (ICR 0149; only ever with
@@ -1599,12 +1601,40 @@ impl FeedReader {
     /// Whether a released prepared share waits to be taken: `Pending` is returned early.
     #[inline]
     fn prepared_waiting(&self) -> bool {
-        self.prepared_released && !self.prepared_out.is_empty()
+        self.prepared_released && !self.prepared_out.is_empty() && self.first_takeable().is_some()
+    }
+
+    /// The first queued share that may be delivered, in read order. One that may not yet is
+    /// passed over, and holds nothing back: a commit read after it goes out first.
+    #[cold]
+    #[inline(never)]
+    fn first_takeable(&self) -> Option<usize> {
+        self.prepared_out
+            .iter()
+            .position(|(id, ev)| self.prepared_takeable(*id, &ev.xid))
+    }
+
+    /// Whether queued share `id` of `xid` may be delivered (simp724 on #2337, ICR 0149): its
+    /// Decision or abort was read (`id` is no longer in `prepared_ids`), or its coordinator
+    /// has it in doubt. The coordinator records it in doubt only once every share is logged
+    /// at its durability, where it answers the caller. Before that a share read from the
+    /// log may still be lost, as an unsynced share is at a power loss, and its prepare
+    /// fail. The feed's durable frontier says nothing here: no prepare holds it. The
+    /// registry's lock is taken alone, never under a feed lock; the coordinator wakes the
+    /// feed after it records the share (`Feed::note_prepare_logged`), so a reader that
+    /// found it not yet in doubt reads again.
+    fn prepared_takeable(&self, id: Seqno, xid: &[u8]) -> bool {
+        !self.prepared_ids.contains_key(&id)
+            || matches!(
+                self.shared.external.lookup(xid),
+                crate::external_registry::Lookup::InDoubt(e) if e.id == id
+            )
     }
 
     /// Releases the prepared queue just before an emission at `key` (`None`: a caught-up
     /// `Pending`), and prunes the settled ids it passes (simp724): every record below it has
-    /// been read. `true` to hold the emission back: a released share waits to be taken.
+    /// been read. `true` to hold the emission back: a released share waits to be taken (one
+    /// not yet takeable holds nothing back).
     #[cold]
     #[inline(never)]
     fn release_prepared(&mut self, key: Option<Seqno>) -> bool {
@@ -1619,7 +1649,7 @@ impl FeedReader {
                 self.decided_early.clear();
             }
         }
-        !self.prepared_out.is_empty()
+        !self.prepared_out.is_empty() && self.first_takeable().is_some()
     }
 
     /// Delivers the abort at `key` (ICR 0149), if one is there: an empty commit at its seqno,
@@ -2621,7 +2651,7 @@ impl FeedReader {
                 Pending::Single { .. } => None,
             })
             .collect();
-        drop_undecided(
+        let expiry = drop_undecided(
             &mut self.held,
             &mut self.starts,
             &mut self.ahead.bytes,
@@ -2629,7 +2659,28 @@ impl FeedReader {
             &decided,
             checkpoints,
             floors,
-        )
+        );
+        if self.include_prepares && !self.dropped.is_empty() {
+            self.forget_dropped_prepares();
+        }
+        expiry
+    }
+
+    /// Rule C dropped shares of rounds that ended without a Decision (ICR 0149, simp724 on
+    /// #2337): a queued or partly read prepare of one never goes out, since nothing follows
+    /// it. One already delivered keeps its id, as no record of the round is left to read.
+    #[cold]
+    #[inline(never)]
+    fn forget_dropped_prepares(&mut self) {
+        let (dropped, ids) = (&self.dropped, &mut self.prepared_ids);
+        self.prepared_out.retain(|(id, _)| {
+            let keep = !dropped.contains_key(id);
+            if !keep {
+                ids.remove(id);
+            }
+            keep
+        });
+        self.prepare_parts.retain(|id, _| !dropped.contains_key(id));
     }
 
     /// A decided round's shares, taken from those held: whole, or dropped whole by an

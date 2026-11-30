@@ -91,6 +91,10 @@ pub enum HookSite {
     /// result to its shard and before the task ends: where the compaction's caller can run
     /// on while the runtime still holds the task (#1765).
     CompactionReported,
+    /// On the coordinator's shard, once every share of an external transaction (D329) is
+    /// logged and before it is recorded in doubt: where a feed that includes prepares has
+    /// read the shares and must not deliver them yet (ICR 0149, simp724 on #2337).
+    ExternalInstall,
 }
 
 /// A one-shot test callback.

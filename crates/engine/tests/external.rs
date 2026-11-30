@@ -1782,3 +1782,137 @@ fn a_live_share_completed_after_a_higher_commit_was_delivered_is_still_prepared(
     assert_eq!(&*prepared.xid, b"live");
     assert_eq!(prepared.shares.len(), 2, "every participant's share");
 }
+
+/// simp724 on #2337 (ICR 0149): a share read from the log goes out as prepared only once its
+/// coordinator has it in doubt, every share logged at its durability (the feed's frontier
+/// says nothing of a prepare). Held before that, the feed delivers no Prepared, and a later
+/// single on the other shard passes it. Released, the share goes out with no write after
+/// it: the coordinator wakes a waiting async poll once the share is in doubt.
+#[test]
+fn a_share_goes_out_as_prepared_only_once_its_coordinator_has_it_in_doubt() {
+    use pigeonhole_engine::{FeedOptions, FeedSpec, FeedStart, HookSite, Next};
+    use std::future::Future;
+    use std::sync::mpsc;
+    use std::task::{Context, Poll, Waker};
+    let vfs = SimVfs::new(53);
+    let mut o = owned(Arc::clone(&vfs), 2);
+    let mut f = FeedOptions::default();
+    f.retention_bytes = 16 << 20;
+    o.feed = Some(f);
+    let db = Engine::open(Path::new(DB), o).unwrap();
+    let t = db
+        .create_table("t", &[("f".into(), FamilyOptions::default())])
+        .unwrap();
+    let u = db
+        .create_table("u", &[("f".into(), FamilyOptions::default())])
+        .unwrap();
+    let (fam, ufam) = (t.family("f").unwrap().id, u.family("f").unwrap().id);
+    // X's coordinator is `t`'s shard; the single goes to `u`'s, which X's hold doesn't stop.
+    let here = db.shard_of(t.id, b"x").expect("routed");
+    if db.shard_of(u.id, b"x") == Some(here) {
+        finish(
+            db.move_tablet_pending(u.id, b"x", (1 - here) as u16)
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    assert_ne!(db.shard_of(u.id, b"single"), Some(here));
+    let mut feed = db
+        .feed(FeedSpec {
+            tables: vec![t.id, u.id],
+            prefix: Vec::new(),
+            durable: false,
+            start: FeedStart::Now,
+        })
+        .unwrap();
+    feed.include_prepares().unwrap();
+    let (reached, at_install) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    db.on_next(
+        HookSite::ExternalInstall,
+        Box::new(move || {
+            reached.send(()).unwrap();
+            let _ = released.recv();
+        }),
+    );
+    let mut txn = db.begin().unwrap();
+    txn.batch()
+        .put(t.id, fam, b"x", b"q", None, ValueRef::Bytes(b"x"))
+        .unwrap();
+    txn.batch()
+        .put(u.id, ufam, b"x", b"q", None, ValueRef::Bytes(b"x"))
+        .unwrap();
+    let mut prepare = txn.submit_prepare(b"held", Durability::GroupSync).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Every share is logged; the coordinator waits before recording it in doubt.
+    at_install
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the coordinator never reached the install");
+    let mut wb = WriteBatch::new();
+    wb.put(u.id, ufam, b"single", b"q", None, ValueRef::Bytes(b"s"))
+        .unwrap();
+    let info = db.commit(wb, Some(Durability::GroupSync)).unwrap();
+    loop {
+        if std::time::Instant::now() >= deadline {
+            release.send(()).unwrap();
+            panic!("the single waited behind the share not yet in doubt");
+        }
+        let delivered =
+            matches!(feed.try_next().unwrap(), Next::Commit(c) if c.seqno == info.seqno);
+        assert!(feed.take_prepared().is_none(), "not in doubt yet");
+        if delivered {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    for _ in 0..50 {
+        let _ = feed.try_next().unwrap();
+        assert!(!feed.has_prepared(), "not in doubt yet");
+        assert!(feed.take_prepared().is_none(), "not in doubt yet");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // Released while an async poll waits: no write after it, so the coordinator's wake once
+    // the share is in doubt alone wakes the task (a wake before the install would find it
+    // not yet in doubt, and none would follow; a blocking `wait`'s backstop would hide it).
+    struct Flag(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let flag = Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    assert!(
+        feed.poll_next(&mut Context::from_waker(&waker))
+            .is_pending(),
+        "nothing to deliver before the share is in doubt"
+    );
+    release.send(()).unwrap();
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the prepare never answered"
+        );
+        if let Poll::Ready(r) = std::pin::Pin::new(&mut prepare).poll(&mut cx) {
+            r.unwrap();
+            break;
+        }
+        std::thread::yield_now();
+    }
+    while !flag.0.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the feed was never woken for the share in doubt"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(matches!(
+        feed.poll_next(&mut Context::from_waker(&waker)),
+        Poll::Ready(Ok(Next::Pending))
+    ));
+    let prepared = feed.take_prepared().expect("X delivered as prepared");
+    assert_eq!(&*prepared.xid, b"held");
+    assert_eq!(prepared.shares.len(), 2, "every participant's share");
+    db.decide(b"held", false).unwrap().expect("in doubt");
+}
