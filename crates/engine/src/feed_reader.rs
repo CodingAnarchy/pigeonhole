@@ -1560,6 +1560,14 @@ impl FeedReader {
         self.prepared_waiting()
     }
 
+    /// External shares with some participant records read and not all (test hook, ICR 0149):
+    /// none once a resumed feed has delivered past them.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn prepare_parts_pending(&self) -> usize {
+        self.prepare_parts.len()
+    }
+
     /// Whether a released prepared share waits to be taken: `Pending` is returned early.
     #[inline]
     fn prepared_waiting(&self) -> bool {
@@ -1577,6 +1585,9 @@ impl FeedReader {
             Some(k) => {
                 self.settled = self.settled.split_off(&k);
                 self.decided_early = self.decided_early.split_off(&k);
+                // Every record below `k` is read: a share below it still missing records is a
+                // fragment of one decided before the re-read's start (simp724 on #2337).
+                self.prepare_parts.retain(|&id, _| id >= k);
             }
             None => {
                 self.settled.clear();

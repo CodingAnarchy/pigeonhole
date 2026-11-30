@@ -257,6 +257,8 @@ fn a_share_decided_before_a_token_is_not_delivered_from_it() {
         [b"y5".to_vec()],
         "the x5 shares were decided before the token"
     );
+    // Nothing of the x5 shares is left behind half read (simp724 on #2337).
+    assert_eq!(resumed.prepare_parts_pending(), 0);
 }
 
 /// `include_prepares` is refused once the feed has delivered anything: a share already held

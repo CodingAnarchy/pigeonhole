@@ -974,6 +974,14 @@ impl Feed {
         Ok(())
     }
 
+    /// External shares with some participant records read and not all (test hook, ICR
+    /// 0149).
+    #[cfg(all(feature = "__unstable-replicated-prepares", feature = "__engine-hooks"))]
+    #[doc(hidden)]
+    pub fn prepare_parts_pending(&self) -> usize {
+        self.reader.prepare_parts_pending()
+    }
+
     /// A prepared share the reader holds back its next commit for (ICR 0149), delivered into
     /// `self.out` as an event (true), or passed over by a commits-only call. One flag for a
     /// feed without prepares.

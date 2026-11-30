@@ -555,6 +555,10 @@ pub(crate) struct Inner {
     /// durable): applies and decides are refused until it ends. Loaded at open from the row,
     /// as a writable open finishes the promote (ICR 0149).
     promoting: AtomicBool,
+    /// D338 (perf2's should-fix on #2337): every apply holds it read from its `promoting`
+    /// check through its commit, and a promote's conversion holds it write to set the flag,
+    /// so no apply that passed the check commits after the conversion read the rows.
+    promote_gate: std::sync::RwLock<()>,
     options: EngineOptions,
     path: PathBuf,
     runtime: Mutex<Option<Runtime<ShardState>>>,
@@ -1057,6 +1061,9 @@ impl Engine {
         }
         let (engine, shards) =
             Self::open_writer(path, options, Mode::ApplicationOwned, None).map_err(|(e, _)| e)?;
+        // D338 (perf2's should-fix on #2337): a mid-promote file's flag is set here too, so no
+        // decide runs before the caller's `promote` finishes it.
+        engine.finish_promote();
         let workers = std::mem::take(
             &mut *engine
                 .inner
@@ -2198,6 +2205,7 @@ impl Engine {
             ),
             promoted: Arc::new(AtomicBool::new(false)),
             promoting: AtomicBool::new(false),
+            promote_gate: std::sync::RwLock::new(()),
             options,
             path: path.to_path_buf(),
             runtime: Mutex::new(None),
@@ -2361,6 +2369,7 @@ impl Engine {
             replica: AtomicBool::new(false),
             promoted: Arc::new(AtomicBool::new(false)),
             promoting: AtomicBool::new(false),
+            promote_gate: std::sync::RwLock::new(()),
             options,
             path: path.to_path_buf(),
             runtime: Mutex::new(None),
@@ -2524,6 +2533,8 @@ impl Engine {
                 "only a replica applies its primary's range drop".to_owned(),
             ));
         }
+        let _gate = self.inner.apply_gate();
+        self.inner.refuse_promoting_apply()?;
         self.inner.drop_range(table, start, end)
     }
 
@@ -2537,6 +2548,8 @@ impl Engine {
     /// missing, an id is reserved, or the edits mix a drop with anything else (a primary's
     /// catalog change is one create, one family added, or one drop).
     pub fn apply_catalog(&self, edits: &[pigeonhole_format::manifest::Edit]) -> Result<()> {
+        let _gate = self.inner.apply_gate();
+        self.inner.refuse_promoting_apply()?;
         self.inner.apply_catalog(edits)
     }
 
@@ -2576,6 +2589,7 @@ impl Engine {
                 "a replicated run is a non-empty batch of logged mutations".to_owned(),
             ));
         }
+        let _gate = self.inner.apply_gate();
         self.push_replication_state(&mut batch, state)?;
         // D338: a spanning share's decided apply deletes its inert prepared row in the same
         // commit (simp724's must: a promote never revives an applied share). A replica that
@@ -2600,7 +2614,8 @@ impl Engine {
         shares: Option<&[u8]>,
         state: &[u8],
     ) -> Result<CommitInfo> {
-        self.inner.refuse_promoting()?;
+        let _gate = self.inner.apply_gate();
+        self.inner.refuse_promoting_apply()?;
         let mut batch = WriteBatch::new();
         push_prepared_row(&mut batch, xid, shares)?;
         self.push_replication_state(&mut batch, state)?;
@@ -2707,6 +2722,7 @@ impl Engine {
     /// Commits only the replica's state cell (D315 PR 3): after an applied catalog change,
     /// whose own commit is the manifest's.
     pub fn store_replication_state(&self, state: &[u8]) -> Result<CommitInfo> {
+        let _gate = self.inner.apply_gate();
         let mut batch = WriteBatch::new();
         self.push_replication_state(&mut batch, state)?;
         self.commit(batch, Some(Durability::GroupSync))
@@ -2761,7 +2777,17 @@ impl Engine {
         if self.inner.catalog().table(REPLICA_TABLE).is_none() {
             return Ok(());
         }
-        if !self.inner.promoting.swap(true, Ordering::AcqRel) {
+        // Every apply that passed its check has committed once the gate is ours, and none
+        // after it passes (perf2's should-fix on #2337).
+        let first = {
+            let _gate = self
+                .inner
+                .promote_gate
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            !self.inner.promoting.swap(true, Ordering::AcqRel)
+        };
+        if first {
             let marked = self
                 .get_latest(
                     REPLICA_TABLE,
@@ -2941,12 +2967,23 @@ impl Engine {
         // stamped after the promote sorts above them (perf2).
         self.inner.shared.clock.seed_ts(max_ts);
         let snapshot = self.inner.snapshot()?;
-        self.inner.prepare_external(
-            crate::write::WriteBatch::from_logged(builder),
-            Durability::Sync,
-            Some(crate::write::Validate::new(snapshot, reads)),
-            xid,
-        )
+        self.inner
+            .prepare_external(
+                crate::write::WriteBatch::from_logged(builder),
+                Durability::Sync,
+                Some(crate::write::Validate::new(snapshot, reads)),
+                xid,
+            )
+            .map_err(|e| match e {
+                // The replica's own in-doubt limits (perf2's should-consider on #2337): its
+                // primary held these shares under its, so they fit there, not here.
+                Error::Busy => Error::InvalidArgument(
+                    "converting a replicated prepare hit this database's in-doubt limits: \
+                     raise them (in_doubt_limits) to at least its primary's and promote again"
+                        .to_owned(),
+                ),
+                e => e,
+            })
     }
 
     /// The digest of this database's catalog (#1853 part C2): its table ids, but a replica's
@@ -2984,7 +3021,7 @@ impl Engine {
     fn push_replication_state(&self, batch: &mut WriteBatch, state: &[u8]) -> Result<()> {
         self.inner.refuse_promoted()?;
         // D338: once a promote has started converting, no apply.
-        self.inner.refuse_promoting()?;
+        self.inner.refuse_promoting_apply()?;
         if self
             .inner
             .catalog()
@@ -6042,12 +6079,33 @@ impl Inner {
     }
 
     /// `ReadOnly` once promoted (simp724's P1 on #1436).
-    /// `Busy` while a promote converts the replica's inert prepares (D338).
+    /// `Busy` while a promote converts the replica's inert prepares (D338): a decide, which
+    /// its caller (the resolver) retries once the promote has finished.
     fn refuse_promoting(&self) -> Result<()> {
         if self.promoting.load(Ordering::Acquire) {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+
+    /// An apply while a promote converts the replica's inert prepares (D338): refused for
+    /// good, naming what finishes it (perf2's should-consider on #2337).
+    fn refuse_promoting_apply(&self) -> Result<()> {
+        if self.promoting.load(Ordering::Acquire) {
+            return Err(Error::InvalidArgument(
+                "a promote is converting this replica's prepares: no apply now; call promote to \
+                 finish it"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The gate an apply holds from its `promoting` check through its commit (D338).
+    fn apply_gate(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.promote_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn refuse_promoted(&self) -> Result<()> {
