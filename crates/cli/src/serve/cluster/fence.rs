@@ -1514,7 +1514,9 @@ impl Node {
 
 /// A fault seam (tests): a node in a listed cluster directory sends its releases to no
 /// peer (its own grants still drop them), as if every one were lost: a planned move's new
-/// node then waits out the old node's grants.
+/// node then waits until each peer's grant to the old node ends without one. That is the
+/// old node's next lease round while it runs (the round no longer asks for the part, and a
+/// grant holds only what its last round asked for), and the grant's expiry otherwise.
 #[cfg(test)]
 pub(crate) static DROP_RELEASES: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
