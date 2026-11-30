@@ -497,6 +497,18 @@ pub(super) fn open_partitions(
         memories,
     } = budget;
     for (i, ((id, epoch), share)) in mine.iter().zip(shares).enumerate() {
+        // SCRATCH, NOT FOR MERGE: the 3b ceiling, a replica copy on n shards.
+        let scratch_share;
+        let share = match crate::serve::scratch_tmr::copy_shards() {
+            Some(n) if replica => {
+                scratch_share = super::super::placement::Share {
+                    shards: n,
+                    ..*share
+                };
+                &scratch_share
+            }
+            _ => share,
+        };
         let planned = memories.map(|m| m[i]);
         let open = |memory: Option<super::super::placement::Memory>, set: &[usize]| {
             let mut o = options(*share, memory);

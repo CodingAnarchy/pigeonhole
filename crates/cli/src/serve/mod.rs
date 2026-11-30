@@ -48,6 +48,7 @@ mod placement;
 mod ranges;
 mod replica;
 mod router;
+pub(crate) mod scratch_tmr;
 mod service;
 mod sessions;
 mod texts;

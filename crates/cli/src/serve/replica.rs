@@ -373,12 +373,17 @@ fn pump(
         let mut events = Vec::new();
         let mut bytes = 0;
         let mut caught_up = false;
+        let (mut lo, mut hi) = (u64::MAX, 0);
         if feed.next_event(QUIET).map_err(engine)?.is_some() {
             loop {
-                let event = feed
-                    .replicated()
-                    .ok_or_else(|| ApiError::internal("a delivered event has no replicated form"))?
-                    .encode();
+                let replicated = feed.replicated().ok_or_else(|| {
+                    ApiError::internal("a delivered event has no replicated form")
+                })?;
+                let s = replicated.primary_seqno();
+                crate::serve::scratch_tmr::range("O2read", s, s);
+                lo = lo.min(s);
+                hi = hi.max(s);
+                let event = replicated.encode();
                 bytes += event.len();
                 events.push(event.into());
                 if events.len() >= FOLLOW_EVENTS || bytes >= FOLLOW_BYTES {
@@ -405,6 +410,7 @@ fn pump(
             // The replica went away.
             return Ok(());
         }
+        crate::serve::scratch_tmr::range("O3sent", lo, hi);
     }
 }
 
@@ -1627,11 +1633,14 @@ impl Replica {
                 s.heard(batch.primary_seqno, at);
             }
             let quiet = batch.events.is_empty();
+            let received_ns = crate::serve::scratch_tmr::now_ns();
             for bytes in &batch.events {
                 let event = match ReplicatedEvent::decode(bytes) {
                     Ok(e) => e,
                     Err(e) => return Halt::Failed(format!("a replicated event: {e}")),
                 };
+                let s = event.primary_seqno();
+                crate::serve::scratch_tmr::range_at("C1recv", s, s, received_ns);
                 if event.is_catalog() {
                     // D315: a catalog change applies on its own, between runs.
                     if let Err(halt) = self.apply_run(&db, &mut run).await {
@@ -1917,6 +1926,11 @@ impl Replica {
             return Ok(());
         }
         let applied = last.primary_seqno();
+        let first_seqno = run
+            .events
+            .first()
+            .map_or(applied, ReplicatedEvent::primary_seqno);
+        crate::serve::scratch_tmr::range("C2apply", first_seqno, applied);
         let events = std::mem::take(&mut run.events);
         run.bytes = 0;
         run.since = None;
@@ -1940,6 +1954,7 @@ impl Replica {
                 .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
         };
         applied_run.map_err(|e| applying("applying a run", &e))?;
+        crate::serve::scratch_tmr::range("C3applied", first_seqno, applied);
         self.set_applied(applied);
         #[cfg(test)]
         self.watched(|w| {
@@ -2265,6 +2280,8 @@ impl Acker {
         }
         match self.tx.try_send(Self::message(p)) {
             Ok(()) => {
+                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                crate::serve::scratch_tmr::through("C4acknote", &LAST, p.seqno);
                 self.sent = Some(p);
                 self.pending = None;
             }
@@ -2277,6 +2294,8 @@ impl Acker {
     /// Sends the pending acknowledgement into `permit`'s room.
     fn send(&mut self, permit: mpsc::OwnedPermit<proto::FollowMessage>) {
         if let Some(p) = self.pending.take() {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            crate::serve::scratch_tmr::through("C4acklate", &LAST, p.seqno);
             permit.send(Self::message(p));
             self.sent = Some(p);
         }
@@ -2290,7 +2309,16 @@ impl Stream for AckStream {
     type Item = proto::FollowMessage;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        let polled = self.0.poll_recv(cx);
+        if let Poll::Ready(Some(proto::FollowMessage {
+            kind: Some(proto::follow_message::Kind::Ack(a)),
+        })) = &polled
+            && let Some(p) = &a.position
+        {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            crate::serve::scratch_tmr::through("C5ackh2", &LAST, p.seqno);
+        }
+        polled
     }
 }
 
