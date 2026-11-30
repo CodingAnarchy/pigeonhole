@@ -390,9 +390,11 @@ pub(crate) async fn promote(
 
 /// D335 PR 3a (design §8): whether promoting `p`'s copy on `to` (its id and URL) keeps every
 /// write `p`'s owner acknowledged, or why not, which refuses it unless `allow_loss`.
-/// - **An owner the operator fenced** answers its acked position, and its fence stops new
-///   acknowledgements: the copy is waited for (`timeout`, else [`ACK_WAIT`]) until it
-///   applied through it. Its in-doubt shares refuse it: until D335 PR 4 replicas don't hold
+/// - **An owner the operator fenced** answers its feed head, which its fence keeps from
+///   moving: the copy is waited for (`timeout`, else [`ACK_WAIT`]) until it applied through
+///   it. Not its acked position (#2333): that's the frontier of the streams attached now,
+///   which falls when the replica that acknowledged the newest writes detaches, so a copy
+///   behind it would pass as COVERED. Its in-doubt shares refuse it: until D335 PR 4 replicas don't hold
 ///   prepares, so the promote would drop them (simp724's S3). So does a fallback it
 ///   answered writes in without their acks.
 /// - **Otherwise** (the owner unreachable, closed, or fenced for its lease: what it
@@ -476,9 +478,18 @@ async fn covered(
                 Some(from),
             );
         }
-        let Some(target) = lp.acked_position.as_ref().map(Pos::from) else {
-            // No replica ever acknowledged: with `replica_acks`, no write was answered.
-            return ok(Coverage::Covered);
+        // #2333: everything the fenced owner holds, every acknowledged write among it. An
+        // owner on a build before it reports none, and nothing here can tell what it
+        // acknowledged: refused, never COVERED.
+        let Some(target) = lp.feed_head.as_ref().map(Pos::from) else {
+            return refuse(
+                format!(
+                    "node {:?} doesn't report {}'s feed head (a build before 1.4.0), so what \
+                     it acknowledged can't be checked: upgrade it first",
+                    p.node, p.id
+                ),
+                None,
+            );
         };
         let wait = timeout.unwrap_or(ACK_WAIT);
         let since = tokio::time::Instant::now();
@@ -496,7 +507,7 @@ async fn covered(
                 return refuse(
                     format!(
                         "node {to:?}'s copy of {} applied through {} in {wait:?}, short of {}, \
-                         which its owner acknowledged",
+                         its fenced owner's feed head, which holds every write it acknowledged",
                         p.id,
                         failover::shown(at),
                         failover::shown(target)
