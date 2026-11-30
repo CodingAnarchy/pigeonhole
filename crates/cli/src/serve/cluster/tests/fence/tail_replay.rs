@@ -1762,3 +1762,57 @@ fn a_node_leaving_its_partitions_replicas_is_neither_rejoined_nor_dropped() {
     });
     hold.lock().unwrap().retain(|d| *d != t.dirs[0]);
 }
+
+/// #2335 (D336 §9, cli692's Amendment 2): `drop-partition p3` on the old node is refused
+/// while its tail is PENDING, between replays as well as during one, and names the way out.
+/// Once the tail settles, DONE by a replay or DISCARDED, the same drop goes through.
+#[test]
+fn drop_partition_on_the_old_owner_waits_for_its_tail_to_settle() {
+    for discard in [false, true] {
+        let t = tail_rig(&["t0"]);
+        let (a, c) = (t.ports[0], t.ports[2]);
+        t.rt.block_on(async {
+            put_in(a, "t0", "k1", "v1").await;
+        });
+        fail_over_to_b(&t);
+        t.rt.block_on(async {
+            let drop = async || {
+                client(c)
+                    .await
+                    .drop_partition(crate::serve::proto::PartitionRequest {
+                        partition: "p3".into(),
+                        ..Default::default()
+                    })
+                    .await
+            };
+            let e = drop().await.unwrap_err();
+            assert_eq!(e.code(), tonic::Code::FailedPrecondition, "{e:?}");
+            assert!(
+                e.message().contains("PENDING") && e.message().contains("replay-tail p3"),
+                "{e:?}"
+            );
+            assert!(
+                c_file_kept(&t.dirs[2]),
+                "the refused drop left c's file in place"
+            );
+            if discard {
+                discard_tail(a).await;
+            } else {
+                replay_until_done(a).await;
+            }
+            // c takes the settled map, and gives back a replay's source, before it drops.
+            eventually_within(
+                Duration::from_secs(30),
+                "c to drop p3's old file once its tail settled",
+                async || drop().await.is_ok(),
+            )
+            .await;
+            assert!(!c_file_kept(&t.dirs[2]), "c's file moved aside");
+        });
+    }
+}
+
+/// Whether c's old file of p3 is still in place.
+fn c_file_kept(dir: &std::path::Path) -> bool {
+    dir.join("p3.phdb").exists()
+}
