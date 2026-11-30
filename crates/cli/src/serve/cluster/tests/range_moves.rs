@@ -2048,7 +2048,7 @@ fn a_move_finishes_while_its_source_takes_writes_only_outside_the_range() {
 /// The hand-over doesn't wait out `--feed-quiet` (10 s here): with S writing only outside
 /// the range, the fence's seqno counts S's other commits, and the range takes no writes once
 /// fenced, so T passes it only on a position. The source sends that position at its next map
-/// tick once the fence's seqno is recorded, so HANDING_OVER takes well under 2 s. Before,
+/// tick once the fence's seqno is recorded, so HANDING_OVER takes well under 2 s (the test allows 5). Before,
 /// it waited for the next `Progress`, up to `--feed-quiet` (1.3.0 to 1.3.2 too).
 #[test]
 fn a_hand_over_doesnt_wait_out_the_feeds_quiet_interval_on_a_source_busy_outside_the_range() {
@@ -2082,7 +2082,9 @@ fn a_hand_over_doesnt_wait_out_the_feeds_quiet_interval_on_a_source_busy_outside
         writer.await.unwrap();
         let fenced = fenced.expect("the poll saw HANDING_OVER");
         let took = handed.unwrap() - fenced;
-        assert!(took < Duration::from_secs(2), "HANDING_OVER took {took:?}");
+        // Well under 2 s; 5 s leaves room on a loaded runner and still fails a wait of
+        // `--feed-quiet` (10 s here) (cli692 on #2331).
+        assert!(took < Duration::from_secs(5), "HANDING_OVER took {took:?}");
     });
 }
 
