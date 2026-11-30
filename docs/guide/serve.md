@@ -1272,7 +1272,7 @@ Any node still takes any call, before, during and after.
 
 **Seeing it:** `phdb cluster status` shows each owner's `replay`: its mark, the source's end, applied, skipped and refused counts, the last 32 commits named with their reasons, and `last_error`. `/metrics` has `pigeonhole_cluster_tail_replay_commits_total{partition,outcome}` (`applied`, `skipped`, `refused`), counted on the owner since its start.
 - **`/metrics`:** `pigeonhole_cluster_failovers_total{partition}`, `pigeonhole_cluster_writer_term`, and `pigeonhole_cluster_old_owner_tails{partition,state}` (each partition's tails by state, `pending` or `discarded`). Every node shows the same values, since they come from the map.
-- **The writer's log** has a line for each failover and election.
+- **The writer's log** has a line for each failover and election. It also has a line when a down partition can't fail over, giving the reason `failover_blocked` shows, another when that reason changes kind, and one when the partition is no longer blocked. A reason whose numbers move each round (how stale a copy is) isn't logged again.
 
 #### Two cases that settle themselves
 - **A node that lost an election.** A candidate can pass its pre-vote and then lose the vote itself, for example when it's cut off between the two. It has recorded its own vote, so it refuses every map of the lower term the cluster is still on.
