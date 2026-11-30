@@ -674,6 +674,8 @@ fn abort_reason(
 /// Runs move `id` from the phase its record is at to its end.
 async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(), Failure> {
     let mut fenced_since: Option<tokio::time::Instant> = None;
+    // #2340: the writer's last refusal of the hand-over, while S's fallback held it.
+    let mut writer_refused: Option<String> = None;
     let mut catch_up = CatchUp::default();
     let mut wait = Waiting::new(
         format!("moving the range (move {id})"),
@@ -747,10 +749,12 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                     old_source || lag.is_some_and(|l| l <= Duration::from_millis(CATCH_UP_LAG_MS));
                 // S not listed is not ready, never "no shares in doubt" (cli692's S4).
                 let clear = s_lp.as_ref().is_some_and(|lp| lp.in_doubt == 0);
-                // #2340: not while S is in its ASYNC fallback. The hand-over raises S's epoch,
-                // which would start clear, and a later failover of S would claim covered
-                // what S acknowledged without replica acks. Unfenced meanwhile; the writer
-                // refuses the hand-over anyway.
+                // #2340: not while S is in its ASYNC fallback. The hand-over raises S's epoch.
+                // S's fallback carries over in process, but an S that reopens before its first
+                // round at the new epoch starts it clear, and a later failover of S would
+                // claim covered what S acknowledged without replica acks
+                // (`check_no_fallback_lost`). Unfenced meanwhile; the writer refuses the
+                // hand-over anyway.
                 if let Some(from) = degraded(&m, &r.from, s_lp.as_ref()) {
                     wait.tick(&fallback_wait(&r.from, from)).await?;
                     continue;
@@ -813,22 +817,49 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                 // under the bound below, rather than have the writer refuse the hand-over.
                 let fell_back = degraded(&m, &r.from, s_lp.as_ref());
                 if applied >= r.final_seqno && fell_back.is_none() {
-                    hand_over(args, id).await?;
-                    continue;
+                    match hand_over(args, id).await {
+                        Ok(()) => continue,
+                        // The writer can't tell S clear (no majority of the nodes answers it
+                        // so, say just after an epoch raise or with nodes down), or saw a
+                        // fallback S's line didn't show yet: wait under the bound below, as
+                        // for S's own line, rather than end fenced (cli692's N2 on #2350).
+                        Err(f) if f.message().contains("#2340") => {
+                            writer_refused = Some(f.message().to_owned());
+                        }
+                        Err(f) => return Err(f),
+                    }
                 }
                 // #2160: the whole phase is bounded, not the drain alone, so a target that
                 // can't apply through the fence's seqno doesn't keep the range's writes refused.
                 if since.elapsed() >= HANDING_OVER_BOUND {
                     abort_record(args, &r, timeout).await?;
+                    let what = match (&fell_back, &writer_refused) {
+                        _ if applied < r.final_seqno => format!(
+                            "its target {} didn't apply through the fence's seqno {} (it applied \
+                             through {applied})",
+                            r.to, r.final_seqno
+                        ),
+                        (Some(from), _) => format!(
+                            "its source {} stayed in its ASYNC fallback (from position {})",
+                            r.from,
+                            super::failover::shown(*from)
+                        ),
+                        (None, Some(why)) => format!("the writer refused its hand-over ({why})"),
+                        (None, None) => format!("its source {} didn't hand over", r.from),
+                    };
                     return Err(Failure::usage(&format!(
-                        "move {id} aborted: its target {} didn't apply through the fence's seqno \
-                         {} within {:?} (it applied through {applied}). The range takes writes \
-                         again on {}; run the move again to retry",
-                        r.to, r.final_seqno, HANDING_OVER_BOUND, r.from
+                        "move {id} aborted: {what} within {:?}. The range takes writes again on \
+                         {}; run the move again to retry",
+                        HANDING_OVER_BOUND, r.from
                     )));
                 }
                 if let Some(from) = fell_back.filter(|_| applied >= r.final_seqno) {
                     wait.tick(&fallback_wait(&r.from, from)).await?;
+                    continue;
+                }
+                if let Some(why) = writer_refused.as_ref().filter(|_| applied >= r.final_seqno) {
+                    wait.tick(&format!("the writer refuses the hand-over: {why}"))
+                        .await?;
                     continue;
                 }
                 wait.tick(&format!(

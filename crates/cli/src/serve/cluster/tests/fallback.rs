@@ -563,7 +563,7 @@ async fn out_of_fallback(dirs: &[PathBuf; 3], ports: &[u16]) {
 }
 
 /// #2340 (D335 PR 2b): a whole-partition move of a partition in its ASYNC fallback waits,
-/// the partition serving meanwhile, since the move's new epoch would start clear and a
+/// the partition serving meanwhile, since the move's new epoch, on a new node, would start clear and a
 /// later failover would claim covered what it acknowledged without replica acks. Past its
 /// `--timeout` it says why and leaves p3 serving on c; once p3 is clear, it moves.
 #[test]

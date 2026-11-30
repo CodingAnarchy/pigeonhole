@@ -264,10 +264,17 @@ impl super::Node {
     /// #2340 (D335 PR 2b): a map that raises an owner partition's epoch within its history
     /// (a whole-partition move, a relocate by copy, a range move's hand-over raising its
     /// source's) while the partition is in its `ASYNC` fallback is refused. Each grantor
-    /// keeps the fallback's record per epoch, and the first grant at the new epoch records
-    /// CLEAR, so the new epoch would start clear and a later failover would claim COVERED
-    /// for writes acknowledged without replica acks. A failover or promote starts a new
-    /// history, and a forced map never gets here.
+    /// keeps the fallback's record per epoch, and records CLEAR at a first grant whose round
+    /// carries no `degraded_from`, so the new epoch could start clear and a later failover
+    /// would claim COVERED for writes acknowledged without replica acks:
+    /// - a move or relocate opens the partition afresh on its new node, whose first round at
+    ///   the new epoch carries none;
+    /// - a range hand-over keeps the source open, and its fallback, which every round
+    ///   carries, so its first grant at the new epoch records FLAGGED. But a source that
+    ///   reopens before that round resumes only a fallback recorded at its new epoch
+    ///   (`Records::flagged`), finds none, and starts clear (cli692 on #2350).
+    ///
+    /// A failover or promote starts a new history, and a forced map never gets here.
     ///
     /// The fallback is read as a failover reads it ([`super::failover::coverage`]), from
     /// every node's records: a majority must answer clear and none flagged. That holds for
@@ -318,7 +325,7 @@ impl super::Node {
             return Err(crate::serve::errors::ApiError::failed_precondition(
                 format!(
                     "partition {:?} {why} (D335, #2340). A change that raises its epoch (a move, a \
-                 relocate by copy, a range move's hand-over) would start the new epoch clear, \
+                 relocate by copy, a range move's hand-over) could start the new epoch clear, \
                  and a later failover would claim no acknowledged write lost. Wait until it's \
                  clear: bring its replicas back, with the partition open and leased on node \
                  {:?}, until phdb cluster status shows no degraded_from. Or force the map \

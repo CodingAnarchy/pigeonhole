@@ -689,7 +689,7 @@ pub(super) async fn run_as(
     let closed_at = Instant::now();
     if lp.state() != LocalPartitionState::Closed {
         // #2340 (D335 PR 2b): not while P is in its ASYNC fallback. The move raises P's
-        // epoch, which would start clear, and a later failover would claim covered what P
+        // epoch, and P opens afresh on NEW, so the new epoch would start clear, and a later failover would claim covered what P
         // acknowledged without replica acks. It waits, P serving meanwhile, before the fence,
         // and again if the fallback began before the fence took: a fence this move set is
         // lifted for that wait, as a closed P could never clear. The writer refuses the
@@ -764,17 +764,37 @@ pub(super) async fn run_as(
         advance(args, partition, id, Some(MovePhase::HandingOver)).await?;
     }
     stop_after(args, Step::Stamped)?;
-    // 4. The map, marked as copied: the record's HANDED_OVER, its commit point.
-    let set = relocate_as(
-        args,
-        partition,
-        to,
-        false,
-        CopyCheck::Checked(files.clone()),
-        None,
-        record.as_deref(),
-    )
-    .await?;
+    // 4. The map, marked as copied: the record's HANDED_OVER, its commit point. #2340: a
+    // writer that can't tell P clear of its fallback (no majority of the nodes answers it
+    // so, say with nodes down) refuses it: wait for that under --timeout rather than fail
+    // with P closed (cli692's N2 on #2350). A fallback it saw is final here, P being closed.
+    let mut unknown = Waiting::new(
+        format!("moving partition {partition}"),
+        timeout,
+        format!(
+            "The map still gives {partition} to {:?}: run the move again, or phdb cluster \
+             unfence {partition} on {:?} serves it there again",
+            old.id, old.id
+        ),
+    );
+    let set = loop {
+        match relocate_as(
+            args,
+            partition,
+            to,
+            false,
+            CopyCheck::Checked(files.clone()),
+            None,
+            record.as_deref(),
+        )
+        .await
+        {
+            Err(f) if f.message().contains("may be in its ASYNC fallback") => {
+                unknown.tick(f.message()).await?;
+            }
+            r => break r?,
+        }
+    };
     let map_at = Instant::now();
     // The map on a majority of its nodes before NEW is waited for (the coordinator's call
     // on #1760's Q4): from then no round can confirm OLD again on an older map, so an

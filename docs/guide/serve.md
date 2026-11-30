@@ -1171,7 +1171,7 @@ Any node still takes any call, before, during and after.
     - **Ending it:** once k replicas keep up again and hold every write answered without them, the owner records the end the same way. Writes in between wait for their acknowledgements as usual.
     - **After a restart:** an owner that restarts in the fallback resumes it, and ends it only once its replicas hold every write it had.
     - **The records:** each node keeps them in `DIR/cluster-degraded.json`. Don't delete it: a node whose file doesn't parse refuses to start.
-    - **Moves wait for it** (1.4.0, #2340). A move would raise the partition's epoch, and its new epoch would start with no record of the fallback, so a later failover could claim nothing was lost.
+    - **Moves wait for it** (1.4.0, #2340). A move would raise the partition's epoch, and its new epoch could start with no record of the fallback, so a later failover could claim nothing was lost.
       - `phdb cluster move`, and `move-range`, `split` or `merge` out of the partition, wait while it's in the fallback. The partition serves meanwhile: a `move-range` or `split` waits at CATCHING_UP, unfenced.
       - Each says why, and stops at its `--timeout`. Run it again once the fallback has ended.
       - The map's writer refuses such a change from any command, a `relocate --copy` included, naming the partition.
