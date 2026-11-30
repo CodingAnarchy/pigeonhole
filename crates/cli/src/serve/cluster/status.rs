@@ -318,6 +318,8 @@ impl Node {
                         .and_then(|m| m.partitions.iter().find(|p| p.id == id))
                         .filter(|p| p.node == self.id)
                     {
+                        // #2333: what a planned promote's copy must reach.
+                        lp.feed_head = Some(crate::serve::acks::feed_head(&part.db).into());
                         let (acked, healthy) = part.acks.status(&p.replicas);
                         lp.acked_position = acked.map(Into::into);
                         lp.healthy_replicas = healthy;

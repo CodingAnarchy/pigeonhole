@@ -8236,6 +8236,12 @@ pub struct LocalPartition {
     /// before it.
     #[prost(uint64, tag = "43")]
     pub acks_settled_version: u64,
+    /// D335 (#2333), on the partition's owner: the head of its replicated feed, the position
+    /// of the last event it holds. Fenced, an owner takes no writes, so it can't fall: a planned
+    /// promote waits for the target's copy to reach it (`acked_position` falls when the
+    /// replica that acknowledged the newest writes detaches). Absent on a build before it.
+    #[prost(message, optional, tag = "44")]
+    pub feed_head: ::core::option::Option<Position>,
 }
 /// D336 PR 3: an owner's replay of an old owner's tail, as it stands.
 #[derive(Clone, PartialEq, ::prost::Message)]

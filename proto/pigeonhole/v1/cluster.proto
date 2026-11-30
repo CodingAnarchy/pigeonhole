@@ -1074,6 +1074,11 @@ message LocalPartition {
   // new replicas acknowledged every write answered before. 0 at `replica_acks` 0 on a build
   // before it.
   uint64 acks_settled_version = 43;
+  // D335 (#2333), on the partition's owner: the head of its replicated feed, the position
+  // of the last event it holds. Fenced, an owner takes no writes, so it can't fall: a planned
+  // promote waits for the target's copy to reach it (`acked_position` falls when the
+  // replica that acknowledged the newest writes detaches). Absent on a build before it.
+  Position feed_head = 44;
 }
 
 // D336 PR 3: an owner's replay of an old owner's tail, as it stands.
