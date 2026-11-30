@@ -39,23 +39,7 @@ fn follow_p3(rt: &tokio::runtime::Runtime, ports: &[u16]) {
             },
         )
         .await;
-        table_on_p3(ports[0]).await;
-        // a answers the create once the map with `r` is set, and b may not hold it yet: a
-        // write through b would find no table `r` (#2322's Windows run).
-        for &port in ports {
-            eventually_why(FOLLOW, "every node to hold table r", async || {
-                let tables = client(port)
-                    .await
-                    .get_map(GetMapRequest {})
-                    .await
-                    .map(|r| r.into_inner().tables);
-                match tables {
-                    Ok(t) if t.iter().any(|t| t.name == "r") => Ok(()),
-                    other => Err(format!("node at port {port}: {other:?}")),
-                }
-            })
-            .await;
-        }
+        table_on_p3(ports).await;
         let first = put_in(ports[1], "r", "k1").await;
         set_replicas(ports[0], "p3", &["a"]).await;
         eventually_why(FOLLOW, "a's replica of p3 to follow c", async || {

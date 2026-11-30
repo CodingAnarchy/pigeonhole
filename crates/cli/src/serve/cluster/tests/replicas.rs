@@ -55,19 +55,39 @@ pub(super) async fn set_replicas(a: u16, p: &str, replicas: &[&str]) {
     panic!("set the map: {last:?}");
 }
 
-/// Table `r` on p3 alone, through the writer at `port`: retried while a node that just
-/// started is still taking its peers' maps (the restarted-node rig).
-pub(super) async fn table_on_p3(port: u16) {
+/// Table `r` on p3 alone, through the writer at `ports[0]`: retried while a node that just
+/// started is still taking its peers' maps (the restarted-node rig). It returns once every
+/// node in `ports` holds a map with `r`: the writer answers once the map is set, and a write
+/// through a node still on the older map finds no table `r` (#2322's Windows run).
+pub(super) async fn table_on_p3(ports: &[u16]) {
+    let mut created = false;
     for _ in 0..100 {
-        match try_table_on_p3(port).await {
-            Ok(()) => return,
+        match try_table_on_p3(ports[0]).await {
+            Ok(()) => {
+                created = true;
+                break;
+            }
             Err(e) if e.code() == tonic::Code::Unavailable => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(e) => panic!("{e:?}"),
         }
     }
-    panic!("table r was never created on p3");
+    assert!(created, "table r was never created on p3");
+    for &port in ports {
+        eventually_why(FOLLOW, "every node to hold table r", async || {
+            let tables = client(port)
+                .await
+                .get_map(GetMapRequest {})
+                .await
+                .map(|r| r.into_inner().tables);
+            match tables {
+                Ok(t) if t.iter().any(|t| t.name == "r") => Ok(()),
+                other => Err(format!("node at port {port}: {other:?}")),
+            }
+        })
+        .await;
+    }
 }
 
 async fn try_table_on_p3(port: u16) -> Result<(), tonic::Status> {
@@ -156,7 +176,7 @@ pub(super) fn following_on(
     let dirs = [test_dir(), test_dir(), test_dir()];
     let (stops, ports, dbs) = three_nodes_on([rt, rt, owner], 256 << 20, false, &dirs, None);
     rt.block_on(async {
-        table_on_p3(ports[0]).await;
+        table_on_p3(&ports).await;
         let first = put_in(ports[1], "r", "k1").await;
         set_replicas(ports[0], "p3", &["a"]).await;
         eventually_why(FOLLOW, "a's replica of p3 to follow c", async || {
@@ -238,7 +258,7 @@ fn a_replica_copy_bootstraps_follows_and_closes_when_the_map_drops_it() {
     let (_stops, ports, _dbs) = three_nodes(&rt);
     rt.block_on(async {
         // `r` on p3 alone (node c), with a row before any replica exists.
-        table_on_p3(ports[0]).await;
+        table_on_p3(&ports).await;
         let first = put_in(ports[1], "r", "k1").await;
         // a holds p3's replica: it bootstraps from c and follows.
         set_replicas(ports[0], "p3", &["a"]).await;
@@ -747,7 +767,7 @@ fn a_replica_copy_follows_an_owner_holding_several_partitions() {
         dbs.extend(db);
     }
     rt.block_on(async {
-        table_on_p3(ports[0]).await;
+        table_on_p3(&ports).await;
         let first = put_in(ports[2], "r", "k1").await;
         set_replicas(ports[0], "p3", &["a"]).await;
         eventually("a's replica of p3 to follow b past a write", async || {
@@ -928,7 +948,7 @@ fn a_replica_that_isnt_fresh_leaves_the_read_to_the_owner() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (_dirs, ports, stops, dbs) = feedless_p3(&rt);
     rt.block_on(async {
-        table_on_p3(ports[0]).await;
+        table_on_p3(&ports).await;
         let first = put_in(ports[1], "r", "k1").await;
         set_replicas(ports[0], "p3", &["a"]).await;
         eventually("a's copy of p3 to open", async || {
@@ -1205,7 +1225,7 @@ fn a_promotion_with_the_owner_unreachable_reports_the_loss_as_unknown() {
     let dirs = [test_dir(), test_dir(), test_dir()];
     let (mut stops, ports) = three_leased_on([&rt, &rt, &owner], &dirs);
     rt.block_on(async {
-        table_on_p3(ports[0]).await;
+        table_on_p3(&ports).await;
         let first = put_after_move(ports[1], "r", "k1").await;
         set_replicas(ports[0], "p3", &["a"]).await;
         eventually("a's copy to apply k1", async || {
@@ -2197,7 +2217,7 @@ fn a_replica_copy_of_an_owner_without_acknowledgements_follows_as_before() {
         .push(dirs[2].clone());
     let (_stops, ports, _dbs) = three_nodes_in(&rt, &dirs);
     rt.block_on(async {
-        table_on_p3(ports[0]).await;
+        table_on_p3(&ports).await;
         set_replicas(ports[0], "p3", &["a"]).await;
         let first = put_in(ports[1], "r", "k1").await;
         eventually_why(
@@ -2698,7 +2718,7 @@ fn a_copy_cut_partway_through_a_message_never_acknowledges_past_what_it_applied(
             .map(|r| r.into_inner().commit.unwrap())
     };
     rt.block_on(async {
-        table_on_p3(ports[0]).await;
+        table_on_p3(&ports).await;
         let first = put_in(ports[1], "r", "k1").await;
         set_replicas(ports[0], "p3", &["a"]).await;
         eventually_why(FOLLOW, "a's replica of p3 to follow c", async || {
@@ -3005,7 +3025,7 @@ fn a_forced_removal_of_a_live_replica_closes_its_copy_only_once_the_owner_settle
             .replicas_leaving
     };
     rt.block_on(async {
-        table_on_p3(ports[0]).await;
+        table_on_p3(&ports).await;
         set_replicas(ports[0], "p3", &["a", "b"]).await;
         for (i, who) in [(0, "a"), (1, "b")] {
             eventually_why(
