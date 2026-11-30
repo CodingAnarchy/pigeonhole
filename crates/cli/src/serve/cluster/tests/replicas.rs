@@ -2477,15 +2477,17 @@ fn a_copy_at_replica_acks_0_holds_a_ready_run_for_more_and_at_1_applies_it_at_on
         )
         .await;
         assert_eq!(runs(), vec![4]);
-        // D335 item 3 (b): on the loop's own thread, inline.
-        let inline = crate::serve::replica::WATCHED
+        // D335 item 3 (b): on the loop's own thread, inline, and that thread placed as a
+        // network worker by the node's placement (feed1248's S1 on #2319).
+        let (inline, network) = crate::serve::replica::WATCHED
             .lock()
             .unwrap()
             .iter()
             .find(|w| w.dir == dirs[0])
-            .map(|w| w.inline.clone())
+            .map(|w| (w.inline.clone(), w.network.clone()))
             .unwrap_or_default();
         assert_eq!(inline, vec![true]);
+        assert_eq!(network, vec![true]);
 
         set_acks(ports[0], "p3", 1).await.unwrap();
         for port in [ports[0], ports[2]] {

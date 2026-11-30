@@ -617,6 +617,11 @@ pub(crate) struct Replica {
     /// `promote` (cli692's F4 on #1583).
     promoting: AtomicBool,
     stop: watch::Sender<bool>,
+    /// Set as the runtime that started the loop shuts down ([`start`](Self::start)): unlike
+    /// [`stop`](Self::stop)'s promote or close, nothing that arrived is applied after it, so
+    /// no apply starts against a database the server's shutdown is closing (feed1248's Q1 on
+    /// #2319). The copy resumes from what it stored, as after any stop.
+    shut_down: AtomicBool,
     /// Cuts the loop's pause after a failed follow short (D330 amendment 2): a map that
     /// changes the partition's owner, epoch or history wakes a cluster copy, so it finds the
     /// new owner at once rather than after up to [`MAX_BACKOFF`]. A wake while it follows
@@ -698,6 +703,9 @@ pub(crate) struct Watched {
     pub acks: Vec<(u64, u64)>,
     /// Whether each run applied inline, on the loop's own thread ([`Replica::start`]).
     pub inline: Vec<bool>,
+    /// Whether each run applied on a thread placed as a network worker, by the server's
+    /// placement (feed1248's S1 on #2319).
+    pub network: Vec<bool>,
     /// Set when the loop on its own thread returned.
     pub ended: bool,
 }
@@ -789,6 +797,7 @@ impl Replica {
             unconfirmed: AtomicBool::new(false),
             ranges: super::ranges::RangeGate::default(),
             stop: watch::channel(false).0,
+            shut_down: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             task: Mutex::new(None),
             applied: watch::channel(0).0,
@@ -1098,9 +1107,14 @@ impl Replica {
         );
     }
 
-    /// Starts the loop ([`start`](Self::start)).
-    pub(crate) fn spawn(self: &Arc<Self>, shared: Arc<Shared>) {
-        self.start(move |me| async move {
+    /// Starts the loop ([`start`](Self::start)), its thread placed as a network worker by
+    /// `placement` (the server's, `None` in tests).
+    pub(crate) fn spawn(
+        self: &Arc<Self>,
+        shared: Arc<Shared>,
+        placement: Option<Arc<super::placement::Placement>>,
+    ) {
+        self.start(placement, move |me| async move {
             let on = On {
                 service: &shared.router.service,
                 idle: shared.limits.stream_idle,
@@ -1111,8 +1125,13 @@ impl Replica {
 
     /// Starts the loop ([`start`](Self::start)) for a cluster node's replica copy (D328):
     /// `service` is the copy's, and `idle` the node's `--stream-idle-ms`.
-    pub(crate) fn spawn_on(self: &Arc<Self>, service: Arc<Service>, idle: Duration) {
-        self.start(move |me| async move {
+    pub(crate) fn spawn_on(
+        self: &Arc<Self>,
+        service: Arc<Service>,
+        idle: Duration,
+        placement: Option<Arc<super::placement::Placement>>,
+    ) {
+        self.start(placement, move |me| async move {
             let on = On {
                 service: &service,
                 idle,
@@ -1124,14 +1143,25 @@ impl Replica {
     /// Runs the loop on a thread of its own with a single-threaded runtime, where each
     /// apply runs inline (D335 item 3 (b)): on the request runtime, an apply's return waited
     /// about 52 µs for a busy worker to take the loop up again (spawn_blocking's wake),
-    /// once per apply. The thread inherits its creator's CPUs, a runtime thread's, so it
-    /// stays off the shards' cores. A task on the current runtime stands for it: [`stop`]
-    /// awaits that, and that runtime's shutdown, which drops the task, stops the loop as it
-    /// did when the loop was the task (an apply in flight finishes). A thread that can't
-    /// start leaves the loop on the current runtime, applying through its blocking pool.
+    /// once per apply.
+    ///
+    /// - **CPUs:** with the server's `placement`, the thread is placed as a request runtime
+    ///   worker is, and takes a newer mask a partition's open or close publishes (D317
+    ///   ticket 6) as it parks and unparks (feed1248's S1 on #2319). Without one (tests),
+    ///   it keeps its creator's.
+    /// - **Its connection waits out an apply:** the follow stream's HTTP/2 connection runs on
+    ///   this thread, so its frames, window updates and pings aren't read while an apply
+    ///   runs. An apply stalled past the owner's keepalive (20 s ping, 20 s timeout) drops
+    ///   the stream, and the copy follows again from what it stored.
+    /// - **Stopping:** a task on the current runtime stands for the thread. [`stop`] awaits
+    ///   that task. That runtime's shutdown drops it, which stops the loop as it did when the
+    ///   loop was the task: an apply in flight finishes, and no other starts.
+    /// - **Fallback:** a thread that can't start, or a runtime it can't build, leaves the loop
+    ///   on the current runtime, applying through its blocking pool.
+    /// - **Cost:** one thread per copy, each with its own I/O driver.
     ///
     /// [`stop`]: Self::stop
-    fn start<F, Fut>(self: &Arc<Self>, run: F)
+    fn start<F, Fut>(self: &Arc<Self>, placement: Option<Arc<super::placement::Placement>>, run: F)
     where
         F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -1139,10 +1169,12 @@ impl Replica {
         struct StopOnDrop(Arc<Replica>);
         impl Drop for StopOnDrop {
             fn drop(&mut self) {
+                self.0.shut_down.store(true, Ordering::Release);
                 self.0.stop.send_replace(true);
             }
         }
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        // `true` once the loop ran on the thread; `false` hands `run` back to the fallback.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
         let me = Arc::clone(self);
         let run = Arc::new(Mutex::new(Some(run)));
         let on_thread = Arc::clone(&run);
@@ -1156,29 +1188,41 @@ impl Replica {
                 else {
                     return;
                 };
-                match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
+                let mut builder = tokio::runtime::Builder::new_current_thread();
+                if let Some(p) = placement {
+                    p.enter_network();
+                    builder
+                        .on_thread_park(super::placement::refresh)
+                        .on_thread_unpark(move || p.unpark_network());
+                }
+                match builder.enable_all().build() {
                     Ok(rt) => {
                         OWN_THREAD.set(true);
                         rt.block_on(run(Arc::clone(&me)));
                         rt.shutdown_background();
                         #[cfg(test)]
                         me.watched(|w| w.ended = true);
+                        let _ = done_tx.send(true);
                     }
                     Err(e) => {
-                        me.status().last_error = format!("starting the replica's runtime: {e}")
+                        me.status().last_error = format!("starting the replica's runtime: {e}");
+                        *on_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
+                        let _ = done_tx.send(false);
                     }
                 }
-                let _ = done_tx.send(());
             });
         let task = match spawned {
             Ok(_) => {
                 let guard = StopOnDrop(Arc::clone(self));
+                let me = Arc::clone(self);
                 tokio::spawn(async move {
                     let _guard = guard;
-                    let _ = done_rx.await;
+                    if let Ok(false) = done_rx.await {
+                        let run = run.lock().unwrap_or_else(PoisonError::into_inner).take();
+                        if let Some(run) = run {
+                            run(me).await;
+                        }
+                    }
                 })
             }
             Err(e) => {
@@ -1864,6 +1908,14 @@ impl Replica {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        if self.shut_down.load(Ordering::Acquire) {
+            // The starting runtime shut down ([`start`](Self::start)): the server is closing
+            // its databases, and this run waits for the copy's next follow.
+            run.events.clear();
+            run.bytes = 0;
+            run.since = None;
+            return Ok(());
+        }
         let applied = last.primary_seqno();
         let events = std::mem::take(&mut run.events);
         run.bytes = 0;
@@ -1893,6 +1945,7 @@ impl Replica {
         self.watched(|w| {
             w.runs.push(seen);
             w.inline.push(OWN_THREAD.get());
+            w.network.push(super::placement::placed_as_network());
         });
         // D331 PR 3: a gate waiting for a row (a target's serving row, a source's moved-away
         // one) looks again once the run that may have brought it is in.

@@ -457,6 +457,14 @@ pub(crate) fn refresh() {
     });
 }
 
+/// Whether the calling thread was placed as a request runtime worker, widened to the
+/// network CPUs ([`Placement::unpark_network`]): the tests' inspection of a thread a
+/// placement entered.
+#[cfg(test)]
+pub(crate) fn placed_as_network() -> bool {
+    THREAD.with_borrow(|t| matches!(t, Some((_, Role::Network, _))))
+}
+
 /// The process's thread IDs (`/proc/self/task`).
 #[cfg(target_os = "linux")]
 fn thread_ids() -> Vec<i32> {
