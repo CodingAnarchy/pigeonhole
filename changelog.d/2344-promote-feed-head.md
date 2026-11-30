@@ -1,0 +1,2 @@
+### Fixed
+- `phdb cluster promote` of a partition with `replica_acks` from an owner you fenced waits for the target replica to apply everything the owner holds (its new `LocalPartition.feed_head` in `cluster status`). Before, it waited only for the owner's live acknowledged position, which falls when the replica that acknowledged the newest writes goes away, so a promote to a lagging replica could pass as COVERED and lose acknowledged writes (#2333, #2344). An owner that doesn't report `feed_head` refuses the promote unless `--allow-loss`.

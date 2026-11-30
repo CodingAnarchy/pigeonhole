@@ -1080,7 +1080,7 @@ impl Node {
                 continue;
             };
             match mark {
-                Mark::From(from) => p.degraded_from = Some(from.into()),
+                Mark::From(from, _) => p.degraded_from = Some(from.into()),
                 Mark::Clear => p.degraded_clear = true,
             }
             marks.push((p.partition.clone(), mark, acks));
@@ -1134,6 +1134,12 @@ impl Node {
         }
         let nodes = crate::serve::acks::node_set(map);
         for (id, mark, acks) in marks {
+            #[cfg(test)]
+            if *mark == Mark::Clear
+                && super::seams::seam(&super::seams::LOSE_CLEAR_ECHOES, &self.dir)
+            {
+                continue;
+            }
             let mut echoed = 0usize;
             let mut lower: Option<Pos> = None;
             for g in answers
@@ -1142,7 +1148,7 @@ impl Node {
                 .filter(|g| g.partition == *id)
             {
                 match mark {
-                    Mark::From(from) => match g.degraded_from.as_ref().map(Pos::from) {
+                    Mark::From(from, _) => match g.degraded_from.as_ref().map(Pos::from) {
                         Some(e) if e == *from => echoed += 1,
                         Some(e) if e < *from => lower = Some(lower.map_or(e, |l| l.min(e))),
                         _ => {}

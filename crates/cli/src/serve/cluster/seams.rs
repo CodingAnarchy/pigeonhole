@@ -187,6 +187,12 @@ pub(super) fn cut_off(dir: &Path, address: &str) -> bool {
 #[cfg(test)]
 pub(crate) static FAIL_DEGRADED_WRITES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// A fault seam (tests): owners, by cluster directory, that count none of the echoes of a
+/// round carrying a partition's clear (D335 PR 2b), as if every one were lost: the
+/// grantors record CLEAR, and the owner is still leaving (#2332).
+#[cfg(test)]
+pub(crate) static LOSE_CLEAR_ECHOES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 #[cfg(test)]
 pub(crate) fn fail_degraded_writes(dir: &Path) -> bool {
     FAIL_DEGRADED_WRITES
