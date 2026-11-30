@@ -2,8 +2,8 @@
 //! owns p3, a follows it as its replica, and b only grants.
 
 use super::replicas::{
-    FOLLOW, code_of, copy_of, copy_why, metrics_at, owned_row, put_in, set_replicas, table_on_p3,
-    three_leased, write_acked,
+    FOLLOW, code_of, copy_of, copy_why, metrics_at, node_runtime, owned_row, put_in, set_replicas,
+    table_on_p3, three_leased, write_acked,
 };
 use super::*;
 use crate::serve::proto::{
@@ -65,14 +65,6 @@ struct Restartable {
     runtimes: Vec<Option<tokio::runtime::Runtime>>,
     stops: Vec<Option<tokio::sync::oneshot::Sender<()>>>,
     dbs: Vec<Option<pigeonhole::Pigeonhole>>,
-}
-
-fn node_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 impl Restartable {
