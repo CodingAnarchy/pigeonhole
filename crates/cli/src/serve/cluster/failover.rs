@@ -1490,14 +1490,15 @@ fn blocked_changes(old: &BTreeMap<String, String>, new: &BTreeMap<String, String
     }
     for id in old.keys().filter(|id| !new.contains_key(*id)) {
         lines.push(format!(
-            "partition {id} is no longer blocked from failing over (back, or failed over)"
+            "partition {id} is no longer blocked from failing over"
         ));
     }
     lines
 }
 
-/// `why` with each number that stands alone (not part of a name such as `n1`) masked: a
-/// blocked reason's kind.
+/// `why` with each number that stands alone masked: a blocked reason's kind. A number
+/// right after a letter, digit, `_`, `-` or `.` is part of a name (`n1`, `p3-12`,
+/// `node-1`) and stays (cli692's N2 on #2328).
 fn reason_kind(why: &str) -> String {
     let mut out = String::with_capacity(why.len());
     let mut prev: Option<char> = None;
@@ -1508,7 +1509,7 @@ fn reason_kind(why: &str) -> String {
                 prev = Some(c);
                 continue;
             }
-            if !prev.is_some_and(|p| p.is_alphanumeric() || p == '_') {
+            if !prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '-' | '.')) {
                 out.push('#');
                 masking = true;
                 prev = Some(c);
@@ -1557,11 +1558,16 @@ mod tests {
         // Cleared: a line.
         assert_eq!(
             blocked_changes(&other, &none),
-            ["partition p3 is no longer blocked from failing over (back, or failed over)"]
+            ["partition p3 is no longer blocked from failing over"]
         );
         assert_eq!(
             reason_kind("epoch 12, seqno 7 at n3"),
             "epoch #, seqno # at n3"
+        );
+        // Split partitions and dashed node ids keep their numbers (cli692's N2 on #2328).
+        assert_eq!(
+            reason_kind("p3-12 on node-1: 40 ms"),
+            "p3-12 on node-1: # ms"
         );
     }
 
