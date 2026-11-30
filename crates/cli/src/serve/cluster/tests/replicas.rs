@@ -3218,3 +3218,174 @@ fn a_forced_removal_of_a_live_replica_closes_its_copy_only_once_the_owner_settle
         );
     });
 }
+
+/// #2333: a planned promote of an operator-fenced owner checks the copy against the owner's
+/// feed head, which the fence keeps still, not its live ack frontier. At `replica_acks` 1
+/// with replicas a and b: a holds its applies, so a write is acknowledged by b alone; then b
+/// stops, and its stream with it, so c's frontier falls to a's own last acknowledgement.
+/// Fenced, c's feed head still holds the write: `promote --to a` is refused while a is held,
+/// and goes through as COVERED once a applied it. (a, the map's writer, stays up.)
+#[test]
+fn a_planned_promote_checks_the_fenced_owners_feed_head_not_its_live_frontier() {
+    use crate::serve::proto::{Durability, PartitionRequest, ReplicationMode};
+    struct LetGo(PathBuf);
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            crate::serve::replica::HOLD_APPLIES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|d| *d != self.0);
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // b on a runtime of its own, shut down as its process would stop: its streams end with
+    // it (a stopped node in the rig keeps its served streams open).
+    let b_rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    let (_stops, ports) = three_leased_on([&rt, &b_rt, &rt], &dirs);
+    let p3 = async |port: u16| {
+        client(port)
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .partitions
+            .into_iter()
+            .find(|q| q.id == "p3")
+            .unwrap()
+    };
+    let (w, let_go) = rt.block_on(async {
+        table_on_p3(&ports).await;
+        // Writer terms (D330's `failover`): the promote records itself pending in the map
+        // that takes a out of p3's replicas, which 3b's two-step rule allows.
+        let mut m = client(ports[0])
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let expected = m.map_version;
+        m.map_version += 1;
+        m.failover = true;
+        client(ports[0])
+            .await
+            .set_map(SetMapRequest {
+                force: false,
+                expected_map_version: expected,
+                map: Some(m),
+                copies: Vec::new(),
+            })
+            .await
+            .unwrap();
+        set_replicas(ports[0], "p3", &["a", "b"]).await;
+        for (i, who) in [(0, "a"), (1, "b")] {
+            eventually_why(
+                FOLLOW,
+                &format!("{who}'s copy of p3 to follow c"),
+                async || {
+                    let lp = copy_of(ports[i], "p3").await;
+                    if lp
+                        .as_ref()
+                        .is_some_and(|lp| lp.replica_state() == ReplicaState::Following)
+                    {
+                        return Ok(());
+                    }
+                    Err(copy_why(lp.as_ref()))
+                },
+            )
+            .await;
+        }
+        set_acks(ports[0], "p3", 1).await.unwrap();
+        eventually("the writer to finish raising replica_acks", async || {
+            p3(ports[0]).await.replica_acks_failover.is_none()
+        })
+        .await;
+        // a holds its applies; a write is acknowledged by b.
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .push(dirs[0].clone());
+        let let_go = LetGo(dirs[0].clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let w = loop {
+            match write_acked(
+                ports[2],
+                "k1",
+                ReplicationMode::Default,
+                Durability::Unspecified,
+                None,
+            )
+            .await
+            {
+                Ok(c) => break c,
+                Err(e)
+                    if e.message().contains("has no lease on this node yet")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(w.replica_acks, 1, "{w:?}");
+        (w, let_go)
+    });
+    // b stops: c's frontier is a's alone now, below the write.
+    b_rt.shutdown_background();
+    rt.block_on(async {
+        eventually_why(FOLLOW, "c's frontier to fall below the write", async || {
+            let lp = owned_row(ports[2], "p3").await;
+            match lp.as_ref().and_then(|lp| lp.acked_position.as_ref()) {
+                Some(at) if at.seqno >= w.seqno => Err(format!("{lp:?}")),
+                _ => Ok(()),
+            }
+        })
+        .await;
+        client(ports[2])
+            .await
+            .fence(PartitionRequest {
+                partition: "p3".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let head = owned_row(ports[2], "p3")
+            .await
+            .and_then(|lp| lp.feed_head)
+            .expect("c reports its feed head");
+        assert!(head.seqno >= w.seqno, "{head:?}");
+        let e = within(super::super::promote::promote(
+            &args_at(ports[0]),
+            "p3",
+            "a",
+            false,
+            false,
+            Some(Duration::from_secs(2)),
+        ))
+        .await
+        .err()
+        .expect("a's held copy lacks the write b acknowledged");
+        assert!(e.message().contains("feed head"), "{}", e.message());
+        assert!(e.message().contains("--allow-loss"), "{}", e.message());
+        // Released, a's copy catches up from the fenced owner, and the promote is COVERED.
+        drop(let_go);
+        let r = within(super::super::promote::promote(
+            &args_at(ports[0]),
+            "p3",
+            "a",
+            false,
+            false,
+            None,
+        ))
+        .await
+        .unwrap();
+        assert!(
+            r.document["coverage"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("covered")),
+            "{:?}",
+            r.document
+        );
+    });
+}
