@@ -277,6 +277,14 @@ fn key_of(ch: &proto::RawChange) -> u64 {
     h
 }
 
+/// [`Stream::ended`]'s answer.
+enum Ended {
+    /// Handed over, and the stream passed the move's last seqno.
+    Yes,
+    /// Not yet: the move's `final_seqno`, 0 until its fence recorded one.
+    No { final_seqno: u64 },
+}
+
 /// What the stream read next, owned (the feed lends its events).
 enum Read {
     /// A commit's changes inside the range (none: the commit is only a position).
@@ -361,12 +369,31 @@ impl Stream {
                 g.serving()?;
             }
             self.sources.touch(&self.move_id);
-            if self.ended(&token).await? {
-                return Err(ApiError::moved_away(format!(
-                    "range move {:?} was handed over, and its catch-up stream passed its last \
-                     seqno",
-                    self.move_id
-                )));
+            let final_seqno = match self.ended(&token).await? {
+                Ended::Yes => {
+                    return Err(ApiError::moved_away(format!(
+                        "range move {:?} was handed over, and its catch-up stream passed its \
+                         last seqno",
+                        self.move_id
+                    )));
+                }
+                Ended::No { final_seqno } => final_seqno,
+            };
+            // HANDING_OVER, the fence's seqno recorded: the range takes no writes, so the
+            // target passes that seqno only on a position. Send it now, not after
+            // `--feed-quiet`: the seqno counts the partition's other commits too, and the
+            // range stays fenced until the target passes it.
+            if final_seqno != 0
+                && token != sent
+                && super::token::token_seqno(&token).is_some_and(|s| s >= final_seqno)
+            {
+                self.send(
+                    token.clone(),
+                    proto::feed_event::Event::Progress(proto::Progress {}),
+                )
+                .await?;
+                sent = token.clone();
+                quiet = tokio::time::Instant::now() + self.quiet;
             }
         }
     }
@@ -398,9 +425,10 @@ impl Stream {
     }
 
     /// Whether the move was handed over and the stream, at `token`, passed its `final_seqno`
-    /// (its position then sent, so the target has it). `WrongPartition` when the map no
-    /// longer gives the move, or its source, here.
-    async fn ended(&self, token: &Bytes) -> Result<bool, ApiError> {
+    /// (its position then sent, so the target has it), else the move's `final_seqno` (0
+    /// until recorded). `WrongPartition` when the map no longer gives the move, or its
+    /// source, here.
+    async fn ended(&self, token: &Bytes) -> Result<Ended, ApiError> {
         let map = self.node.get_map()?;
         let Some(m) = map.moves.iter().find(|m| m.id == self.move_id) else {
             return Err(ApiError::wrong_partition(
@@ -418,8 +446,11 @@ impl Stream {
                 proto::feed_event::Event::Progress(proto::Progress {}),
             )
             .await?;
+            return Ok(Ended::Yes);
         }
-        Ok(done)
+        Ok(Ended::No {
+            final_seqno: m.final_seqno,
+        })
     }
 
     async fn send(&self, token: Bytes, event: proto::feed_event::Event) -> Result<(), ApiError> {
