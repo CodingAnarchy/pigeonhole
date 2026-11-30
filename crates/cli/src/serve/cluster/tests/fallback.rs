@@ -333,8 +333,19 @@ fn an_async_partition_answers_uncovered_only_once_a_majority_recorded_its_fallba
             .and_then(|lp| lp.degraded_from)
             .unwrap()
             .seqno;
-        // A majority recorded it before writes went uncovered (`ReplicaAcks::marked`); the
-        // third grantor records it on its own grant, which may come in a later round.
+        // A majority recorded it before writes went uncovered (`ReplicaAcks::marked` needs a
+        // majority's synced echo), so at least 2 of the 3 hold it already (audit120's S1 on
+        // #2326). The third grantor records it on its own grant, which may come in a later
+        // round.
+        let mut recorded = Vec::new();
+        for &port in &ports {
+            recorded.push(record_at(port, "p3").await);
+        }
+        let flagged = recorded
+            .iter()
+            .filter(|&&r| r == (DegradedState::Flagged, Some(from)))
+            .count();
+        assert!(flagged >= 2, "no majority's record at {from}: {recorded:?}");
         for &port in &ports {
             eventually_why(
                 FOLLOW,
