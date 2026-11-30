@@ -66,6 +66,8 @@ serve = [
     "pigeonhole/__unstable-txn-prepare",
     # D336: an old owner's tail, replayed into the partition's new owner.
     "pigeonhole/__unstable-tail-replay",
+    # D335 PR 4: external prepares replicated to a partition's replicas (D338).
+    "pigeonhole/__unstable-replicated-prepares",
     # D336 PR 3b: a text index's documents and a memory store's commits, replayed through
     # their own paths.
     "pigeonhole-text/__unstable-tail-replay",

@@ -77,13 +77,15 @@ pub use engine::{
     AppOwned, BackgroundWorker, CheckReturned, CommitInfo, CrossShardMetrics, DbInfo, Engine,
     EngineShard, FamilyInfo, FamilyStorage, FeedStorage, LatencyBuckets, LevelStorage, Metrics,
     PendingCheckReturning, PendingReturning, Previous, Returned, Role, ShardStats, TableInfo,
-    TableStorage, TabletStats,
+    TableStorage, TabletStats, encode_prepared_shares,
 };
+#[cfg(feature = "test-hooks")]
+pub use engine::{PromoteStop, stop_next_promote};
 pub use error::{Error, Result};
 pub use feed_reader::all_tables_token_position;
 pub use feed_reader::{
     CatalogEvent, Change, Commit, Expiry, FeedPosition, FeedReader, FeedSpec, FeedStart, Next,
-    RangeDropEvent,
+    PreparedEvent, RangeDropEvent,
 };
 pub use health::{Failure, FailureCause};
 pub use nonblocking::{GetFuture, MissedRead, RowFuture};

@@ -49,6 +49,51 @@ pub(crate) enum Body {
     /// table id. Body tag 2; never silent. Boxed, so every event keeps its size (#2089's
     /// callgrind).
     RangeDrop(Box<RangeDrop>),
+    /// An external share in doubt on the primary (D335 PR 4a, D338, ICR 0149): body tag 3.
+    /// A replica keeps it as an inert row until its decided commit or [`Body::Aborted`].
+    /// Boxed, as a range drop is, so every event keeps its size.
+    Prepared(Box<PreparedShare>),
+    /// An external share aborted on the primary (ICR 0149): body tag 4, at the abort's own
+    /// seqno. A replica deletes the share's inert row.
+    Aborted(Box<AbortedShare>),
+}
+
+/// An external share in doubt on a primary, as a replica's follower is delivered it (D335 PR
+/// 4a, D338, ICR 0149): its xid, and each participant's share as the primary logged it
+/// (participants, reads, mutations), opaque. Not part of the stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedShare {
+    pub(crate) xid: std::sync::Arc<[u8]>,
+    pub(crate) shares: Vec<Vec<u8>>,
+}
+
+impl PreparedShare {
+    /// The transaction's xid.
+    pub fn xid(&self) -> &[u8] {
+        &self.xid
+    }
+}
+
+/// An external share's abort on a primary, at the abort's own seqno (ICR 0149). Not part of
+/// the stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbortedShare {
+    pub(crate) seqno: u64,
+    pub(crate) xid: std::sync::Arc<[u8]>,
+}
+
+impl AbortedShare {
+    /// The transaction's xid.
+    pub fn xid(&self) -> &[u8] {
+        &self.xid
+    }
+
+    /// The abort's own seqno, which applies nothing.
+    pub fn seqno(&self) -> u64 {
+        self.seqno
+    }
 }
 
 /// A range drop a primary's feed delivers to a replica's follower (D331,
@@ -132,6 +177,10 @@ impl ReplicatedEvent {
             },
             FeedEvent::Catalog(change) => Body::Catalog(change.raw().clone()),
             FeedEvent::RangeDrop(d) => Body::RangeDrop(Box::new(d.clone())),
+            #[cfg(feature = "__unstable-replicated-prepares")]
+            FeedEvent::Prepared(p) => Body::Prepared(Box::new(p.clone())),
+            #[cfg(feature = "__unstable-replicated-prepares")]
+            FeedEvent::Aborted(a) => Body::Aborted(Box::new(a.clone())),
         };
         Self {
             before,
@@ -151,7 +200,24 @@ impl ReplicatedEvent {
     pub fn xid(&self) -> Option<&[u8]> {
         match &self.body {
             Body::Commit { xid, .. } => xid.as_deref(),
-            Body::Catalog(_) | Body::RangeDrop(_) => None,
+            Body::Catalog(_) | Body::RangeDrop(_) | Body::Prepared(_) | Body::Aborted(_) => None,
+        }
+    }
+
+    /// An external share in doubt on the primary (ICR 0149): its xid. A replica keeps it as
+    /// an inert row until its decided commit or its abort.
+    pub fn prepared(&self) -> Option<&PreparedShare> {
+        match &self.body {
+            Body::Prepared(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// An external share's abort on the primary (ICR 0149), at its own seqno.
+    pub fn aborted(&self) -> Option<&AbortedShare> {
+        match &self.body {
+            Body::Aborted(a) => Some(a),
+            _ => None,
         }
     }
 
@@ -243,6 +309,19 @@ impl ReplicatedEvent {
                     out.extend_from_slice(&table.0.to_le_bytes());
                     put_bytes(&mut out, name.as_bytes());
                 }
+            }
+            Body::Prepared(p) => {
+                out.push(3);
+                put_bytes(&mut out, &p.xid);
+                out.extend_from_slice(&(p.shares.len() as u32).to_le_bytes());
+                for share in &p.shares {
+                    put_bytes(&mut out, share);
+                }
+            }
+            Body::Aborted(a) => {
+                out.push(4);
+                out.extend_from_slice(&a.seqno.to_le_bytes());
+                put_bytes(&mut out, &a.xid);
             }
             Body::RangeDrop(d) => {
                 out.push(2);
@@ -358,6 +437,7 @@ impl ReplicatedEvent {
                 Body::Catalog(ev)
             }
             2 => Body::RangeDrop(Box::new(decode_drop(bytes, &mut r)?)),
+            tag @ (3 | 4) => decode_share(bytes, tag, &mut r)?,
             _ => return Err(invalid("a replicated event's body".to_owned())),
         };
         if silent && matches!(body, Body::Catalog(_)) {
@@ -399,6 +479,43 @@ fn decode_drop(event: &[u8], r: &mut Reader<'_>) -> Result<RangeDrop> {
         table,
         start: start.to_vec(),
         end: end.map(<[u8]>::to_vec),
+    })
+}
+
+/// A prepared share's body (tag 3) or an abort's (tag 4), the rest of `r` (ICR 0149). Written
+/// in the plain version only, as a range drop is: a flags form is refused. An xid is 1 to 255
+/// bytes and never starts with 0x00 (D336's tag-slot rule).
+#[cold]
+#[inline(never)]
+fn decode_share(event: &[u8], tag: u8, r: &mut Reader<'_>) -> Result<Body> {
+    if event.first() != Some(&EVENT_VERSION) {
+        return Err(invalid(
+            "a replicated share in a version other than the plain one".to_owned(),
+        ));
+    }
+    let xid = |x: &[u8]| -> Result<std::sync::Arc<[u8]>> {
+        if x.is_empty() || x.len() > 255 || x[0] == 0 {
+            return Err(invalid("a replicated share's xid".to_owned()));
+        }
+        Ok(std::sync::Arc::from(x))
+    };
+    Ok(if tag == 3 {
+        let id = xid(r.bytes()?)?;
+        let n = r.u32()?;
+        if n == 0 {
+            return Err(invalid("a replicated share with no participant".to_owned()));
+        }
+        let mut shares = Vec::with_capacity(n.min(1 << 10) as usize);
+        for _ in 0..n {
+            shares.push(r.bytes()?.to_vec());
+        }
+        Body::Prepared(Box::new(PreparedShare { xid: id, shares }))
+    } else {
+        let seqno = r.u64()?;
+        Body::Aborted(Box::new(AbortedShare {
+            seqno,
+            xid: xid(r.bytes()?)?,
+        }))
     })
 }
 
@@ -546,6 +663,29 @@ fn commit_part(
     // A part holds one spanning commit's share or none (the split above), so its last
     // event's xid is the whole part's (D329 2b).
     engine.apply_replicated_with(batch, &state.encode(), max_ts, end.xid())?;
+    Ok(state)
+}
+
+/// Applies a prepared share's inert row, or an abort's delete (D338, ICR 0149), with the
+/// state after it, in a commit of its own.
+#[cold]
+#[inline(never)]
+fn apply_share(engine: &Engine, event: &ReplicatedEvent) -> Result<State> {
+    let state = State {
+        primary: primary_of(&event.token),
+        after: event.after,
+        token: Some(event.token.clone()),
+    };
+    match &event.body {
+        Body::Prepared(p) => {
+            let value = pigeonhole_engine::encode_prepared_shares(&p.shares);
+            engine.apply_replicated_share(&p.xid, Some(&value), &state.encode())?;
+        }
+        Body::Aborted(a) => {
+            engine.apply_replicated_share(&a.xid, None, &state.encode())?;
+        }
+        _ => unreachable!("only a share's events"),
+    }
     Ok(state)
 }
 
@@ -909,6 +1049,23 @@ impl Pigeonhole {
             // callgrind). A part committed before it stays, with its own token: the replica
             // has applied the run up to there, and resumes from it.
             let Body::Commit { changes, .. } = &event.body else {
+                // D338 (ICR 0149): a prepared share's inert row, or an abort's delete, is a
+                // part of its own with the state after it, after the part before it.
+                if matches!(event.body, Body::Prepared(_) | Body::Aborted(_)) {
+                    if let Some(end) = part_end.take()
+                        && !batch.is_empty()
+                    {
+                        commit_part(engine, std::mem::take(&mut batch), end, max_ts)?;
+                        cells.clear();
+                        max_ts = 0;
+                        part_bytes = 0;
+                    }
+                    let state = apply_share(engine, event)?;
+                    if std::ptr::eq(event, run.last().expect("a non-empty run")) {
+                        return Ok(state);
+                    }
+                    continue;
+                }
                 return Err(invalid(
                     "a range drop in a replicated run: apply it with apply_range_drop".to_owned(),
                 ));

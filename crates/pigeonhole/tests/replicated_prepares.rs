@@ -1,0 +1,337 @@
+//! D335 PR 4a, D338 (ICR 0149): a primary's feed delivers external prepares and aborts to a
+//! replica's follower; the replica keeps each prepared share as an inert row until its
+//! decided commit or its abort, and a promote turns the rows still there into real external
+//! PREPAREs, in doubt on the promoted copy.
+#![cfg(feature = "__unstable-replicated-prepares")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use pigeonhole::replication::ReplicatedEvent;
+use pigeonhole::{Durability, Family, Feed, FeedRetention, Options, Pigeonhole};
+use pigeonhole_io::sim::SimVfs;
+
+fn options(vfs: &Arc<SimVfs>) -> Options {
+    Options::default()
+        .vfs(Arc::clone(vfs) as _)
+        .shards(2)
+        .memtable_budget(4 << 20)
+        .change_feed(FeedRetention::bytes(16 << 20))
+}
+
+/// A primary with table `t` (family `f`) and a replica that applied it, with a feed that
+/// includes prepares.
+struct Pair {
+    primary: Pigeonhole,
+    replica: Pigeonhole,
+    feed: Feed,
+}
+
+fn pair(seed: u64) -> (Pair, Arc<SimVfs>) {
+    let (pv, rv) = (SimVfs::new(seed), SimVfs::new(seed + 1));
+    let primary = Pigeonhole::open("/p/data.phdb", options(&pv)).unwrap();
+    let mut feed = primary.feed().open().unwrap();
+    feed.include_prepares().unwrap();
+    let replica = Pigeonhole::open("/r/data.phdb", options(&rv)).unwrap();
+    primary
+        .table("t")
+        .unwrap()
+        .family("f", Family::default())
+        .create()
+        .unwrap();
+    let mut p = Pair {
+        primary,
+        replica,
+        feed,
+    };
+    p.sync();
+    (p, rv)
+}
+
+impl Pair {
+    /// Everything the feed has now, through the wire encoding, applied in one run between
+    /// catalog changes.
+    fn sync(&mut self) -> Vec<ReplicatedEvent> {
+        let mut events = Vec::new();
+        while self
+            .feed
+            .next_event(Duration::from_millis(200))
+            .unwrap()
+            .is_some()
+        {
+            let event = self.feed.replicated().expect("an event was delivered");
+            let decoded = ReplicatedEvent::decode(&event.encode()).unwrap();
+            assert_eq!(decoded, event);
+            events.push(decoded);
+        }
+        apply(&self.replica, &events);
+        events
+    }
+
+    /// Prepares `xid` on the primary: a write on each of rows `a` and `z` (two shards), and
+    /// a read of `m`.
+    fn prepare(&self, xid: &[u8]) {
+        let t = self.primary.table("t").unwrap().open().unwrap();
+        let mut txn = self.primary.transaction().unwrap();
+        let _ = txn.get(&t, b"m", "f", b"q").unwrap();
+        for row in [&b"a"[..], b"z"] {
+            txn.put(&t, row, "f", b"q", xid);
+        }
+        txn.prepare(xid, Durability::GroupSync).unwrap();
+    }
+
+    fn put(&self, row: &[u8]) {
+        let t = self.primary.table("t").unwrap().open().unwrap();
+        let mut txn = self.primary.transaction().unwrap();
+        txn.put(&t, row, "f", b"q", b"v");
+        txn.commit().unwrap();
+    }
+}
+
+/// Applies `events` in runs between catalog changes.
+fn apply(replica: &Pigeonhole, events: &[ReplicatedEvent]) {
+    for chunk in events.chunk_by(|a, b| !a.is_catalog() && !b.is_catalog()) {
+        if chunk[0].is_catalog() {
+            for c in chunk {
+                replica.apply_catalog(c, c.token()).unwrap();
+            }
+            continue;
+        }
+        replica
+            .apply_replicated(chunk, chunk.last().unwrap().token())
+            .unwrap();
+    }
+}
+
+fn get(db: &Pigeonhole, row: &[u8]) -> Option<Vec<u8>> {
+    let t = db.table("t").unwrap().open().unwrap();
+    t.get(row, "f", b"q").unwrap().map(|c| c.value().to_vec())
+}
+
+fn in_doubt(db: &Pigeonhole) -> Vec<Vec<u8>> {
+    db.in_doubt().into_iter().map(|(x, _)| x).collect()
+}
+
+/// A share prepared on the primary is delivered as one `Prepared` (every participant's
+/// share), applied as an inert row, and after a promote is in doubt on the copy: a decide
+/// commits its writes there, as on the primary.
+#[test]
+fn a_prepared_share_reaches_a_replica_and_is_in_doubt_once_promoted() {
+    let (mut p, _rv) = pair(11);
+    p.prepare(b"x1");
+    let events = p.sync();
+    let prepared: Vec<_> = events
+        .iter()
+        .filter_map(ReplicatedEvent::prepared)
+        .collect();
+    assert_eq!(prepared.len(), 1, "{events:?}");
+    assert_eq!(prepared[0].xid(), b"x1");
+    assert_eq!(get(&p.replica, b"a"), None, "inert: not applied");
+    assert!(
+        in_doubt(&p.replica).is_empty(),
+        "no in-doubt state on a replica"
+    );
+    p.replica.promote().unwrap();
+    assert_eq!(in_doubt(&p.replica), [b"x1".to_vec()]);
+    assert_eq!(get(&p.replica, b"a"), None, "in doubt: not visible");
+    assert!(p.replica.decide(b"x1", true).unwrap().is_some());
+    assert_eq!(get(&p.replica, b"a").as_deref(), Some(&b"x1"[..]));
+    assert_eq!(get(&p.replica, b"z").as_deref(), Some(&b"x1"[..]));
+}
+
+/// A share decided on the primary: its commit deletes the inert row in the same commit, so
+/// a promote finds nothing to convert and the writes are there once.
+#[test]
+fn a_decided_share_leaves_no_row_to_convert() {
+    let (mut p, _rv) = pair(13);
+    p.prepare(b"x2");
+    p.sync();
+    p.primary.decide(b"x2", true).unwrap().unwrap();
+    p.sync();
+    assert_eq!(get(&p.replica, b"a").as_deref(), Some(&b"x2"[..]));
+    p.replica.promote().unwrap();
+    assert!(in_doubt(&p.replica).is_empty());
+    assert_eq!(get(&p.replica, b"z").as_deref(), Some(&b"x2"[..]));
+}
+
+/// A share aborted on the primary: an `Aborted` at the abort's seqno deletes the row, and
+/// the replica's applied position passes the abort.
+#[test]
+fn an_aborted_share_is_delivered_and_leaves_no_row() {
+    let (mut p, _rv) = pair(17);
+    p.prepare(b"x3");
+    p.sync();
+    p.primary.decide(b"x3", false).unwrap().unwrap();
+    let events = p.sync();
+    let aborted: Vec<_> = events.iter().filter_map(ReplicatedEvent::aborted).collect();
+    assert_eq!(aborted.len(), 1, "{events:?}");
+    assert_eq!(aborted[0].xid(), b"x3");
+    assert_eq!(p.replica.replicated_token().unwrap(), Some(p.feed.token()));
+    p.replica.promote().unwrap();
+    assert!(in_doubt(&p.replica).is_empty());
+    assert_eq!(get(&p.replica, b"a"), None);
+}
+
+/// simp724's boundary (M2): a feed resumed from a token taken while a share was in doubt
+/// delivers its `Prepared` again before the share's own decided commit, when that commit is
+/// the first thing past the token, or its abort: a copy following the resumed feed is left
+/// with no row either way.
+#[test]
+fn a_resumed_feed_delivers_a_share_in_doubt_at_its_token_before_its_decision() {
+    for commit in [true, false] {
+        let (mut p, _rv) = pair(if commit { 19 } else { 23 });
+        p.prepare(b"x4");
+        p.sync();
+        let token = p.feed.token();
+        p.primary.decide(b"x4", commit).unwrap().unwrap();
+        // A fresh copy of what the replica applied to the token, following a resumed feed.
+        let mut resumed = p.primary.feed().resume(&token).open().unwrap();
+        resumed.include_prepares().unwrap();
+        let mut events = Vec::new();
+        while resumed
+            .next_event(Duration::from_millis(200))
+            .unwrap()
+            .is_some()
+        {
+            events.push(resumed.replicated().unwrap());
+        }
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| {
+                if e.prepared().is_some() {
+                    "prepared"
+                } else if e.aborted().is_some() {
+                    "aborted"
+                } else if e.xid().is_some() {
+                    "share"
+                } else {
+                    "other"
+                }
+            })
+            .collect();
+        let end = if commit { "share" } else { "aborted" };
+        assert_eq!(kinds, ["prepared", end], "commit {commit}: {events:?}");
+        apply(&p.replica, &events);
+        p.replica.promote().unwrap();
+        assert!(in_doubt(&p.replica).is_empty(), "commit {commit}");
+    }
+}
+
+/// A share decided before a feed's token is never delivered on a resume from it: its row
+/// would outlive its decision.
+#[test]
+fn a_share_decided_before_a_token_is_not_delivered_from_it() {
+    let (mut p, _rv) = pair(29);
+    // y5, still in doubt at the token, holds the resume's re-read back to before x5's
+    // records: they are read again, and x5's Decision with them.
+    let t = p.primary.table("t").unwrap().open().unwrap();
+    let mut txn = p.primary.transaction().unwrap();
+    txn.put(&t, b"k", "f", b"q", b"y5");
+    txn.put(&t, b"zz", "f", b"q", b"y5");
+    txn.prepare(b"y5", Durability::GroupSync).unwrap();
+    drop(t);
+    // Several shares decided before the token, so some have their coordinator (and
+    // Decision) on the stream the resume reads first: their other participant's record is
+    // then read after the Decision, and must be passed over too.
+    for i in 0..8u8 {
+        let xid = [b'x', b'5', b'0' + i];
+        p.prepare(&xid);
+        p.primary.decide(&xid, true).unwrap().unwrap();
+    }
+    p.put(b"after");
+    p.sync();
+    let token = p.feed.token();
+    p.put(b"later");
+    let mut resumed = p.primary.feed().resume(&token).open().unwrap();
+    resumed.include_prepares().unwrap();
+    let mut prepared = Vec::new();
+    while let Some(_e) = resumed.next_event(Duration::from_millis(200)).unwrap() {
+        let r = resumed.replicated().unwrap();
+        assert!(r.aborted().is_none(), "{r:?}");
+        if let Some(p) = r.prepared() {
+            prepared.push(p.xid().to_vec());
+        }
+    }
+    assert_eq!(
+        prepared,
+        [b"y5".to_vec()],
+        "the x5 shares were decided before the token"
+    );
+}
+
+/// `include_prepares` is refused once the feed has delivered anything: a share already held
+/// would never be queued.
+#[test]
+fn include_prepares_is_refused_after_the_feed_was_read() {
+    let (p, _rv) = pair(31);
+    let mut feed = p.primary.feed().open().unwrap();
+    p.put(b"r");
+    assert!(feed.next_event(Duration::from_secs(2)).unwrap().is_some());
+    assert!(feed.include_prepares().is_err());
+}
+
+/// D338's crash points (the coordinator's three): a promote stopped after its `promoting`
+/// row, after one of two shares' conversion, or after the rows' deletes, then the replica
+/// reopened. Each reopens to a fully promoted file (no replica state, writes allowed), with
+/// both shares in doubt exactly once, and decides them as on the primary.
+#[test]
+fn a_promote_stopped_at_any_step_finishes_at_the_next_open() {
+    use pigeonhole_engine::{PromoteStop, stop_next_promote};
+    for (i, at) in [
+        PromoteStop::AfterMark,
+        PromoteStop::AfterFirstConversion,
+        PromoteStop::BeforeDrop,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut p, rv) = pair(41 + 2 * i as u64);
+        p.prepare(b"y1");
+        let t = p.primary.table("t").unwrap().open().unwrap();
+        let mut txn = p.primary.transaction().unwrap();
+        txn.put(&t, b"k", "f", b"q", b"y2");
+        txn.prepare(b"y2", Durability::GroupSync).unwrap();
+        drop(t);
+        p.sync();
+        stop_next_promote(at);
+        let e = p.replica.promote().unwrap_err();
+        assert!(e.to_string().contains("injected"), "{at:?}: {e}");
+        // Stopped: applies and decides are refused until the promote finishes.
+        assert!(p.replica.decide(b"y1", true).is_err(), "{at:?}");
+        drop(p.replica);
+        let replica = Pigeonhole::open("/r/data.phdb", options(&rv)).unwrap();
+        assert_eq!(
+            replica.replicated_token().unwrap(),
+            None,
+            "{at:?}: promoted"
+        );
+        assert_eq!(replica.info().unwrap().features.ro_compat & 1, 0, "{at:?}");
+        let mut doubt = in_doubt(&replica);
+        doubt.sort();
+        assert_eq!(doubt, [b"y1".to_vec(), b"y2".to_vec()], "{at:?}");
+        assert!(replica.decide(b"y1", true).unwrap().is_some(), "{at:?}");
+        assert!(replica.decide(b"y2", false).unwrap().is_some(), "{at:?}");
+        assert_eq!(get(&replica, b"a").as_deref(), Some(&b"y1"[..]), "{at:?}");
+        assert_eq!(get(&replica, b"k"), None, "{at:?}");
+    }
+}
+
+/// perf2's case: a share whose one participant only read (its batch empty) converts with its
+/// reads held, and decides.
+#[test]
+fn a_share_that_only_read_on_one_shard_converts() {
+    let (mut p, _rv) = pair(53);
+    let t = p.primary.table("t").unwrap().open().unwrap();
+    let mut txn = p.primary.transaction().unwrap();
+    // Rows `a` and `z` sit on different shards (as `prepare` relies on): read one, write the
+    // other.
+    let _ = txn.get(&t, b"a", "f", b"q").unwrap();
+    txn.put(&t, b"z", "f", b"q", b"r1");
+    txn.prepare(b"r1", Durability::GroupSync).unwrap();
+    drop(t);
+    p.sync();
+    p.replica.promote().unwrap();
+    assert_eq!(in_doubt(&p.replica), [b"r1".to_vec()]);
+    assert!(p.replica.decide(b"r1", true).unwrap().is_some());
+    assert_eq!(get(&p.replica, b"z").as_deref(), Some(&b"r1"[..]));
+}

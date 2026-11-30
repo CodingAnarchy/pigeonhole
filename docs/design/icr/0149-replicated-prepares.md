@@ -1,0 +1,118 @@
+# 0149: replicated prepares (D335 PR 4a, D338)
+
+**Status:** D335 PR 4a (feed1248, 2026-11-30); D338. Reviewers: simp724 (txns), perf2 (shard ops), cli692 (D335).
+
+## Change
+
+New hidden calls, all behind a new feature, `__unstable-replicated-prepares` (pigeonhole), and `#[doc(hidden)]` in pigeonhole-engine. All are additive:
+- the engine's `Next` doesn't change (D331's precedent: range drops ride an empty commit);
+- the public `FeedEvent` is `#[non_exhaustive]`;
+- no format, compat bit or WAL type is added.
+
+```rust
+// pigeonhole, #[cfg(feature = "__unstable-replicated-prepares")], #[doc(hidden)]
+impl Feed {
+    /// Delivers external prepares as `FeedEvent::Prepared` once every participant's record
+    /// is durable, and aborts as `FeedEvent::Aborted`, each right after the commit last
+    /// delivered. A replica's follower only.
+    pub fn include_prepares(&mut self);
+}
+pub enum FeedEvent {
+    // ...
+    Prepared(PreparedShare),
+    Aborted(AbortedShare),
+}
+/// An external share in doubt on the primary: its xid, and each participant's share as the
+/// primary logged it (participants, reads, mutations), opaque.
+pub struct PreparedShare { /* xid, Vec<ShareBytes> */ }
+pub struct AbortedShare { /* xid */ }
+
+impl Pigeonhole {
+    /// `promote` (D338) also converts each inert prepared share to a real external PREPARE
+    /// before the replica's state is dropped (below). Its signature doesn't change.
+    pub fn promote(&self) -> Result<()>;
+}
+
+// pigeonhole-engine, #[doc(hidden)]
+impl FeedReader {
+    pub fn include_prepares(&mut self);
+    /// The next prepared share to deliver before the next `try_next`, if any.
+    pub fn take_prepared(&mut self) -> Option<PreparedEvent>;
+    /// The xid of the share the empty commit last delivered aborts (only with
+    /// `include_prepares`).
+    pub fn aborted(&self) -> Option<&[u8]>;
+}
+pub struct PreparedEvent { pub xid: Arc<[u8]>, pub shares: Vec<Vec<u8>> }
+impl Engine {
+    /// Logs an external PREPARE from replicated shares (D338's conversion), through the
+    /// ordinary `submit_prepare_external`: the participants' mutations merged into one
+    /// batch (re-planned on this file's tablets), their logged reads as row-granularity read
+    /// keys, validated against a snapshot taken after `promoting` was set (nothing can commit
+    /// past it, so the validation holds by construction: perf2). It gets the reservation,
+    /// incompat bit 2, the large-value refusal and the durability floor as any prepare does.
+    /// Refused unless the file is promoting.
+    pub fn prepare_replicated(&self, xid: &[u8], shares: &[Vec<u8>]) -> Result<CommitInfo>;
+}
+```
+
+## Semantics
+
+**The feed.**
+- **When a Prepared goes out:** the reader holds an external share until its Decision, as today. With `include_prepares`, once it has read every participant's ExternalPrepare record (the participants list is in each record), it also queues a `Prepared` carrying each participant's share bytes.
+- **Stream order, not current state (simp724's M2 and its correction):** a share whose last participant record is read is always queued as a Prepared. Its decided commit or Aborted follows later in the same stream and deletes the replica's row. Suppressing it by the writer's current state would let a slow copy ack past the prepare's position without holding the share: a coverage hole.
+  - **At a resume from token T, the queue is held until the reader is released, just BEFORE its first emission** (a commit, an abort's empty commit, or a `Pending` caught up to its frontier; simp724: after it would let X's own decided commit, or abort, go out ahead of X's Prepared). Delivery merges by seqno, so by then it has read every Decision with an apply seqno at or below T and every abort at or below T. Reading one drops that share from the queue.
+  - **From the release on, a queued Prepared always goes out before the next emission:** `try_next` returns `Pending` early while one waits (and `wait` doesn't park on it), and the library's `Feed` drains it with `take_prepared` before reading on.
+  - So only shares prepared before T and decided or aborted after T are re-delivered, judged by the WAL alone, and a reader's output never depends on its timing.
+  - After the release, a Decision or abort read is always above what was delivered, so every delivered Prepared is followed by its commit or Aborted.
+  - No registry is read, so a reader process can include prepares too.
+- **When an Aborted goes out (position `(abort_seqno, 0)`, simp724):** an ExternalAbort takes a seqno of its own. With `include_prepares` it's delivered as an empty commit at that seqno, as D331's range drop is, named by a hidden `FeedReader::aborted()` and given to the library as `FeedEvent::Aborted`. A replica's applied position then passes the abort, where today it never did. Only an abort of a share this reader queued a Prepared for is named; others pass as today.
+- **Order:** the library's `Feed` drains the queue before each `try_next`. So an event goes out after the last commit delivered and before the next one, in the order it was read.
+  - **Its position is at or before its records, never after** (perf2). Delivery merges by seqno, so a Prepared can go out ahead of commits whose WAL records precede it. Early is the safe direction: at worst the coverage check (4b) calls a copy uncovered and refuses.
+  - For one xid, a Prepared then an Aborted read before a drain arrive in that order. The replica writes the row and then deletes it.
+- **`include_prepares` is refused once the reader has delivered anything.** A share already held when it's turned on would never be queued. 4b turns it on at stream start.
+- **Duplicates:** a reader that follows again after a recovery or restart re-reads its held shares from the token, so a Prepared can come twice. The inert row's write is idempotent.
+- **Memory:** the queue copies share bytes the reader already holds, bounded by the primary's external in-doubt limits: about twice those per follower, beside the read-ahead budget's note.
+- **Nothing changes for an ordinary subscriber:** a decided share is still delivered as a commit with its xid at its Decision's apply seqno.
+- **On resume:** a token resumes as today. A held share is read again (#2189's in-doubt start rule), so its `Prepared` is delivered again. This is the start-of-stream delivery (§9 item 3), and the replica's inert row makes a repeat idempotent.
+
+**The replicated event.**
+- `ReplicatedEvent` gains `Body::Prepared { xid, shares }` (body tag 3) and `Body::Aborted { xid }` (body tag 4), with no new version byte (numbers.md).
+- Each one's `before == after` is the stream position of the commit last delivered, which `chain` accepts.
+- Its ack position `(s, n)` is the cluster layer's (ICR 0146, PR 4b): the owner's pump counts n per s and carries it beside the event.
+- An older replica refuses an unknown tag. Only a replica that asked for prepares gets one: the map feature `replicated_prepares` (4b).
+- An xid never starts with 0x00 (D336's tag-slot rule).
+
+**The replica's inert record (D338).** `apply_replicated` writes a `Prepared` as the row `prepared/<xid>` in the replica state table (REPLICA_TABLE). Its value is the encoded shares. It's written in the same commit as the run part it ends, with the run's token.
+- **It goes in the same commit:**
+  - a commit part with the xid (the share's decided apply) deletes `prepared/<xid>` in that part's commit;
+  - an `Aborted` deletes it in its own part's commit.
+
+  So a promote never revives a decided share.
+- **No holds and no registry on the replica.** A replica read never sees it: it isn't in the data.
+
+**The promote (D338), in order:**
+1. Write the `promoting` row in REPLICA_TABLE (its own GroupSync commit). From then on the engine refuses `apply_replicated`, from a flag loaded at open from that row as `promoted` is.
+2. For each `prepared/<xid>` row, `prepare_replicated(xid, shares)` at Sync. It returns once every participant's ExternalPrepare is logged and the xid is InDoubt, with incompat bit 2 set as for a live prepare. Its reservation refuses a second prepare of the same xid, which the redo relies on.
+3. Delete every `prepared/` row (one batch).
+   - From step 1 until the promote returns, the engine also refuses `decide` (simp724's M1). A share decided between its InDoubt and step 3, followed by a crash, would leave a row whose xid is Absent, and the redo would prepare a decided share again.
+4. Drop the state table and clear ro_compat bit 0, as `promote` does today. This also removes `promoting`.
+
+**The redo at open (writable).** A file whose REPLICA_TABLE holds `promoting` finishes the promote before the open returns. That runs after the in-doubt reinstall, and before any caller can start a resolver or gate:
+- a `prepared/<xid>` row whose xid is InDoubt (reinstalled from the WAL) is just deleted;
+- a row whose xid is Absent (never logged, or partly logged and dropped as aborted under the torn-tail rule) is prepared again;
+- then steps 3 and 4.
+
+The resolver and gate start only after the open, so no xid is decided while its row still exists (perf2's constraint). A crash at any step therefore reopens to a fully promoted file, with each share in doubt exactly once.
+
+**An older build on a file left mid-promote** isn't supported, because adopted_features forbids a downgrade below `replicated_prepares`. FORMAT.md and the upgrade notes say what happens: such a build doesn't know `promoting`, so it reinstalls the shares already converted as in-doubt prepares (incompat bit 2 lets it open them) and keeps the file a replica that accepts applies, with those shares' holds on rows its applies may write.
+
+**Holds after the conversion:** a converted share's reads and writes are held as any in-doubt share's are, through `reinstall_external_share`'s hold path. The primary's holds had kept conflicting commits out of the feed since the prepare, so validation passes. D336 interplay: a tail replay on the promoted copy is refused on those holds (`Conflict`/`Busy`) until the share is decided; with ICR 0147's MUST 4 (A), the resolver defers while a tail is PENDING and the replay's (b) path drops and applies the tail's copy.
+
+## Why
+- **A separate queue, not a `Next` variant:** `Next` is exhaustive, and changing it breaks the internal line. D331 kept it the same way.
+- **Opaque per-participant shares:** the conversion needs each participant's mutations and reads exactly as the primary logged them. `prepare_replicated` re-plans them on the replica's own shards.
+- **The state table, not a new table:** replica files already carry REPLICA_TABLE and ro_compat bit 0. A new reserved table would need a compat bit (D336 Amendment 4's lesson).
+- **`prepare_external` per share, then the deletes:** a share spans its participant shards, and only the full set of participant records makes it InDoubt at open. So per-shard atomicity of the record and the row delete wouldn't be atomic for the xid (perf2).
+
+## Not in this ICR
+- The cluster's use of these: asking for prepares, the start-of-stream cap, the vote, `feed_head` and MUST 4. That's PR 4b, amending ICR 0146.
