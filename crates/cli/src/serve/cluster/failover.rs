@@ -106,8 +106,28 @@ impl Failovers {
             .collect()
     }
 
+    /// The writer's check found `blocked`: each down partition not failed over, and why.
+    /// A partition that starts being blocked, or whose reason changes kind, or that stops
+    /// being blocked is logged, once per change (#2324): `status` alone showed them.
     fn set_blocked(&self, blocked: BTreeMap<String, String>) {
-        *self.blocked.lock().unwrap_or_else(PoisonError::into_inner) = blocked;
+        let lines = {
+            let mut now = self.blocked.lock().unwrap_or_else(PoisonError::into_inner);
+            let lines = blocked_changes(&now, &blocked);
+            *now = blocked;
+            lines
+        };
+        for line in lines {
+            eprintln!("phdb serve: {line}");
+        }
+    }
+
+    /// This node is no longer the writer: its blocked reasons go, unlogged (they weren't
+    /// resolved, only no longer this node's to report).
+    fn clear_blocked(&self) {
+        self.blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Partition `id`'s last blocked reason, if any.
@@ -964,7 +984,7 @@ impl Node {
     pub(crate) async fn maybe_fail_over(self: &Arc<Self>) {
         let Ok(map) = self.get_map() else { return };
         if schema::writer(&map) != self.id || self.writer_may_change(&map).is_err() {
-            self.failovers.set_blocked(BTreeMap::new());
+            self.failovers.clear_blocked();
             return;
         }
         let now = self.grants.clock().now();
@@ -1456,9 +1476,94 @@ impl Promoter for NodeOps {
     }
 }
 
+/// The log lines for the writer's blocked partitions going from `old` to `new` (#2324): one
+/// for each partition newly blocked, blocked for a different kind of reason, or no longer
+/// blocked. Reasons are compared by [`reason_kind`], so one whose numbers move each round
+/// (how stale a copy is, a seqno) logs once.
+fn blocked_changes(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (id, why) in new {
+        match old.get(id) {
+            Some(was) if reason_kind(was) == reason_kind(why) => {}
+            _ => lines.push(format!("partition {id} can't fail over: {why}")),
+        }
+    }
+    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+        lines.push(format!(
+            "partition {id} is no longer blocked from failing over (back, or failed over)"
+        ));
+    }
+    lines
+}
+
+/// `why` with each number that stands alone (not part of a name such as `n1`) masked: a
+/// blocked reason's kind.
+fn reason_kind(why: &str) -> String {
+    let mut out = String::with_capacity(why.len());
+    let mut prev: Option<char> = None;
+    let mut masking = false;
+    for c in why.chars() {
+        if c.is_ascii_digit() {
+            if masking {
+                prev = Some(c);
+                continue;
+            }
+            if !prev.is_some_and(|p| p.is_alphanumeric() || p == '_') {
+                out.push('#');
+                masking = true;
+                prev = Some(c);
+                continue;
+            }
+        } else {
+            masking = false;
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2324: a blocked partition logs when it blocks, when its reason changes kind and when
+    /// it clears, not each round its numbers move.
+    #[test]
+    fn a_blocked_reason_logs_once_per_change_of_kind() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let stale =
+            |ms: u64| format!("no fresh replica (b: {ms} ms staler than the owner's last renewal)");
+        let none = map(&[]);
+        let first = map(&[("p3", &stale(2012))]);
+        assert_eq!(
+            blocked_changes(&none, &first),
+            [format!("partition p3 can't fail over: {}", stale(2012))]
+        );
+        // The same kind, its number moved: nothing.
+        assert!(blocked_changes(&first, &map(&[("p3", &stale(2513))])).is_empty());
+        // Another kind: a line.
+        let other = map(&[("p3", "no fresh replica (b: didn't answer)")]);
+        assert_eq!(blocked_changes(&first, &other).len(), 1);
+        // A name's digits are part of the kind: n1 → n2 is a change.
+        let n1 = map(&[("p3", "no fresh replica (n1: didn't answer)")]);
+        let n2 = map(&[("p3", "no fresh replica (n2: didn't answer)")]);
+        assert_eq!(blocked_changes(&n1, &n2).len(), 1);
+        // Cleared: a line.
+        assert_eq!(
+            blocked_changes(&other, &none),
+            ["partition p3 is no longer blocked from failing over (back, or failed over)"]
+        );
+        assert_eq!(
+            reason_kind("epoch 12, seqno 7 at n3"),
+            "epoch #, seqno # at n3"
+        );
+    }
 
     fn down(id: &str, kept: Option<&str>) -> Down {
         Down {
