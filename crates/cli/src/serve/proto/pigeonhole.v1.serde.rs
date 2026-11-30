@@ -17775,6 +17775,9 @@ impl serde::Serialize for MoveStatus {
         if !self.follower_waiting.is_empty() {
             len += 1;
         }
+        if self.source_head_seqno != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.MoveStatus", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -17826,6 +17829,11 @@ impl serde::Serialize for MoveStatus {
         if !self.follower_waiting.is_empty() {
             struct_ser.serialize_field("follower_waiting", &self.follower_waiting)?;
         }
+        if self.source_head_seqno != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("source_head_seqno", ToString::to_string(&self.source_head_seqno).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -17857,6 +17865,8 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
             "dropped",
             "follower_waiting",
             "followerWaiting",
+            "source_head_seqno",
+            "sourceHeadSeqno",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -17875,6 +17885,7 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
             FenceSeqno,
             Dropped,
             FollowerWaiting,
+            SourceHeadSeqno,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -17910,6 +17921,7 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
                             "fenceSeqno" | "fence_seqno" => Ok(GeneratedField::FenceSeqno),
                             "dropped" => Ok(GeneratedField::Dropped),
                             "followerWaiting" | "follower_waiting" => Ok(GeneratedField::FollowerWaiting),
+                            "sourceHeadSeqno" | "source_head_seqno" => Ok(GeneratedField::SourceHeadSeqno),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -17943,6 +17955,7 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
                 let mut fence_seqno__ = None;
                 let mut dropped__ = None;
                 let mut follower_waiting__ = None;
+                let mut source_head_seqno__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -18035,6 +18048,14 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
                             }
                             follower_waiting__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::SourceHeadSeqno => {
+                            if source_head_seqno__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sourceHeadSeqno"));
+                            }
+                            source_head_seqno__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(MoveStatus {
@@ -18052,6 +18073,7 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
                     fence_seqno: fence_seqno__.unwrap_or_default(),
                     dropped: dropped__.unwrap_or_default(),
                     follower_waiting: follower_waiting__.unwrap_or_default(),
+                    source_head_seqno: source_head_seqno__.unwrap_or_default(),
                 })
             }
         }
