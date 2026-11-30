@@ -245,6 +245,14 @@ impl Node {
             _ => {
                 self.on_old_node(n, &p.id, OldNodeStep::Drop).await?;
                 self.replays.count_auto(&p.id, "dropped");
+                // Logged before the add, so a crash between the two leaves a line that says
+                // where the file went and that the node still needs adding (ai1249 on #2316).
+                eprintln!(
+                    "phdb serve: node {n}'s old file of partition {} moved aside there (its \
+                     tail is {}); adding the node to the partition's replicas",
+                    p.id,
+                    e.tail_state().as_str_name()
+                );
                 self.owe_rejoin(&key);
                 self.add_replica(p, e).await?;
                 self.forget_rejoin(&key);
