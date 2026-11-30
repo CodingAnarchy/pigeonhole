@@ -2,8 +2,8 @@
 //! owns p3, a follows it as its replica, and b only grants.
 
 use super::replicas::{
-    FOLLOW, code_of, copy_of, copy_why, metrics_at, owned_row, put_in, set_replicas, table_on_p3,
-    three_leased, write_acked,
+    FOLLOW, code_of, copy_of, copy_why, metrics_at, node_runtime, owned_row, put_in, set_replicas,
+    table_on_p3, three_leased, write_acked,
 };
 use super::*;
 use crate::serve::proto::{
@@ -39,7 +39,7 @@ fn follow_p3(rt: &tokio::runtime::Runtime, ports: &[u16]) {
             },
         )
         .await;
-        table_on_p3(ports[0]).await;
+        table_on_p3(ports).await;
         let first = put_in(ports[1], "r", "k1").await;
         set_replicas(ports[0], "p3", &["a"]).await;
         eventually_why(FOLLOW, "a's replica of p3 to follow c", async || {
@@ -65,14 +65,6 @@ struct Restartable {
     runtimes: Vec<Option<tokio::runtime::Runtime>>,
     stops: Vec<Option<tokio::sync::oneshot::Sender<()>>>,
     dbs: Vec<Option<pigeonhole::Pigeonhole>>,
-}
-
-fn node_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 impl Restartable {
@@ -168,7 +160,12 @@ async fn set_policy(
         let expected = m.map_version;
         m.map_version += 1;
         for q in m.partitions.iter_mut().filter(|q| q.id == p) {
+            // D335 PR 3b: a raise is its first step, the old k kept for failover.
+            let old = crate::serve::cluster::map::failover_acks(q);
             q.replica_acks = k;
+            if k > old {
+                q.replica_acks_failover = Some(old);
+            }
             q.replica_ack_policy = policy as i32;
         }
         match client(a)
@@ -336,12 +333,29 @@ fn an_async_partition_answers_uncovered_only_once_a_majority_recorded_its_fallba
             .and_then(|lp| lp.degraded_from)
             .unwrap()
             .seqno;
+        // A majority recorded it before writes went uncovered (`ReplicaAcks::marked` needs a
+        // majority's synced echo), so at least 2 of the 3 hold it already (audit120's S1 on
+        // #2326). The third grantor records it on its own grant, which may come in a later
+        // round.
+        let mut recorded = Vec::new();
         for &port in &ports {
-            assert_eq!(
-                record_at(port, "p3").await,
-                (DegradedState::Flagged, Some(from)),
-                "node at {port}"
-            );
+            recorded.push(record_at(port, "p3").await);
+        }
+        let flagged = recorded
+            .iter()
+            .filter(|&&r| r == (DegradedState::Flagged, Some(from)))
+            .count();
+        assert!(flagged >= 2, "no majority's record at {from}: {recorded:?}");
+        for &port in &ports {
+            eventually_why(
+                FOLLOW,
+                "every node to record p3's fallback",
+                async || match record_at(port, "p3").await {
+                    r if r == (DegradedState::Flagged, Some(from)) => Ok(()),
+                    other => Err(format!("node at {port}: {other:?}")),
+                },
+            )
+            .await;
         }
         let text = metrics_at(ports[2]).await;
         assert!(

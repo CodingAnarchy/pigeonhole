@@ -5131,9 +5131,9 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
    - a logged commit tagged with its origin;
    - changes as logged beside a transaction's ordinary writes;
    - a transaction's raw row read with delete markers.
-2. The fork token, the event's tail state and the guards (proto numbers assigned: `FailoverEvent` 14–17, `TailState`, `LocalPartition` 39–40, map feature `tail_replay`).
-3. The source, the replay, `replay-tail` and the feed's origin.
-4. Automatic replay and rejoin, metrics and the guide.
+2. The fork token, the event's tail state and the guards (proto numbers assigned: `FailoverEvent` 14–17, `TailState`, `LocalPartition` 39–40, map feature `tail_replay`). Done in #2239.
+3. The source, the replay, `replay-tail` and the feed's origin. Done in #2265 (3a) and #2294 (3b, Amendment 3, with #2277 and #2280).
+4. Automatic replay and rejoin, metrics and the guide: `ClusterMap.replay_tails = 19`, `Partition.replay_tail = 16` and D330's reserved `failover_rejoin` activated (ICR 0147's PR 4 section). Done in PR 4.
 
 **Rejected.**
 - *Replaying from a second replica that applied past the fork:* its feed is in its own numbering, and it can't name an origin per commit.

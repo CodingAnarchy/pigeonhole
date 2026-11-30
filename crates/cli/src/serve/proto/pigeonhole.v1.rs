@@ -7432,8 +7432,12 @@ pub struct ClusterMap {
     /// unless the partition opts out (`Partition.failover`).
     #[prost(bool, tag = "11")]
     pub failover: bool,
-    /// D330: reserved for an old owner rejoining as a replica on its own (the owner's Q4); a
-    /// map setting it is refused in 1.3.0, where the operator rejoins it.
+    /// D330's reserved flag, activated by D336 PR 4 (the owner's Q3): a failover's old owner
+    /// rejoins its partition as a replica on its own, once the event's tail is DONE or
+    /// DISCARDED. The map's writer adds the node to `Partition.replicas` while the node still
+    /// holds the old file the event names, closed, and no tail source of it; its copy's
+    /// bootstrap replaces that file. Off: the operator rejoins it, as in 1.3. Set only once
+    /// every node keeps `tail_replay`.
     #[prost(bool, tag = "12")]
     pub failover_rejoin: bool,
     /// D330: the failovers and writer elections this map records, oldest first: the last 16
@@ -7467,6 +7471,12 @@ pub struct ClusterMap {
     /// node is refused: running a node below the cluster's adopted features is unsupported.
     #[prost(string, repeated, tag = "18")]
     pub adopted_features: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// D336 PR 4 (the owner's Q1): the map's writer replays each PENDING old owner's tail on
+    /// its own, as `phdb cluster replay-tail` does, and sets it DONE. Off by default;
+    /// `Partition.replay_tail` overrides it per partition. Set only once every node keeps
+    /// `tail_replay`.
+    #[prost(bool, tag = "19")]
+    pub replay_tails: bool,
 }
 /// D332: the balancer's bounds. A field at 0 takes the default given.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -7795,6 +7805,24 @@ pub struct Partition {
     /// (`map_features`: `replica_ack_policy`).
     #[prost(enumeration = "ReplicaAckPolicy", tag = "13")]
     pub replica_ack_policy: i32,
+    /// D335 PR 3b: replicas being removed from P while `replica_acks` is set. The owner no
+    /// longer counts their acknowledgements, and failover still counts them, until the owner
+    /// reports `acks_settled_version` at or past the map's version; the map's writer then drops
+    /// them, and their copies close. Each a node id not in `replicas` and not P's `node`, none
+    /// twice; a node removed from the map may stay here (it then never answers a failover's
+    /// survey). Set by the writer, or by `phdb cluster set-map`.
+    #[prost(string, repeated, tag = "14")]
+    pub replicas_leaving: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// D335 PR 3b: the `replica_acks` a failover of P uses while a raise of `replica_acks` is
+    /// settling: the old, lower value, until the owner reports `acks_settled_version` at or
+    /// past the map's version; the writer then clears it. Absent: failover uses
+    /// `replica_acks`.
+    #[prost(uint32, optional, tag = "15")]
+    pub replica_acks_failover: ::core::option::Option<u32>,
+    /// D336 PR 4: whether the writer replays P's old owners' tails on its own, over the map's
+    /// `replay_tails`. Unset follows the map's.
+    #[prost(bool, optional, tag = "16")]
+    pub replay_tail: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TablePlacement {
@@ -8201,6 +8229,13 @@ pub struct LocalPartition {
     /// last one since the node started; absent when none ran.
     #[prost(message, optional, tag = "42")]
     pub replay: ::core::option::Option<ReplayProgress>,
+    /// D335 PR 3b, on the partition's owner: the newest map version under whose `replicas` and
+    /// `replica_acks` every write it acknowledged is held. With no change of either it is the
+    /// map's version; after one, it reaches the new map's version once `replica_acks` of the
+    /// new replicas acknowledged every write answered before. 0 at `replica_acks` 0 on a build
+    /// before it.
+    #[prost(uint64, tag = "43")]
+    pub acks_settled_version: u64,
 }
 /// D336 PR 3: an owner's replay of an old owner's tail, as it stands.
 #[derive(Clone, PartialEq, ::prost::Message)]

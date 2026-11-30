@@ -402,7 +402,10 @@ mod tests {
     /// on b.
     fn map() -> ClusterMap {
         let part = |id: &str, node: &str, epoch| Partition {
+            replay_tail: None,
             replica_ack_policy: 0,
+            replicas_leaving: Vec::new(),
+            replica_acks_failover: None,
             replica_acks: 0,
             moves_history: Default::default(),
             pinned: Default::default(),
@@ -419,6 +422,7 @@ mod tests {
             balance: Default::default(),
             balancer: Default::default(),
             balancer_events: Default::default(),
+            replay_tails: false,
             adopted_features: Vec::new(),
             cluster_id: "c1".into(),
             map_version: 7,
