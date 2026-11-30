@@ -532,7 +532,9 @@ impl Node {
             super::identity::read_file(&path).map(|i| i.map(|i| i.epoch))
         })
         .await
-        .ok()?;
+        // A read that didn't finish is one that couldn't tell: refused, as below
+        // (feed1248 on #2349).
+        .unwrap_or_else(|e| Err(e.to_string()));
         match epoch {
             // No file here: nothing to drop, nor to keep.
             Ok(None) => None,
