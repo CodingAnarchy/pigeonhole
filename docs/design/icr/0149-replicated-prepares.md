@@ -64,7 +64,8 @@ impl Engine {
   - **From the release on, a queued Prepared always goes out before the next emission:** `try_next` returns `Pending` early while one waits (and `wait` doesn't park on it), and the library's `Feed` drains it with `take_prepared` before reading on.
   - So only shares prepared before T and decided or aborted after T are re-delivered, judged by the WAL alone, and a reader's output never depends on its timing.
   - After the release, a Decision or abort read is always above what was delivered, so every delivered Prepared is followed by its commit or Aborted.
-  - No registry is read, so a reader process can include prepares too.
+  - No registry is read: the order is the WAL's alone.
+- **A prepare wakes the readers that include prepares (simp724's live-share test on #2337):** a logged prepare moves no seqno, so the reader's idle shortcut (no commit since its last read) and its waits (on the commit watermark) would leave it unread until an unrelated commit. The coordinator shard bumps `Feed::prepares_logged` and wakes `Feed::prepare_waiters` once every share is logged; a reader that includes prepares registers on that list, re-reads when the count moved since its last read, and re-checks it after registering. So `include_prepares` is refused in a reader process, which can't see the count: a replica's follower runs in the writer.
 - **When an Aborted goes out (position `(abort_seqno, 0)`, simp724):** an ExternalAbort takes a seqno of its own. With `include_prepares` it's delivered as an empty commit at that seqno, as D331's range drop is, named by a hidden `FeedReader::aborted()` and given to the library as `FeedEvent::Aborted`. A replica's applied position then passes the abort, where today it never did. Only an abort of a share this reader queued a Prepared for is named; others pass as today.
 - **Order:** the library's `Feed` drains the queue before each `try_next`. So an event goes out after the last commit delivered and before the next one, in the order it was read.
   - **Its position is at or before its records, never after** (perf2). Delivery merges by seqno, so a Prepared can go out ahead of commits whose WAL records precede it. Early is the safe direction: at worst the coverage check (4b) calls a copy uncovered and refuses.
@@ -114,5 +115,10 @@ The resolver and gate start only after the open, so no xid is decided while its 
 - **The state table, not a new table:** replica files already carry REPLICA_TABLE and ro_compat bit 0. A new reserved table would need a compat bit (D336 Amendment 4's lesson).
 - **`prepare_external` per share, then the deletes:** a share spans its participant shards, and only the full set of participant records makes it InDoubt at open. So per-shard atomicity of the record and the row delete wouldn't be atomic for the xid (perf2).
 
+**In-doubt limits:** the conversion's prepares count against the promoted copy's own in-doubt limits (`in_doubt_limits`, `--txn-max-in-doubt`). A replica's limits must be at least its primary's, or a promote stops at the conversion, refusing with a message to raise them and promote again (perf2).
+
 ## Not in this ICR
-- The cluster's use of these: asking for prepares, the start-of-stream cap, the vote, `feed_head` and MUST 4. That's PR 4b, amending ICR 0146.
+- The cluster's use of these: asking for prepares, the start-of-stream cap, the vote, `feed_head` and MUST 4. That's PR 4b, amending ICR 0146. Three points it must keep (cli692 on #2337):
+  - a Prepared's ack isn't durable at its n: after a restart the copy re-acks `(T, 0)`, below what it acked, so the owner's frontier must accept a lower re-ack (D335's "replace even lower");
+  - `feed_head` must count prepares: the pump's highest `(s, n)` assigned;
+  - the vote's position is the first send's `(s, n)`, and a re-delivery is never lower.

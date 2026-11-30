@@ -10312,6 +10312,10 @@ impl ShardState {
             self.shared.metrics[usize::from(self.id.0)]
                 .external_prepares
                 .fetch_add(1, Ordering::Relaxed);
+            // ICR 0149: feeds that include prepares deliver it now; it moves no seqno.
+            if let Some(feed) = &self.shared.feed {
+                feed.note_prepare_logged();
+            }
             self.shared.external.install(
                 &ext.xid,
                 ExternalEntry {

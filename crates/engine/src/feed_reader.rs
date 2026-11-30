@@ -857,6 +857,9 @@ pub struct FeedReader {
     aborts: BTreeMap<Seqno, Arc<[u8]>>,
     out_aborted: Option<Arc<[u8]>>,
     aborted_seqno: Seqno,
+    /// The writer's `prepares_logged` when the streams were last read (ICR 0149): the idle
+    /// shortcut holds only while it hasn't moved.
+    prepares_seen: u64,
     expired: Option<Expiry>,
     /// An error that ended the reader once a commit was already taken (a blob value that
     /// couldn't be read): every later call fails, since going on would skip that commit.
@@ -1067,6 +1070,7 @@ impl FeedReader {
             aborts: BTreeMap::new(),
             out_aborted: None,
             aborted_seqno: 0,
+            prepares_seen: 0,
         };
         let token_start = matches!(spec.start, FeedStart::Token(_));
         // A feed of every table: the catalog its start reflects, for `Now` and a snapshot
@@ -1387,6 +1391,11 @@ impl FeedReader {
         on_hold_list: &mut bool,
     ) -> bool {
         let target = self.frontier.saturating_add(1);
+        // ICR 0149: a prepare logged moves no seqno, so it wakes a list of its own.
+        if self.include_prepares {
+            feed.wait_for_prepare(self.key, waker);
+            *on_hold_list = true;
+        }
         if held {
             // The feed's own holds (or a catalog change's) keep the frontier below the
             // watermark: park on the hold list, which their release wakes, rather than poll
@@ -1411,7 +1420,19 @@ impl FeedReader {
         // a wake that found the list empty is seen here (simp724's W2 on #1533); then a
         // publish that missed the registration.
         self.catalog_wake_missed(feed)
+            || self.prepare_logged_since()
             || self.shm.written_seqno(self.durable, self.tables.is_empty()) >= target
+    }
+
+    /// Whether an external prepare was logged since the streams were last read (ICR 0149;
+    /// only with `include_prepares`).
+    #[inline]
+    fn prepare_logged_since(&self) -> bool {
+        self.include_prepares
+            && self
+                .writer
+                .as_ref()
+                .is_some_and(|f| f.prepares_logged() != self.prepares_seen)
     }
 
     fn lend(&self, polled: Polled) -> Next<'_> {
@@ -1522,6 +1543,13 @@ impl FeedReader {
     /// Refused once anything was delivered: a share already held would never be queued.
     #[doc(hidden)]
     pub fn include_prepares(&mut self) -> Result<()> {
+        // A prepare moves no seqno: only the writer's own count of them shows one was
+        // logged, which a reader process can't see.
+        if self.writer.is_none() {
+            return Err(Error::Unsupported(
+                "include_prepares in a reader process: a replica's follower runs in the writer",
+            ));
+        }
         if self.polls != 0 {
             return Err(Error::InvalidArgument(
                 "include_prepares after the feed was read".into(),
@@ -1585,9 +1613,6 @@ impl FeedReader {
             Some(k) => {
                 self.settled = self.settled.split_off(&k);
                 self.decided_early = self.decided_early.split_off(&k);
-                // Every record below `k` is read: a share below it still missing records is a
-                // fragment of one decided before the re-read's start (simp724 on #2337).
-                self.prepare_parts.retain(|&id, _| id >= k);
             }
             None => {
                 self.settled.clear();
@@ -1895,6 +1920,7 @@ impl FeedReader {
         if self.read_through == Some(frontier)
             && !self.rechecking
             && self.held.values().all(|h| h.external)
+            && !self.prepare_logged_since()
         {
             if self.shm.is_stale() {
                 return Err(Error::SnapshotExpired);
@@ -1909,6 +1935,10 @@ impl FeedReader {
                 }
             }
             return Ok(self.pending_state());
+        }
+        if self.include_prepares {
+            // Before the reads: a prepare logged while they run is seen at the next poll.
+            self.prepares_seen = self.writer.as_ref().map_or(0, |f| f.prepares_logged());
         }
         loop {
             self.stream_reads += 1;

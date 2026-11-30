@@ -2603,25 +2603,19 @@ impl Engine {
             .commit_blocking_with(batch, Some(Durability::GroupSync), xid)
     }
 
-    /// Commits a replicated prepare's inert row, or its delete, with the replica's state
-    /// after it (D335 PR 4a, D338, ICR 0149): `shares` `Some` writes `prepared/<xid>`, `None`
-    /// deletes it (an abort). Its own GroupSync commit, as a run's part. Not part of the
+    /// Appends a replicated prepare's inert row, or with `None` its delete, to a replicated
+    /// run's `batch` (D335 PR 4a, D338, ICR 0149): it commits with the run's part through
+    /// [`apply_replicated_with`](Self::apply_replicated_with), under its gate and its
+    /// `promoting` check (cli692's Q1 on #2337: no commit of its own). Not part of the
     /// stable API.
     #[doc(hidden)]
-    pub fn apply_replicated_share(
+    pub fn push_replicated_share(
         &self,
+        batch: &mut WriteBatch,
         xid: &[u8],
         shares: Option<&[u8]>,
-        state: &[u8],
-    ) -> Result<CommitInfo> {
-        let _gate = self.inner.apply_gate();
-        self.inner.refuse_promoting_apply()?;
-        let mut batch = WriteBatch::new();
-        push_prepared_row(&mut batch, xid, shares)?;
-        self.push_replication_state(&mut batch, state)?;
-        self.inner.shared.refuse_blocking_on_driver("commit")?;
-        self.inner
-            .commit_blocking_with(batch, Some(Durability::GroupSync), None)
+    ) -> Result<()> {
+        push_prepared_row(batch, xid, shares)
     }
 
     /// Commits `batch`, every mutation [`push_logged`](WriteBatch::push_logged), on a

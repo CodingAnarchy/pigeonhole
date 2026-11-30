@@ -666,27 +666,29 @@ fn commit_part(
     Ok(state)
 }
 
-/// Applies a prepared share's inert row, or an abort's delete (D338, ICR 0149), with the
-/// state after it, in a commit of its own.
+/// The xid of a prepared share's or an abort's event (ICR 0149).
+fn share_xid(event: &ReplicatedEvent) -> Option<&[u8]> {
+    match &event.body {
+        Body::Prepared(p) => Some(&p.xid),
+        Body::Aborted(a) => Some(&a.xid),
+        _ => None,
+    }
+}
+
+/// Appends a prepared share's inert row, or an abort's delete, to a run's part (D338, ICR
+/// 0149).
 #[cold]
 #[inline(never)]
-fn apply_share(engine: &Engine, event: &ReplicatedEvent) -> Result<State> {
-    let state = State {
-        primary: primary_of(&event.token),
-        after: event.after,
-        token: Some(event.token.clone()),
-    };
+fn push_share(engine: &Engine, batch: &mut WriteBatch, event: &ReplicatedEvent) -> Result<()> {
     match &event.body {
         Body::Prepared(p) => {
             let value = pigeonhole_engine::encode_prepared_shares(&p.shares);
-            engine.apply_replicated_share(&p.xid, Some(&value), &state.encode())?;
+            engine.push_replicated_share(batch, &p.xid, Some(&value))?;
         }
-        Body::Aborted(a) => {
-            engine.apply_replicated_share(&a.xid, None, &state.encode())?;
-        }
+        Body::Aborted(a) => engine.push_replicated_share(batch, &a.xid, None)?,
         _ => unreachable!("only a share's events"),
     }
-    Ok(state)
+    Ok(())
 }
 
 /// The replica state `engine`'s cell holds; `None` on a database that isn't a replica.
@@ -1040,6 +1042,8 @@ impl Pigeonhole {
     fn apply_run(engine: &Engine, run: &[ReplicatedEvent]) -> Result<State> {
         let mut batch = WriteBatch::new();
         let mut cells: HashSet<Cell<'_>> = HashSet::new();
+        // The shares whose inert row this part writes or deletes (ICR 0149).
+        let mut share_rows: HashSet<&[u8]> = HashSet::new();
         let mut max_ts = 0;
         let mut part_end: Option<&ReplicatedEvent> = None;
         let cap = engine.max_replicated_part_bytes();
@@ -1049,21 +1053,23 @@ impl Pigeonhole {
             // callgrind). A part committed before it stays, with its own token: the replica
             // has applied the run up to there, and resumes from it.
             let Body::Commit { changes, .. } = &event.body else {
-                // D338 (ICR 0149): a prepared share's inert row, or an abort's delete, is a
-                // part of its own with the state after it, after the part before it.
-                if matches!(event.body, Body::Prepared(_) | Body::Aborted(_)) {
-                    if let Some(end) = part_end.take()
-                        && !batch.is_empty()
+                // D338 (ICR 0149): a prepared share's inert row, or an abort's delete, rides
+                // the part (cli692's Q1 on #2337), committed with it. A decided share's part
+                // (an xid) is kept apart, and a second change to one share's row starts a new
+                // part.
+                if let Some(xid) = share_xid(event) {
+                    if let Some(end) = part_end
+                        && (end.xid().is_some() || share_rows.contains(xid))
                     {
                         commit_part(engine, std::mem::take(&mut batch), end, max_ts)?;
                         cells.clear();
+                        share_rows.clear();
                         max_ts = 0;
                         part_bytes = 0;
                     }
-                    let state = apply_share(engine, event)?;
-                    if std::ptr::eq(event, run.last().expect("a non-empty run")) {
-                        return Ok(state);
-                    }
+                    push_share(engine, &mut batch, event)?;
+                    share_rows.insert(xid);
+                    part_end = Some(event);
                     continue;
                 }
                 return Err(invalid(
@@ -1089,6 +1095,7 @@ impl Pigeonhole {
             {
                 commit_part(engine, std::mem::take(&mut batch), end, max_ts)?;
                 cells.clear();
+                share_rows.clear();
                 max_ts = 0;
                 part_bytes = 0;
             }

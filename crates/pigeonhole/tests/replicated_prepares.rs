@@ -353,3 +353,71 @@ fn a_share_that_only_read_on_one_shard_converts() {
     assert!(p.replica.decide(b"r1", true).unwrap().is_some());
     assert_eq!(get(&p.replica, b"z").as_deref(), Some(&b"r1"[..]));
 }
+
+/// perf2 on #2337: an application-owned open of a file left mid-promote sets the promoting
+/// flag (its shards don't run yet, so the open doesn't finish it): an apply is refused naming
+/// `promote`, a decide is `Busy` (the resolver retries), and the caller's `promote` finishes
+/// it, each share in doubt once and the replica state gone.
+#[test]
+fn an_application_owned_open_of_a_file_left_mid_promote_refuses_until_promote() {
+    use pigeonhole::{AppOwned, ErrorCode};
+    use pigeonhole_engine::{PromoteStop, stop_next_promote};
+    let (mut p, rv) = pair(61);
+    p.prepare(b"z1");
+    p.sync();
+    stop_next_promote(PromoteStop::AfterMark);
+    assert!(p.replica.promote().is_err());
+    drop(p.replica);
+    // The next events the replica would apply.
+    {
+        let t = p.primary.table("t").unwrap().open().unwrap();
+        let mut txn = p.primary.transaction().unwrap();
+        txn.put(&t, b"more", "f", b"q", b"v");
+        txn.commit().unwrap();
+    }
+    let mut events = Vec::new();
+    while p
+        .feed
+        .next_event(Duration::from_millis(200))
+        .unwrap()
+        .is_some()
+    {
+        events.push(p.feed.replicated().unwrap());
+    }
+    let AppOwned { db, shards, .. } =
+        Pigeonhole::open_application_owned("/r/data.phdb", options(&rv)).unwrap();
+    let threads: Vec<_> = shards
+        .into_iter()
+        .map(|mut shard| {
+            std::thread::spawn(move || {
+                let me = std::thread::current();
+                shard.set_wakeup(Box::new(move || me.unpark()));
+                loop {
+                    while shard.run_once(Duration::from_micros(200)) {}
+                    if let Some(closed) = shard.closed() {
+                        return closed;
+                    }
+                    match shard.next_wakeup() {
+                        Some(due) => std::thread::park_timeout(due),
+                        None => std::thread::park(),
+                    }
+                }
+            })
+        })
+        .collect();
+    let e = db
+        .apply_replicated(&events, events.last().unwrap().token())
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument, "{e}");
+    assert!(e.to_string().contains("promote"), "{e}");
+    let e = db.decide(b"z1", true).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Busy, "{e}");
+    db.promote().unwrap();
+    assert_eq!(db.replicated_token().unwrap(), None);
+    assert_eq!(in_doubt(&db), [b"z1".to_vec()]);
+    assert!(db.decide(b"z1", true).unwrap().is_some());
+    db.close().unwrap();
+    for t in threads {
+        t.join().unwrap().unwrap();
+    }
+}
