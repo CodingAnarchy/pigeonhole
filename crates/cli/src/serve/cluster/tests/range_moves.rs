@@ -635,6 +635,26 @@ fn taken(seam: &std::sync::Mutex<Vec<super::super::range_follow::HeldChunk>>, di
     !seam.lock().unwrap().iter().any(|((d, _), _)| d == dir)
 }
 
+/// Waits for move `mv1`'s follower on p2's node `port` to get as far as `reached` says,
+/// after that node restarted. While the source has no lease (seen under load after the
+/// target's stop), the follower asks again on its own schedule, 50 ms doubling to 5 s
+/// (`range_follow`'s backoff): its next try can be later than [`eventually`]'s 5 s, which
+/// ran out on CI (#2321). That timer is the only bound on it, so this waits 30 s, and a
+/// wait that runs out names the move's status.
+async fn follower_reaches(
+    port: u16,
+    what: &str,
+    reached: impl Fn(&crate::serve::proto::MoveStatus) -> bool,
+) {
+    eventually_why(Duration::from_secs(30), what, async || {
+        match move_status(port, "p2", "mv1").await {
+            Some(s) if reached(&s) => Ok(()),
+            s => Err(format!("{s:?}")),
+        }
+    })
+    .await;
+}
+
 /// The records move `mv1`'s copy has written in `db` (the head's `n`).
 fn records(db: &pigeonhole::Pigeonhole) -> Option<Vec<u8>> {
     db.table(super::super::identity::TABLE)
@@ -1001,22 +1021,12 @@ fn a_target_restarted_between_chunks_and_in_its_catch_up_resumes_and_counts_once
     });
     let (stop_b, db_b) = restart(stop_b, db_b);
     rt.block_on(async {
-        eventually("b's new follower copies the rest", async || {
-            move_status(b, "p2", "mv1")
-                .await
-                .is_some_and(|s| s.copy_done)
-        })
-        .await;
+        follower_reaches(b, "b's new follower copies the rest", |s| s.copy_done).await;
         push(&ports, &moving(&base, v + 2, Some(MovePhase::CatchingUp))).await;
         for _ in 0..5 {
             incr("d", 1).await;
         }
-        eventually("b's catch-up starts", async || {
-            move_status(b, "p2", "mv1")
-                .await
-                .is_some_and(|s| s.source_applied_seqno > 0)
-        })
-        .await;
+        follower_reaches(b, "b's catch-up starts", |s| s.source_applied_seqno > 0).await;
     });
     let (_stop_b, db_b) = restart(stop_b, db_b);
     rt.block_on(async {
@@ -1028,10 +1038,8 @@ fn a_target_restarted_between_chunks_and_in_its_catch_up_resumes_and_counts_once
         let mut handed = moving(&base, v + 4, Some(MovePhase::HandedOver));
         handed.moves[0].final_seqno = last;
         push(&ports, &handed).await;
-        eventually("b's catch-up passes the move's last seqno", async || {
-            move_status(b, "p2", "mv1")
-                .await
-                .is_some_and(|s| s.source_applied_seqno >= last)
+        follower_reaches(b, "b's catch-up passes the move's last seqno", |s| {
+            s.source_applied_seqno >= last
         })
         .await;
         let mut cleaning = moving(&base, v + 5, Some(MovePhase::Cleaning));
