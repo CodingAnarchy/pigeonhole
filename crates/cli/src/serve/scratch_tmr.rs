@@ -57,3 +57,32 @@ pub(crate) fn through(tag: &str, last: &AtomicU64, to: u64) {
         range(tag, from + 1, to);
     }
 }
+
+/// `PHDB_SCRATCH_ACKRT=1`: the owner's `FollowAcked` ack readers run on one runtime of their
+/// own (a current-thread runtime on its own thread, created by the first stream from a
+/// request worker, so with a network worker's CPUs), not the request runtime. The ceiling
+/// of taking the ack reader's scheduling off the shared workers.
+pub(crate) fn ack_runtime() -> Option<tokio::runtime::Handle> {
+    static RT: OnceLock<Option<tokio::runtime::Handle>> = OnceLock::new();
+    RT.get_or_init(|| {
+        if !std::env::var("PHDB_SCRATCH_ACKRT").is_ok_and(|v| v == "1") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("phdb-scratch-acks".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("scratch ack runtime");
+                let _ = tx.send(rt.handle().clone());
+                rt.block_on(std::future::pending::<()>());
+            })
+            .expect("scratch ack thread");
+        let h = rx.recv().expect("scratch ack runtime handle");
+        eprintln!("SCRATCH: FollowAcked ack readers on their own runtime");
+        Some(h)
+    })
+    .clone()
+}

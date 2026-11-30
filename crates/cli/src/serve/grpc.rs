@@ -1047,7 +1047,10 @@ impl proto::replication_server::Replication for ReplicationGrpc {
         #[cfg(test)]
         let reader = tokio::spawn(read_acks(inbound, attached, cluster.node.dir().to_owned()));
         #[cfg(not(test))]
-        let reader = tokio::spawn(read_acks(inbound, attached));
+        let reader = match super::scratch_tmr::ack_runtime() {
+            Some(h) => h.spawn(read_acks(inbound, attached)),
+            None => tokio::spawn(read_acks(inbound, attached)),
+        };
         Ok(Response::new(Box::pin(Acked {
             batches: GrpcStream(batches),
             reader,
