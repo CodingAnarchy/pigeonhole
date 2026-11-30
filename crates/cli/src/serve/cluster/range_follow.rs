@@ -726,8 +726,11 @@ impl Follower {
                     // One commit for the event's commits, which share no key (the source
                     // batches so, D34), with their token; B4 per commit, the lag per commit.
                     let mut cells: Vec<CopiedCell> = Vec::new();
+                    let now = now_micros();
+                    #[cfg(test)]
+                    let now = now + clock_ahead_micros(&cx.shared);
                     for c in batch.commits {
-                        let lag = now_micros().saturating_sub(c.timestamp) / 1000;
+                        let lag = now.saturating_sub(c.timestamp) / 1000;
                         self.progress.lag_ms.store(lag, Ordering::Relaxed);
                         for ch in c.changes {
                             if c.seqno <= chunk_snapshot(&chunks, &ch.row) {
@@ -947,6 +950,25 @@ pub(crate) static HOLD_ROW: Mutex<Vec<HeldChunk>> = Mutex::new(Vec::new());
 /// 0): its lag stays unknown while it waits.
 #[cfg(test)]
 pub(crate) static HOLD_CATCH_UP: Mutex<Vec<HeldChunk>> = Mutex::new(Vec::new());
+
+/// A clock seam (tests): the follower on the node in a listed cluster directory reads its
+/// clock this many microseconds ahead when it measures its lag, as a node whose clock runs
+/// ahead of the source's would.
+#[cfg(test)]
+pub(crate) static CLOCK_AHEAD: Mutex<Vec<(std::path::PathBuf, u64)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn clock_ahead_micros(shared: &Shared) -> u64 {
+    let Some(cluster) = shared.router.cluster.as_ref() else {
+        return 0;
+    };
+    CLOCK_AHEAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(d, _)| d == cluster.node.dir())
+        .map_or(0, |(_, us)| *us)
+}
 
 /// [`HOLD_CHUNK`]'s entry: the node's cluster directory and the chunk's number, and the
 /// release.

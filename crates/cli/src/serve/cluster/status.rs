@@ -357,6 +357,20 @@ impl Node {
                         s.fence_seqno = fences.seqno(&s.id);
                     }
                 }
+                // #2330: a source's head, which the driver's CATCHING_UP gate times its
+                // target's catch-up against, on the driver's clock.
+                if let Some(part) = open.get(&id) {
+                    let head = part.db.visible_seqno();
+                    #[cfg(test)]
+                    let head = if super::seams::seam(&super::seams::OLD_MOVE_HEAD, &self.dir) {
+                        0
+                    } else {
+                        head
+                    };
+                    for s in lp.moves.iter_mut().filter(|s| s.source) {
+                        s.source_head_seqno = head;
+                    }
+                }
                 if let Some(drops) = self.range_drops() {
                     for s in &mut lp.moves {
                         s.dropped = drops.dropped(&s.id);

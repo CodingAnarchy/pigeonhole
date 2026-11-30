@@ -58,6 +58,45 @@ pub(super) const ORPHANED_HAND_OVER: Duration = Duration::from_secs(120);
 /// writes about this long while the target closes the gap (simp724's bound).
 const CATCH_UP_LAG_MS: u64 = 1_000;
 
+/// The CATCHING_UP gate's measure (#2330), on the driver's clock alone: each poll notes
+/// when it asked S and the head S reported. Once T's applied seqno reaches a head S had at
+/// `t`, T is at most `now - t` behind it. No node's clock is compared with another's.
+#[derive(Debug, Default)]
+pub(super) struct CatchUp {
+    /// (when the driver asked S, S's head), oldest first: the latest at or below T's
+    /// applied seqno, and every one after it.
+    samples: std::collections::VecDeque<(tokio::time::Instant, u64)>,
+}
+
+/// The most samples [`CatchUp`] keeps, about two minutes of polls: a target further behind
+/// reads as behind by more than the window.
+const CATCH_UP_SAMPLES: usize = 600;
+
+impl CatchUp {
+    /// S reported `head` when asked at `asked` (0 from an older S: nothing noted).
+    pub(super) fn note(&mut self, asked: tokio::time::Instant, head: u64) {
+        if head == 0 {
+            return;
+        }
+        self.samples.push_back((asked, head));
+        if self.samples.len() > CATCH_UP_SAMPLES {
+            self.samples.pop_front();
+        }
+    }
+
+    /// How far T, at `applied`, is behind S at most: since the latest sample whose head it
+    /// has reached. `None` while it has reached none.
+    pub(super) fn lag(
+        &mut self,
+        applied: u64,
+        now: tokio::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let reached = self.samples.iter().rposition(|(_, h)| *h <= applied)?;
+        self.samples.drain(..reached);
+        Some(now.saturating_duration_since(self.samples[0].0))
+    }
+}
+
 /// What to move: `[start, end)` of `table` from partition `from` to partition `to`.
 #[derive(Debug, Clone)]
 pub(super) struct Spec {
@@ -603,6 +642,7 @@ fn abort_reason(
 /// Runs move `id` from the phase its record is at to its end.
 async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(), Failure> {
     let mut fenced_since: Option<tokio::time::Instant> = None;
+    let mut catch_up = CatchUp::default();
     let mut wait = Waiting::new(
         format!("moving the range (move {id})"),
         timeout,
@@ -628,8 +668,10 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
         // (#2154, the coordinator's ruling): HANDED_OVER takes `never_both`'s majority path
         // without S, and CLEANING doesn't need T. Before it, the move still needs both.
         let past = map::committed(phase);
+        // Before the ask: S's head at this moment is at most the one it reports (#2330).
+        let s_asked = tokio::time::Instant::now();
         let (s_lp, s) = answered(wait.ask(side(args, &m, &r.from, id)).await?, past)?;
-        let (t_lp, t) = answered(wait.ask(side(args, &m, &r.to, id)).await?, past)?;
+        let (_t_lp, t) = answered(wait.ask(side(args, &m, &r.to, id)).await?, past)?;
         if map::before_commit(phase)
             && let Some(why) = abort_reason(&m, &r, s.as_ref(), t.as_ref())
         {
@@ -662,10 +704,18 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                     .await?;
             }
             MovePhase::CatchingUp => {
-                let lag = t_lp.as_ref().map_or(u64::MAX, |lp| lp.move_follower_lag_ms);
+                // #2330: T's catch-up against S's head, on this driver's clock. An S from
+                // before #2330 reports no head: no wait, as 1.3.0 to 1.3.2 didn't.
+                let head = s.as_ref().map_or(0, |s| s.source_head_seqno);
+                let old_source = s.is_some() && head == 0;
+                catch_up.note(s_asked, head);
+                let applied = t.as_ref().map_or(0, |t| t.source_applied_seqno);
+                let lag = catch_up.lag(applied, tokio::time::Instant::now());
+                let caught_up =
+                    old_source || lag.is_some_and(|l| l <= Duration::from_millis(CATCH_UP_LAG_MS));
                 // S not listed is not ready, never "no shares in doubt" (cli692's S4).
                 let clear = s_lp.as_ref().is_some_and(|lp| lp.in_doubt == 0);
-                if lag <= CATCH_UP_LAG_MS && clear {
+                if caught_up && clear {
                     change(args, id, |_, r| {
                         r.set_phase(MovePhase::HandingOver);
                         Ok(())
@@ -678,10 +728,12 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                     || "the source unlisted".to_owned(),
                     |lp| format!("{} shares in doubt on the source", lp.in_doubt),
                 );
-                let behind = if lag == super::range_follow::LAG_UNKNOWN {
-                    "the catch-up's lag is unknown (it hasn't read the source yet)".to_owned()
-                } else {
-                    format!("the catch-up is {lag} ms behind")
+                let behind = match lag {
+                    _ if old_source => "the source reports no head (an older build)".to_owned(),
+                    Some(l) => format!("the catch-up is within {} ms of the source", l.as_millis()),
+                    None => format!(
+                        "the catch-up hasn't reached the source's seqno {head} yet (it's at {applied})"
+                    ),
                 };
                 wait.tick(&format!("{behind}; {doubt}")).await?;
             }
@@ -1406,6 +1458,40 @@ impl super::Node {
 mod tests {
     use super::*;
     use crate::serve::proto::{Partition, SplitKey, TablePlacement, split_key};
+
+    #[test]
+    fn the_catch_up_gate_times_the_target_against_the_sources_heads_on_one_clock() {
+        let t0 = tokio::time::Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut c = CatchUp::default();
+        // Nothing noted, or nothing reached: no measure.
+        assert_eq!(c.lag(100, at(0)), None);
+        c.note(at(0), 100);
+        c.note(at(200), 150);
+        c.note(at(400), 220);
+        assert_eq!(c.lag(99, at(400)), None, "behind every head noted");
+        // At the first head: behind by at most the time since it was asked.
+        assert_eq!(c.lag(120, at(1500)), Some(Duration::from_millis(1500)));
+        // Past the second: measured from it, and the first is dropped.
+        assert_eq!(c.lag(160, at(1000)), Some(Duration::from_millis(800)));
+        assert_eq!(c.samples.len(), 2);
+        // At the newest: the latest sample reached wins.
+        assert_eq!(c.lag(220, at(500)), Some(Duration::from_millis(100)));
+        assert_eq!(c.samples.len(), 1);
+        // An older source reports 0: nothing noted.
+        c.note(at(600), 0);
+        assert_eq!(c.samples.len(), 1);
+        // Bounded: the oldest go first.
+        for i in 0..(CATCH_UP_SAMPLES as u64 + 10) {
+            c.note(at(1000 + i), 1000 + i);
+        }
+        assert_eq!(c.samples.len(), CATCH_UP_SAMPLES);
+        assert_eq!(
+            c.lag(220, at(5000)),
+            None,
+            "the reached sample fell out of the window"
+        );
+    }
 
     #[test]
     fn the_writer_aborts_a_hand_over_only_once_its_record_sat_there_for_the_bound() {
