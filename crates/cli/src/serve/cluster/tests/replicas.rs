@@ -2398,9 +2398,10 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
         let w = unwatch(&dirs[0]);
         let runs = w.runs;
         assert_eq!(runs.iter().sum::<usize>(), 5, "{runs:?}");
+        // Each acknowledgement against the token the copy's file held then (#2342).
         assert!(
-            w.acks.iter().all(|(noted, applied)| noted <= applied),
-            "{:?}",
+            w.acks.iter().all(|(noted, stored)| noted <= stored),
+            "an acknowledgement past what the copy stored: {:?}",
             w.acks
         );
         assert!(
@@ -2815,9 +2816,10 @@ fn a_copy_cut_partway_through_a_message_never_acknowledges_past_what_it_applied(
         }
         let w = unwatch(&dirs[0]);
         assert!(!w.acks.is_empty());
+        // Each acknowledgement against the token the copy's file held then (#2342).
         assert!(
-            w.acks.iter().all(|(noted, applied)| noted <= applied),
-            "an acknowledgement past what was applied: {:?}",
+            w.acks.iter().all(|(noted, stored)| noted <= stored),
+            "an acknowledgement past what the copy stored: {:?}",
             w.acks
         );
         assert!(w.runs.iter().all(|n| *n <= 2), "{:?}", w.runs);
