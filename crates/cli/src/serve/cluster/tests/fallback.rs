@@ -341,12 +341,18 @@ fn an_async_partition_answers_uncovered_only_once_a_majority_recorded_its_fallba
             .and_then(|lp| lp.degraded_from)
             .unwrap()
             .seqno;
+        // A majority recorded it before writes went uncovered (`ReplicaAcks::marked`); the
+        // third grantor records it on its own grant, which may come in a later round.
         for &port in &ports {
-            assert_eq!(
-                record_at(port, "p3").await,
-                (DegradedState::Flagged, Some(from)),
-                "node at {port}"
-            );
+            eventually_why(
+                FOLLOW,
+                "every node to record p3's fallback",
+                async || match record_at(port, "p3").await {
+                    r if r == (DegradedState::Flagged, Some(from)) => Ok(()),
+                    other => Err(format!("node at {port}: {other:?}")),
+                },
+            )
+            .await;
         }
         let text = metrics_at(ports[2]).await;
         assert!(
