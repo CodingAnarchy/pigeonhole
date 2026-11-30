@@ -11,6 +11,12 @@
 
 use super::*;
 
+/// The tests' hold seam: the map's writer over one of these directories takes no second
+/// step, so a partition stays at its first (D336 PR 4's test of a node leaving).
+#[cfg(test)]
+pub(crate) static HOLD_SETTLE: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 impl Node {
     /// The writer's duty, each round: finish every partition whose owner has settled.
     /// Nothing while this node isn't the map's writer, or nothing is settling.
@@ -19,6 +25,14 @@ impl Node {
             return;
         };
         if super::schema::writer(&current) != self.id {
+            return;
+        }
+        #[cfg(test)]
+        if HOLD_SETTLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&self.dir)
+        {
             return;
         }
         let mut settled = Vec::new();

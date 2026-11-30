@@ -322,8 +322,12 @@ message ClusterMap {
   // by election, and the writer fails a down partition over to its freshest replica (PR 2),
   // unless the partition opts out (`Partition.failover`).
   bool failover = 11;
-  // D330: reserved for an old owner rejoining as a replica on its own (the owner's Q4); a
-  // map setting it is refused in 1.3.0, where the operator rejoins it.
+  // D330's reserved flag, activated by D336 PR 4 (the owner's Q3): a failover's old owner
+  // rejoins its partition as a replica on its own, once the event's tail is DONE or
+  // DISCARDED. The map's writer adds the node to `Partition.replicas` while the node still
+  // holds the old file the event names, closed, and no tail source of it; its copy's
+  // bootstrap replaces that file. Off: the operator rejoins it, as in 1.3. Set only once
+  // every node keeps `tail_replay`.
   bool failover_rejoin = 12;
   // D330: the failovers and writer elections this map records, oldest first: the last 16
   // done or abandoned, and every promote still pending (one whose `to_epoch` is above its
@@ -350,6 +354,11 @@ message ClusterMap {
   // adopted feature refuses the map, at start or when it takes one, and a map adding such a
   // node is refused: running a node below the cluster's adopted features is unsupported.
   repeated string adopted_features = 18;
+  // D336 PR 4 (the owner's Q1): the map's writer replays each PENDING old owner's tail on
+  // its own, as `phdb cluster replay-tail` does, and sets it DONE. Off by default;
+  // `Partition.replay_tail` overrides it per partition. Set only once every node keeps
+  // `tail_replay`.
+  bool replay_tails = 19;
 }
 
 // D332: whether the map's writer runs the balancer.
@@ -727,6 +736,9 @@ message Partition {
   // past the map's version; the writer then clears it. Absent: failover uses
   // `replica_acks`.
   optional uint32 replica_acks_failover = 15;
+  // D336 PR 4: whether the writer replays P's old owners' tails on its own, over the map's
+  // `replay_tails`. Unset follows the map's.
+  optional bool replay_tail = 16;
 }
 
 // D335 PR 2b (ICR 0146): a partition's owner with fewer than `replica_acks` healthy

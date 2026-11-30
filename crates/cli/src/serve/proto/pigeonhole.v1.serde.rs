@@ -4302,6 +4302,9 @@ impl serde::Serialize for ClusterMap {
         if !self.adopted_features.is_empty() {
             len += 1;
         }
+        if self.replay_tails {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.ClusterMap", len)?;
         if !self.cluster_id.is_empty() {
             struct_ser.serialize_field("cluster_id", &self.cluster_id)?;
@@ -4363,6 +4366,9 @@ impl serde::Serialize for ClusterMap {
         if !self.adopted_features.is_empty() {
             struct_ser.serialize_field("adopted_features", &self.adopted_features)?;
         }
+        if self.replay_tails {
+            struct_ser.serialize_field("replay_tails", &self.replay_tails)?;
+        }
         struct_ser.end()
     }
 }
@@ -4398,6 +4404,8 @@ impl<'de> serde::Deserialize<'de> for ClusterMap {
             "balancerEvents",
             "adopted_features",
             "adoptedFeatures",
+            "replay_tails",
+            "replayTails",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -4420,6 +4428,7 @@ impl<'de> serde::Deserialize<'de> for ClusterMap {
             Balance,
             BalancerEvents,
             AdoptedFeatures,
+            ReplayTails,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -4459,6 +4468,7 @@ impl<'de> serde::Deserialize<'de> for ClusterMap {
                             "balance" => Ok(GeneratedField::Balance),
                             "balancerEvents" | "balancer_events" => Ok(GeneratedField::BalancerEvents),
                             "adoptedFeatures" | "adopted_features" => Ok(GeneratedField::AdoptedFeatures),
+                            "replayTails" | "replay_tails" => Ok(GeneratedField::ReplayTails),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -4496,6 +4506,7 @@ impl<'de> serde::Deserialize<'de> for ClusterMap {
                 let mut balance__ = None;
                 let mut balancer_events__ = None;
                 let mut adopted_features__ = None;
+                let mut replay_tails__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::ClusterId => {
@@ -4610,6 +4621,12 @@ impl<'de> serde::Deserialize<'de> for ClusterMap {
                             }
                             adopted_features__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ReplayTails => {
+                            if replay_tails__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("replayTails"));
+                            }
+                            replay_tails__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(ClusterMap {
@@ -4631,6 +4648,7 @@ impl<'de> serde::Deserialize<'de> for ClusterMap {
                     balance: balance__,
                     balancer_events: balancer_events__.unwrap_or_default(),
                     adopted_features: adopted_features__.unwrap_or_default(),
+                    replay_tails: replay_tails__.unwrap_or_default(),
                 })
             }
         }
@@ -20540,6 +20558,9 @@ impl serde::Serialize for Partition {
         if self.replica_acks_failover.is_some() {
             len += 1;
         }
+        if self.replay_tail.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.Partition", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -20595,6 +20616,9 @@ impl serde::Serialize for Partition {
         if let Some(v) = self.replica_acks_failover.as_ref() {
             struct_ser.serialize_field("replica_acks_failover", v)?;
         }
+        if let Some(v) = self.replay_tail.as_ref() {
+            struct_ser.serialize_field("replay_tail", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -20627,6 +20651,8 @@ impl<'de> serde::Deserialize<'de> for Partition {
             "replicasLeaving",
             "replica_acks_failover",
             "replicaAcksFailover",
+            "replay_tail",
+            "replayTail",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -20645,6 +20671,7 @@ impl<'de> serde::Deserialize<'de> for Partition {
             ReplicaAckPolicy,
             ReplicasLeaving,
             ReplicaAcksFailover,
+            ReplayTail,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -20680,6 +20707,7 @@ impl<'de> serde::Deserialize<'de> for Partition {
                             "replicaAckPolicy" | "replica_ack_policy" => Ok(GeneratedField::ReplicaAckPolicy),
                             "replicasLeaving" | "replicas_leaving" => Ok(GeneratedField::ReplicasLeaving),
                             "replicaAcksFailover" | "replica_acks_failover" => Ok(GeneratedField::ReplicaAcksFailover),
+                            "replayTail" | "replay_tail" => Ok(GeneratedField::ReplayTail),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -20713,6 +20741,7 @@ impl<'de> serde::Deserialize<'de> for Partition {
                 let mut replica_ack_policy__ = None;
                 let mut replicas_leaving__ = None;
                 let mut replica_acks_failover__ = None;
+                let mut replay_tail__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -20811,6 +20840,12 @@ impl<'de> serde::Deserialize<'de> for Partition {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::ReplayTail => {
+                            if replay_tail__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("replayTail"));
+                            }
+                            replay_tail__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(Partition {
@@ -20828,6 +20863,7 @@ impl<'de> serde::Deserialize<'de> for Partition {
                     replica_ack_policy: replica_ack_policy__.unwrap_or_default(),
                     replicas_leaving: replicas_leaving__.unwrap_or_default(),
                     replica_acks_failover: replica_acks_failover__,
+                    replay_tail: replay_tail__,
                 })
             }
         }
