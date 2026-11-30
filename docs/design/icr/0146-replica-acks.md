@@ -202,6 +202,7 @@ The network API (`pigeonhole.v1`), additive, all in `cluster.proto`:
   - An owner that opens a partition whose own grantor record is `FLAGGED` at the current epoch and history resumes the fallback from that start.
   - It takes every write up to the partition's visible seqno at open as possibly answered uncovered, so it leaves only once the replicas hold them all.
   - The start is recorded again by the next round, which starts at once.
+  - **Without its own record (#2334):** an owner may have answered writes uncovered in an earlier run while its own record didn't say so (its write failed while two others made the majority, or the file was lost). It then relies on a grantor's unasked echo, which a fallback it enters before its first round never reads as one. So every fallback an owner enters takes the writes up to its visible seqno at open as possibly answered uncovered, whatever its start, and leaves only once the replicas hold them. For a fallback entered long after the open, the replicas are past that seqno by then, so it costs nothing.
   - A replica acknowledges its stored token's position (durable) as soon as a `FollowAcked` stream opens, not only after its next apply. So a reopened partition that stays idle still ends its fallback once its replicas reattach, without waiting for a write (simp724).
 - **Spanning transactions:**
   - The commit-time refusal is 2a's, whatever the policy.
