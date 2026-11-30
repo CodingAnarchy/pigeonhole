@@ -226,3 +226,33 @@ The network API (`pigeonhole.v1`), additive, all in `cluster.proto`:
   - `cluster/spanning.rs` and `service/spanning.rs`, the prepare's opt-down and the owner's refusal;
   - `cluster/map.rs` and `features.rs`.
 - No crate outside `pigeonhole-cli` changes.
+
+## The replication listener (the D335 bar's item 4)
+
+The owner's bar ruling: replication's connections run on a runtime of their own, so the acknowledgement's return hop doesn't queue behind client calls on the request workers. No decision number.
+
+### Change
+
+- **`cluster.proto`, additive:**
+  - `Node.replication_address = 4` (`string`): the node's replication listener, `host:port`. Empty means none.
+  - `NodeStatus.replication_listen = 20` (`string`): the address the node's replication listener is reached at. Empty means none, or an older node.
+- **The flags of `phdb serve`:**
+  - `--cluster-replication-listen ADDR`: binds the second listener.
+  - `--cluster-replication-address HOST:PORT`: what the node reports. The default is the listen address, which must then be specified.
+  - `--cluster-replication-threads N`: the listener's runtime threads, 1 to 64, default 2.
+
+### Semantics
+
+- **The listener** serves the same router as `--listen`, with the same TLS, tokens and connection bounds, on a multi-thread runtime placed as the network threads are. It stops at the same signal.
+- **Followers:** a replica copy's follower dials the owner's `replication_address` when the map names one. When that dial fails, it dials `address` and logs the fallback once per listener missed.
+- **`--listen` keeps serving replication:** an older follower ignores the field. No map feature gates the field.
+- **The writer:** a non-forced map that sets or changes a node's `replication_address` is refused (`FailedPrecondition`) unless that node's `Status` reports exactly that address. An older build reports none, so only a node running the flag gets one. Clearing the field needs no check. A forced map isn't checked, and followers fall back as above.
+- **`map::validate`:** without TLS, `replication_address` must be loopback, as `address` must.
+- **A node whose listener and map entry differ** warns at start and at each install.
+
+### Callers
+
+- `serve/mod.rs` (the runtime and listener), `serve/config.rs` (the flags).
+- `serve/replica.rs` (the follower's dial and fallback).
+- `cluster/replication.rs` (the writer's check, the warning, the dial targets), `cluster/install.rs`, `cluster/start.rs`, `cluster/status.rs`, `cluster/map.rs`.
+- No crate outside `pigeonhole-cli` changes.

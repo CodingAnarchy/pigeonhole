@@ -652,6 +652,29 @@ fn serve_shared(s: Serving<'_>, stderr: &mut dyn std::io::Write) -> Result<ExitS
         .enable_all()
         .build()
         .map_err(|e| Failure::io("start the feed hub runtime", &e))?;
+    // D335: the replication listener's own runtime, placed as the network threads are, so a
+    // replica's acknowledgements never queue behind client calls on the request workers.
+    // Bound here, so a busy address fails the start.
+    let replication = match args.cluster_replication_listen {
+        None => None,
+        Some(at) => {
+            let listener = std::net::TcpListener::bind(at)
+                .and_then(|l| l.set_nonblocking(true).map(|()| l))
+                .map_err(|e| Failure::io(&format!("listen for replication on {at}"), &e))?;
+            let enter = Arc::clone(&placement);
+            let unpark = Arc::clone(&placement);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(usize::from(args.cluster_replication_threads))
+                .thread_name("phdb-serve-repl")
+                .on_thread_start(move || enter.enter_network())
+                .on_thread_unpark(move || unpark.unpark_network())
+                .on_thread_park(placement::refresh)
+                .enable_all()
+                .build()
+                .map_err(|e| Failure::io("start the replication runtime", &e))?;
+            Some((listener, rt))
+        }
+    };
     let _ = shared
         .feed_runtimes
         .set((feed_runtime.handle().clone(), hub_runtime.handle().clone()));
@@ -745,11 +768,45 @@ fn serve_shared(s: Serving<'_>, stderr: &mut dyn std::io::Write) -> Result<ExitS
         if let Some(start) = start {
             start();
         }
+        // D335: the replication listener, on its own runtime, until the signal stops both.
+        let (stop_replication, replication_stopped) = tokio::sync::watch::channel(false);
+        let replication_served = match &replication {
+            None => None,
+            Some((l, rt)) => {
+                let l = l.try_clone().map_err(|e| Failure::io("listen for replication", &e))?;
+                let at = l.local_addr().map_err(|e| Failure::io("listen for replication", &e))?;
+                let _ = writeln!(
+                    stderr,
+                    "phdb serve: replication served on {at} too, by {} threads of its own",
+                    args.cluster_replication_threads
+                );
+                let (tls, app) = (tls.clone(), http::router(Arc::clone(&shared)));
+                let bounds = listener::Bounds {
+                    connections: Arc::clone(&shared.router.service.connections),
+                    first_byte: shared.limits.request_timeout,
+                };
+                let grace = Duration::from_millis(args.shutdown_grace_ms);
+                let send_buffer = args
+                    .http2_send_buffer
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+                let mut stopped = replication_stopped;
+                Some(rt.spawn(async move {
+                    let Ok(l) = tokio::net::TcpListener::from_std(l) else {
+                        return;
+                    };
+                    let stop = async move {
+                        let _ = stopped.wait_for(|s| *s).await;
+                    };
+                    listener::serve(l, tls, app, stop, grace, send_buffer, bounds).await;
+                }))
+            }
+        };
         // At the signal, a running bulk load stops at its next message: it takes no more of
         // its stream, then writes and rebalances what it took (the coordinator on #1580).
         let stopping = Arc::clone(&shared);
         let signal = async move {
             shutdown_signal().await;
+            let _ = stop_replication.send(true);
             for part in stopping.router.parts() {
                 part.bulk.stop();
             }
@@ -764,7 +821,10 @@ fn serve_shared(s: Serving<'_>, stderr: &mut dyn std::io::Write) -> Result<ExitS
             connections: Arc::clone(&shared.router.service.connections),
             first_byte: shared.limits.request_timeout,
         };
-        listener::serve(listener, tls, http::router(Arc::clone(&shared)), signal, Duration::from_millis(args.shutdown_grace_ms), args.http2_send_buffer.map(|n| usize::try_from(n).unwrap_or(usize::MAX)), bounds).await;
+        listener::serve(listener, tls.clone(), http::router(Arc::clone(&shared)), signal, Duration::from_millis(args.shutdown_grace_ms), args.http2_send_buffer.map(|n| usize::try_from(n).unwrap_or(usize::MAX)), bounds).await;
+        if let Some(served) = replication_served {
+            let _ = served.await;
+        }
         if let Some(r) = &replica {
             r.stop().await;
         }
@@ -776,6 +836,9 @@ fn serve_shared(s: Serving<'_>, stderr: &mut dyn std::io::Write) -> Result<ExitS
         Ok::<_, Failure>(())
     });
     runtime.shutdown_timeout(Duration::from_secs(5));
+    if let Some((_, rt)) = replication {
+        rt.shutdown_timeout(Duration::from_secs(5));
+    }
     // The connections are gone, so every client's stream has ended; the hubs end with the
     // runtime, before the database closes under their feeds.
     feed_runtime.shutdown_timeout(Duration::from_secs(5));

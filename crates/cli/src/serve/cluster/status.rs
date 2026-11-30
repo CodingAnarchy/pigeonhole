@@ -454,6 +454,7 @@ impl Node {
             lease_ms: millis(self.grants.lease()),
             map_features: build_features(&self.dir),
             degraded: self.degraded.list(),
+            replication_listen: self.replication_listen().to_owned(),
         }
     }
 }

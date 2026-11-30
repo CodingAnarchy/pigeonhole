@@ -984,6 +984,7 @@ mod model {
             nodes: (0..NODES)
                 .map(|i| MapNode {
                     weight: Default::default(),
+                    replication_address: Default::default(),
                     id: id(i),
                     address: format!("127.0.0.1:{}", 1000 + i),
                 })

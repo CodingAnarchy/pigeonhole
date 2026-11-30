@@ -607,6 +607,8 @@ pub(crate) struct Replica {
     upstream: Upstream,
     /// A replica copy's owner as last dialled, its id and address (empty before the first).
     now: Mutex<(String, String)>,
+    /// The owner's replication listener this copy last fell back from (D335), logged once.
+    fell_back: Mutex<Option<String>>,
     /// When it was made: a copy's lag counts from here until it's first fresh.
     started: Instant,
     status: Mutex<Status>,
@@ -725,6 +727,12 @@ fn watched_at(dir: &Path, record: impl FnOnce(&mut Watched)) {
 #[cfg(test)]
 pub(crate) static BOOTSTRAPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// Each dial of a replica copy's follower (D335): its node's cluster directory and the
+/// address it followed through, so a test can tell the replication listener from the main
+/// one.
+#[cfg(test)]
+pub(crate) static DIALS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
 /// Each replica copy's range rows as its gate last read them (D331 PR 3): its file's path
 /// and how many moved-away and serving rows it held, so a test can tell the rows reached a
 /// copy through its follower.
@@ -788,6 +796,7 @@ impl Replica {
             config,
             upstream,
             now: Mutex::new((String::new(), String::new())),
+            fell_back: Mutex::new(None),
             started: Instant::now(),
             status: Mutex::new(Status {
                 state: State::Starting,
@@ -1410,14 +1419,26 @@ impl Replica {
 
     /// A channel to the primary. A cluster node's replica copy (D328) looks its partition's
     /// owner up in the node's map each time, so a break after a move or relocate finds the
-    /// new owner, and dials it as the node dials its peers.
+    /// new owner, and dials it as the node dials its peers: at its replication listener when
+    /// the map names one (D335), and at its address when that can't be reached, which serves
+    /// replication too.
     async fn connect(&self) -> Result<tonic::transport::Channel, String> {
         if let Upstream::Owner { node, partition } = &self.upstream {
             let node = node
                 .upgrade()
                 .ok_or_else(|| "the node is stopping".to_owned())?;
-            let (owner, address) = node.owner_of(partition)?;
-            *self.now.lock().unwrap_or_else(PoisonError::into_inner) = (owner, address.clone());
+            let (owner, address, replication) = node.owner_dial(partition)?;
+            if let Some(replication) = replication {
+                match node.peer_channel(&replication).await {
+                    Ok(channel) => {
+                        self.dialed(node.dir(), &owner, &replication, None);
+                        return Ok(channel);
+                    }
+                    Err(e) => self.dialed(node.dir(), &owner, &address, Some((&replication, &e))),
+                }
+            } else {
+                self.dialed(node.dir(), &owner, &address, None);
+            }
             return node.peer_channel(&address).await;
         }
         let mut endpoint = tonic::transport::Endpoint::from_shared(self.config.primary.clone())
@@ -1433,6 +1454,48 @@ impl Replica {
             .connect()
             .await
             .map_err(|e| format!("connecting to {}: {e}", self.config.primary))
+    }
+
+    /// Notes the owner a replica copy dials and where. A fall back from `missed` (its
+    /// replication listener, and why it couldn't be reached) is logged once for each
+    /// listener missed, not at every retry.
+    fn dialed(
+        &self,
+        dir: &std::path::Path,
+        owner: &str,
+        address: &str,
+        missed: Option<(&str, &str)>,
+    ) {
+        let _ = dir;
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = (owner.to_owned(), address.to_owned());
+        drop(now);
+        let mut fell_back = self
+            .fell_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match missed {
+            Some((listener, why)) if fell_back.as_deref() != Some(listener) => {
+                let partition = match &self.upstream {
+                    Upstream::Owner { partition, .. } => partition.as_str(),
+                    Upstream::Url => "",
+                };
+                eprintln!(
+                    "phdb serve: the replica copy of {partition}: node {owner}'s replication \
+                     listener at {listener} can't be reached ({why}): following through its \
+                     address {address}"
+                );
+                *fell_back = Some(listener.to_owned());
+            }
+            Some(_) => {}
+            None => *fell_back = None,
+        }
+        drop(fell_back);
+        #[cfg(test)]
+        DIALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((dir.to_path_buf(), address.to_owned()));
     }
 
     /// For a replica copy (D328): why its token can't resume, when the map says partition P's
