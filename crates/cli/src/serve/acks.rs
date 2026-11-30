@@ -472,6 +472,7 @@ impl ReplicaAcks {
         if k == 0 {
             return Ok(0);
         }
+        crate::serve::scratch_tmr::range("O1wait", pos.seqno, pos.seqno);
         let partition = gate.partition();
         let (mut rx, timeout) = {
             let mut inner = self.lock();
@@ -505,6 +506,7 @@ impl ReplicaAcks {
             let left = gate.lease_remaining();
             tokio::select! {
                 woke = &mut rx => {
+                    crate::serve::scratch_tmr::range("O5woke", pos.seqno, pos.seqno);
                     return woke.map_err(|_| closed(partition));
                 }
                 () = tokio::time::sleep_until(deadline) => break Lost::Timeout,
@@ -1024,6 +1026,10 @@ impl Attached {
     /// a lower one is ignored, so the entry only rises while the stream lives. Ignored once
     /// a newer stream from the node replaced this one, or an install uncounted it.
     pub(crate) fn ack(&self, pos: Pos) {
+        {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            crate::serve::scratch_tmr::through("O4ackin", &LAST, pos.seqno);
+        }
         let now = Instant::now();
         let mut inner = self.acks.lock();
         let Some(e) = inner.nodes.get_mut(&self.node) else {
