@@ -724,6 +724,18 @@ message Partition {
   // is `REFUSE`. Inert with `replica_acks` 0. `ASYNC` is set only once every node keeps it
   // (`map_features`: `replica_ack_policy`).
   ReplicaAckPolicy replica_ack_policy = 13;
+  // D335 PR 3b: replicas being removed from P while `replica_acks` is set. The owner no
+  // longer counts their acknowledgements, and failover still counts them, until the owner
+  // reports `acks_settled_version` at or past the map's version; the map's writer then drops
+  // them, and their copies close. Each a node id not in `replicas` and not P's `node`, none
+  // twice; a node removed from the map may stay here (it then never answers a failover's
+  // survey). Set by the writer, or by `phdb cluster set-map`.
+  repeated string replicas_leaving = 14;
+  // D335 PR 3b: the `replica_acks` a failover of P uses while a raise of `replica_acks` is
+  // settling: the old, lower value, until the owner reports `acks_settled_version` at or
+  // past the map's version; the writer then clears it. Absent: failover uses
+  // `replica_acks`.
+  optional uint32 replica_acks_failover = 15;
   // D336 PR 4: whether the writer replays P's old owners' tails on its own, over the map's
   // `replay_tails`. Unset follows the map's.
   optional bool replay_tail = 16;
@@ -1056,6 +1068,12 @@ message LocalPartition {
   // D336 PR 3: P's owner's replay of an old owner's tail (`phdb cluster replay-tail`), the
   // last one since the node started; absent when none ran.
   ReplayProgress replay = 42;
+  // D335 PR 3b, on the partition's owner: the newest map version under whose `replicas` and
+  // `replica_acks` every write it acknowledged is held. With no change of either it is the
+  // map's version; after one, it reaches the new map's version once `replica_acks` of the
+  // new replicas acknowledged every write answered before. 0 at `replica_acks` 0 on a build
+  // before it.
+  uint64 acks_settled_version = 43;
 }
 
 // D336 PR 3: an owner's replay of an old owner's tail, as it stands.

@@ -128,7 +128,8 @@ pub(crate) async fn leave_replicas(
     let Some(p) = m.partitions.iter().find(|p| p.id == partition) else {
         return Ok(false);
     };
-    if !p.replicas.iter().any(|r| r == to) {
+    let leaving = p.replicas_leaving.iter().any(|r| r == to);
+    if !p.replicas.iter().any(|r| r == to) && !leaving {
         return Ok(false);
     }
     let Some(url) = m
@@ -139,10 +140,22 @@ pub(crate) async fn leave_replicas(
     else {
         return Err(Failure::usage(&format!("the map has no node {to:?}")));
     };
+    // D335 PR 3b: already leaving (cli692's S1 on #2312): its removal's first step is in
+    // the map, so only the wait for the writer's second is left.
+    if leaving {
+        wait_closed(args, &url, partition, to).await?;
+        return Ok(true);
+    }
     let mut m1 = m.clone();
     m1.map_version += 1;
     for q in m1.partitions.iter_mut().filter(|q| q.id == partition) {
         q.replicas.retain(|r| r != to);
+        // D335 PR 3b: with `replica_acks`, its removal takes two steps. It leaves, and the
+        // map's writer drops it, closing the copy, once P's owner holds every acknowledged
+        // write without it.
+        if super::map::failover_acks(q) > 0 {
+            q.replicas_leaving.push(to.to_owned());
+        }
     }
     set_map(args, m1, false, Vec::new()).await?;
     wait_closed(args, &url, partition, to).await?;
@@ -257,7 +270,7 @@ pub(crate) async fn promote(
         lp
     };
     // D335 PR 3a: a partition with `replica_acks` loses no write its owner acknowledged.
-    let checked = if p.replica_acks > 0 {
+    let checked = if super::map::failover_acks(&p) > 0 {
         let to_url = url(to).unwrap_or_default();
         covered(
             args,
@@ -526,7 +539,15 @@ async fn covered(
                 ),
                 past_to,
             ),
-            Err(why) => refuse(why, None),
+            Err(short) if short.uncoverable => refuse(
+                format!(
+                    "too few of {}'s replicas are still in the map to show that no acknowledged \
+                     write is lost ({}): a forced removal took the others",
+                    p.id, short.why
+                ),
+                None,
+            ),
+            Err(short) => refuse(short.why, None),
         },
         Coverage::NotCovered(from) => refuse(
             format!(
@@ -963,7 +984,8 @@ async fn abandon_unstamped(
     let mut back = m.clone();
     let mut readd = false;
     for q in back.partitions.iter_mut().filter(|q| q.id == partition) {
-        if q.node != to && !q.replicas.iter().any(|r| r == to) {
+        // A copy still leaving stays so (cli692's Q2 on #2312): its node holds it open.
+        if q.node != to && !super::map::holds_copy(q, to) {
             q.replicas.push(to.to_owned());
             readd = true;
         }
@@ -1155,7 +1177,7 @@ pub(crate) async fn run(
                 in_doubt_xids,
                 in_doubt_count,
                 to_epoch: target,
-                replica_acks: p.replica_acks,
+                replica_acks: super::map::failover_acks(&p),
                 lost_from: how.coverage().lost_from().map(Into::into),
                 ..proto::FailoverEvent::default()
             };
@@ -1299,6 +1321,10 @@ pub(crate) async fn run(
         q.node = to.to_owned();
         q.epoch = target;
         q.replicas.retain(|r| r != to);
+        // D335 PR 3b: a new history starts P's count over, so a two-step change it was in
+        // the middle of ends here: the leaving copies close, and k is the map's.
+        q.replicas_leaving.clear();
+        q.replica_acks_failover = None;
         if matches!(how, How::Failover { .. }) {
             q.failover_count += 1;
         }

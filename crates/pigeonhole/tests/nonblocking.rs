@@ -1002,17 +1002,36 @@ fn a_feed_stream_is_woken_by_a_commit_and_its_token_resumes() {
         .create_if_missing()
         .unwrap();
     let mut stream = FeedStream::new(t.feed().open().unwrap());
+    // The writer commits only once the stream's first poll has returned `Pending`, so the
+    // stream waits and is woken: a first poll that came after the commit would show
+    // neither (#2306).
+    let (polled, first_poll) = std::sync::mpsc::channel::<()>();
     let writer = {
         let t = t.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            first_poll.recv().unwrap();
             t.mutate(b"one").put("f", b"q", b"1").commit().unwrap()
         })
     };
-    let next = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx));
+    let mut pending = 0u32;
+    let next = std::future::poll_fn(|cx| {
+        let p = Pin::new(&mut stream).poll_next(cx);
+        if p.is_pending() {
+            pending += 1;
+            if pending == 1 {
+                polled.send(()).unwrap();
+            }
+        }
+        p
+    });
     let c = block_on(next).expect("a commit").unwrap();
     let one = writer.join().unwrap();
     assert_eq!((c.seqno(), c.changes()[0].row()), (one.seqno, &b"one"[..]));
+    // At least one by construction; a few allowed for a wake with nothing to yield yet.
+    assert!(
+        (1..=4).contains(&pending),
+        "the stream spun: {pending} pending polls"
+    );
     let token = stream.token();
     let two = t.mutate(b"two").put("f", b"q", b"2").commit().unwrap();
     drop(stream);
@@ -1044,10 +1063,13 @@ fn a_feed_event_stream_yields_a_catalog_change_then_its_commit() {
     )
     .unwrap();
     let mut stream = FeedEventStream::new(db.feed().open().unwrap());
+    // As above: the writer starts only once the stream's first poll has returned `Pending`
+    // (#2306).
+    let (polled, first_poll) = std::sync::mpsc::channel::<()>();
     let writer = {
         let db = db.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            first_poll.recv().unwrap();
             let t = db
                 .table("t")
                 .unwrap()
@@ -1057,8 +1079,18 @@ fn a_feed_event_stream_yields_a_catalog_change_then_its_commit() {
             t.mutate(b"one").put("f", b"q", b"1").commit().unwrap()
         })
     };
+    let mut pending = 0u32;
     let mut next = || {
-        let next = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx));
+        let next = std::future::poll_fn(|cx| {
+            let p = Pin::new(&mut stream).poll_next(cx);
+            if p.is_pending() {
+                pending += 1;
+                if pending == 1 {
+                    polled.send(()).unwrap();
+                }
+            }
+            p
+        });
         block_on(next).expect("an event").unwrap()
     };
     match next() {
@@ -1069,6 +1101,11 @@ fn a_feed_event_stream_yields_a_catalog_change_then_its_commit() {
         ),
         other => panic!("the create first: {other:?}"),
     }
+    // At least one by construction; a few allowed for a wake with nothing to yield yet.
+    assert!(
+        (1..=4).contains(&pending),
+        "the stream spun: {pending} pending polls"
+    );
     let token = stream.token();
     let one = writer.join().unwrap();
     let mut next = || {

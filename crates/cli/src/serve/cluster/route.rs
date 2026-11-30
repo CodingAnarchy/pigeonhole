@@ -404,6 +404,8 @@ mod tests {
         let part = |id: &str, node: &str, epoch| Partition {
             replay_tail: None,
             replica_ack_policy: 0,
+            replicas_leaving: Vec::new(),
+            replica_acks_failover: None,
             replica_acks: 0,
             moves_history: Default::default(),
             pinned: Default::default(),

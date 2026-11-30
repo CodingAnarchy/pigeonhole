@@ -341,6 +341,9 @@ impl Node {
                 node.spawn_tend_tails();
             }
             if let Some(node) = claimed.0.upgrade() {
+                node.finish_two_steps().await;
+            }
+            if let Some(node) = claimed.0.upgrade() {
                 node.spawn_balance();
             }
             drop(claimed);

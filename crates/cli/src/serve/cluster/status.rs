@@ -323,6 +323,8 @@ impl Node {
                         lp.healthy_replicas = healthy;
                         // PR 2b: its fallback, while in it.
                         lp.degraded_from = part.acks.degraded_from().map(Into::into);
+                        // PR 3b: the newest map version its acknowledgements settled under.
+                        lp.acks_settled_version = part.acks.settled_version();
                     }
                     // D331 PR 6: an owner's partition the map places nothing on (a merge
                     // emptied it): what still keeps it listed.

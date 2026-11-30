@@ -14746,6 +14746,9 @@ impl serde::Serialize for LocalPartition {
         if self.replay.is_some() {
             len += 1;
         }
+        if self.acks_settled_version != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.LocalPartition", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -14899,6 +14902,11 @@ impl serde::Serialize for LocalPartition {
         if let Some(v) = self.replay.as_ref() {
             struct_ser.serialize_field("replay", v)?;
         }
+        if self.acks_settled_version != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("acks_settled_version", ToString::to_string(&self.acks_settled_version).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -14978,6 +14986,8 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
             "degraded_from",
             "degradedFrom",
             "replay",
+            "acks_settled_version",
+            "acksSettledVersion",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -15022,6 +15032,7 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
             TailKept,
             DegradedFrom,
             Replay,
+            AcksSettledVersion,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -15083,6 +15094,7 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
                             "tailKept" | "tail_kept" => Ok(GeneratedField::TailKept),
                             "degradedFrom" | "degraded_from" => Ok(GeneratedField::DegradedFrom),
                             "replay" => Ok(GeneratedField::Replay),
+                            "acksSettledVersion" | "acks_settled_version" => Ok(GeneratedField::AcksSettledVersion),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -15142,6 +15154,7 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
                 let mut tail_kept__ = None;
                 let mut degraded_from__ = None;
                 let mut replay__ = None;
+                let mut acks_settled_version__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -15418,6 +15431,14 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
                             }
                             replay__ = map_.next_value()?;
                         }
+                        GeneratedField::AcksSettledVersion => {
+                            if acks_settled_version__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("acksSettledVersion"));
+                            }
+                            acks_settled_version__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(LocalPartition {
@@ -15461,6 +15482,7 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
                     tail_kept: tail_kept__,
                     degraded_from: degraded_from__,
                     replay: replay__,
+                    acks_settled_version: acks_settled_version__.unwrap_or_default(),
                 })
             }
         }
@@ -20530,6 +20552,12 @@ impl serde::Serialize for Partition {
         if self.replica_ack_policy != 0 {
             len += 1;
         }
+        if !self.replicas_leaving.is_empty() {
+            len += 1;
+        }
+        if self.replica_acks_failover.is_some() {
+            len += 1;
+        }
         if self.replay_tail.is_some() {
             len += 1;
         }
@@ -20582,6 +20610,12 @@ impl serde::Serialize for Partition {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.replica_ack_policy)))?;
             struct_ser.serialize_field("replica_ack_policy", &v)?;
         }
+        if !self.replicas_leaving.is_empty() {
+            struct_ser.serialize_field("replicas_leaving", &self.replicas_leaving)?;
+        }
+        if let Some(v) = self.replica_acks_failover.as_ref() {
+            struct_ser.serialize_field("replica_acks_failover", v)?;
+        }
         if let Some(v) = self.replay_tail.as_ref() {
             struct_ser.serialize_field("replay_tail", v)?;
         }
@@ -20613,6 +20647,10 @@ impl<'de> serde::Deserialize<'de> for Partition {
             "replicaAcks",
             "replica_ack_policy",
             "replicaAckPolicy",
+            "replicas_leaving",
+            "replicasLeaving",
+            "replica_acks_failover",
+            "replicaAcksFailover",
             "replay_tail",
             "replayTail",
         ];
@@ -20631,6 +20669,8 @@ impl<'de> serde::Deserialize<'de> for Partition {
             MovesHistory,
             ReplicaAcks,
             ReplicaAckPolicy,
+            ReplicasLeaving,
+            ReplicaAcksFailover,
             ReplayTail,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -20665,6 +20705,8 @@ impl<'de> serde::Deserialize<'de> for Partition {
                             "movesHistory" | "moves_history" => Ok(GeneratedField::MovesHistory),
                             "replicaAcks" | "replica_acks" => Ok(GeneratedField::ReplicaAcks),
                             "replicaAckPolicy" | "replica_ack_policy" => Ok(GeneratedField::ReplicaAckPolicy),
+                            "replicasLeaving" | "replicas_leaving" => Ok(GeneratedField::ReplicasLeaving),
+                            "replicaAcksFailover" | "replica_acks_failover" => Ok(GeneratedField::ReplicaAcksFailover),
                             "replayTail" | "replay_tail" => Ok(GeneratedField::ReplayTail),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
@@ -20697,6 +20739,8 @@ impl<'de> serde::Deserialize<'de> for Partition {
                 let mut moves_history__ = None;
                 let mut replica_acks__ = None;
                 let mut replica_ack_policy__ = None;
+                let mut replicas_leaving__ = None;
+                let mut replica_acks_failover__ = None;
                 let mut replay_tail__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -20782,6 +20826,20 @@ impl<'de> serde::Deserialize<'de> for Partition {
                             }
                             replica_ack_policy__ = Some(map_.next_value::<ReplicaAckPolicy>()? as i32);
                         }
+                        GeneratedField::ReplicasLeaving => {
+                            if replicas_leaving__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("replicasLeaving"));
+                            }
+                            replicas_leaving__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ReplicaAcksFailover => {
+                            if replica_acks_failover__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("replicaAcksFailover"));
+                            }
+                            replica_acks_failover__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                         GeneratedField::ReplayTail => {
                             if replay_tail__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("replayTail"));
@@ -20803,6 +20861,8 @@ impl<'de> serde::Deserialize<'de> for Partition {
                     moves_history: moves_history__.unwrap_or_default(),
                     replica_acks: replica_acks__.unwrap_or_default(),
                     replica_ack_policy: replica_ack_policy__.unwrap_or_default(),
+                    replicas_leaving: replicas_leaving__.unwrap_or_default(),
+                    replica_acks_failover: replica_acks_failover__,
                     replay_tail: replay_tail__,
                 })
             }
