@@ -189,6 +189,20 @@ pub(crate) fn validate(map: &ClusterMap, loopback_only: bool) -> Result<(), Refu
                 p.replicas.len() + p.replicas_leaving.len()
             ));
         }
+        // #2341: the failover value is the lower k of a raise's first step, the one the
+        // writes answered so far were acknowledged under. Above `replica_acks`, a failover
+        // would count fewer answers (R − k + 1) than the writes being answered now need, and
+        // claim COVERED without a write acknowledged by too few. A lowering takes one step.
+        if let Some(k) = p.replica_acks_failover
+            && k > p.replica_acks
+        {
+            return Err(format!(
+                "partition {:?}'s replica_acks_failover {k} is above its replica_acks {}: it's \
+                 the lower k of a raise's first step, and a lowering takes effect at once \
+                 (no replica_acks_failover)",
+                p.id, p.replica_acks
+            ));
+        }
         // D335: a write waits for at most every replica.
         if p.replica_acks as usize > p.replicas.len() {
             return Err(format!(
@@ -3784,9 +3798,18 @@ mod two_steps {
         assert!(err(&base(&["a", "a"], None)).contains("as leaving twice"));
         assert!(err(&base(&["a"], Some(3))).contains("replica_acks_failover 3"));
         assert!(
-            !err(&base(&["gone"], Some(2))).contains("leaving"),
+            !err(&base(&["gone"], Some(1))).contains("leaving"),
             "{}",
-            err(&base(&["gone"], Some(2)))
+            err(&base(&["gone"], Some(1)))
+        );
+        // #2341: the failover value is a raise's lower k, never above `replica_acks` (1
+        // here): a failover would count fewer answers than the writes answered now need.
+        assert_eq!(err(&base(&["a"], Some(1))), "");
+        assert_eq!(err(&base(&["a"], Some(0))), "");
+        let why = err(&base(&["a"], Some(2)));
+        assert!(
+            why.contains("replica_acks_failover 2 is above its replica_acks 1"),
+            "{why}"
         );
     }
 }

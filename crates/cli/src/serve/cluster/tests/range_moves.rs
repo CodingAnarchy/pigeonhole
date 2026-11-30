@@ -2059,6 +2059,49 @@ fn a_move_finishes_while_its_source_takes_writes_only_outside_the_range() {
     });
 }
 
+/// The hand-over doesn't wait out `--feed-quiet` (10 s here): with S writing only outside
+/// the range, the fence's seqno counts S's other commits, and the range takes no writes once
+/// fenced, so T passes it only on a position. The source sends that position at its next map
+/// tick once the fence's seqno is recorded, so HANDING_OVER takes well under 2 s (the test allows 5). Before,
+/// it waited for the next `Progress`, up to `--feed-quiet` (1.3.0 to 1.3.2 too).
+#[test]
+fn a_hand_over_doesnt_wait_out_the_feeds_quiet_interval_on_a_source_busy_outside_the_range() {
+    let t = three();
+    let (a, c) = (t.ports[0], t.ports[2]);
+    t.rt.block_on(async {
+        for i in 0..20 {
+            try_put(c, &format!("d{i:02}"), "0").await.unwrap();
+        }
+        let (stop, writer) = keep_writing(c, "a");
+        let driver = spawn_move(a);
+        // When the map first shows HANDING_OVER, and when it first shows it past.
+        let (mut fenced, mut handed): (Option<tokio::time::Instant>, Option<tokio::time::Instant>) =
+            (None, None);
+        while handed.is_none() {
+            let phase = map_of(a).await.moves.first().map(super::super::map::phase);
+            let now = tokio::time::Instant::now();
+            match phase {
+                // Not recorded yet.
+                None if fenced.is_none() && !driver.is_finished() => {}
+                Some(MovePhase::Copying | MovePhase::CatchingUp) => {}
+                Some(MovePhase::HandingOver) => {
+                    fenced.get_or_insert(now);
+                }
+                _ => handed = Some(now),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        driver.await.unwrap().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.await.unwrap();
+        let fenced = fenced.expect("the poll saw HANDING_OVER");
+        let took = handed.unwrap() - fenced;
+        // Well under 2 s; 5 s leaves room on a loaded runner and still fails a wait of
+        // `--feed-quiet` (10 s here) (cli692 on #2331).
+        assert!(took < Duration::from_secs(5), "HANDING_OVER took {took:?}");
+    });
+}
+
 /// `row`'s puts of `cells` values of `bytes` each, qualifiers `q0`.. (one commit).
 fn wide_row(row: &str, cells: usize, bytes: usize) -> crate::serve::proto::RowWrites {
     use crate::serve::proto::{Put, RowKey, RowWrites, Value, Write, value, write};
