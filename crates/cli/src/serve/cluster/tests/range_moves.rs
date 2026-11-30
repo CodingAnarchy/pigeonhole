@@ -146,6 +146,12 @@ fn a_range_move_gates_each_phase_on_its_source_and_its_target() {
         // `WrongPartition`, c pulls the newer map and routes to p2, which doesn't serve the
         // range until CLEANING.
         push(&[a, b], &moving(&v1, 5, Some(MovePhase::HandedOver))).await;
+        // The seam fired: the refusals below are of a hand-over stopped at its stamp
+        // (#2306).
+        eventually("a's stamp to fail", async || {
+            super::super::moves::FAIL_STAMP.lock().unwrap().is_none()
+        })
+        .await;
         let e = try_put(c, "d", "4").await.unwrap_err();
         assert_eq!(code(&e), "PartitionUnavailable", "{e}");
         assert_eq!(version(c).await, 5, "c pulled the hand-over map");
@@ -3879,8 +3885,10 @@ fn an_emptied_source_waits_while_a_node_doesnt_answer() {
     let mut t = three();
     let a = t.ports[0];
     t.rt.block_on(merged_and_pruned(&t));
-    // Node c stops.
+    // Node c stops, and has stopped before the merge asks it: in its shutdown grace it
+    // would still answer (#2278, #2306).
     drop(t._stops.pop());
+    t.rt.block_on(stopped(t.ports[2]));
     t.rt.block_on(async {
         let report = merge_p1(a).await;
         assert_eq!(report.document["source"], serde_json::json!("waiting"));

@@ -1620,6 +1620,16 @@ fn a_promotion_gives_up_waiting_at_its_timeout() {
     });
 }
 
+/// The pages the `BEHIND_AFTER_PAGES` seam still lets the replica copy under `dir` read.
+fn behind_pages_left(dir: &Path) -> Option<usize> {
+    crate::serve::service::BEHIND_AFTER_PAGES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(d, _)| d == dir)
+        .map(|(_, left)| *left)
+}
+
 /// Every row of a scan of `r` through node `port`, with the staleness bound, a page at most
 /// `page_bytes`: the rows' keys in order, and each page's `served_seqno`.
 async fn scan_through(port: u16, max_lag_ms: u64, page_bytes: u64) -> (Vec<Vec<u8>>, Vec<u64>) {
@@ -1679,8 +1689,13 @@ fn a_bounded_scan_reads_a_replica_and_goes_on_at_the_owner_if_it_falls_behind() 
             .lock()
             .unwrap()
             .push((dirs[0].clone(), 2));
-        let (keys, _) = scan_through(ports[1], 60_000, 256).await;
+        let (keys, served) = scan_through(ports[1], 60_000, 256).await;
         assert_eq!(keys, want, "every row once, in order");
+        // The source did change: the replica read its two pages (the seam's count ran
+        // out), and the scan had more. Without this, a scan the owner served alone would
+        // pass (#2306).
+        assert_eq!(behind_pages_left(&dirs[0]), Some(0));
+        assert!(served.len() > 2, "{served:?}");
     });
     crate::serve::service::BEHIND_AFTER_PAGES
         .lock()
@@ -1799,6 +1814,9 @@ fn a_scan_never_goes_back_in_time_across_a_source_change() {
             served.windows(2).all(|w| w[0] <= w[1] || w[1] == 0),
             "a page older than one before it: {served:?}"
         );
+        // The source did change: a read its two pages, and the scan had more (#2306).
+        assert_eq!(behind_pages_left(&dirs[0]), Some(0));
+        assert!(served.len() > 2, "{served:?}");
     });
     crate::serve::replica::HOLD_APPLIES
         .lock()
@@ -2425,6 +2443,36 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
     unwatch(&dirs[0]);
 }
 
+/// D335 item 3 (b): a copy's loop runs on a thread of its own, and the runtime that started
+/// it stands for it: that runtime's shutdown stops the loop, as it did when the loop was its
+/// task. Here the owner goes with the same runtime, so without the stop the loop would retry
+/// it for as long as the process lives.
+#[test]
+fn a_copys_loop_on_its_own_thread_stops_with_the_runtime_that_started_it() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, _ports, _stops, _dbs) = following(&rt);
+    watch(&dirs[0]);
+    let ended = || {
+        crate::serve::replica::WATCHED
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.dir == dirs[0])
+            .is_some_and(|w| w.ended)
+    };
+    assert!(!ended());
+    rt.shutdown_timeout(Duration::from_secs(5));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !ended() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a's copy of p3 still runs its loop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    unwatch(&dirs[0]);
+}
+
 /// Item 3 on #2267: at `replica_acks` 0 a cluster replica copy holds a run that's ready to
 /// apply for more, until it has `COALESCE_EVENTS` events or its first is `COALESCE_WAIT` old,
 /// so a loaded copy makes fewer, larger applies on the shard threads it shares with its
@@ -2493,6 +2541,17 @@ fn a_copy_at_replica_acks_0_holds_a_ready_run_for_more_and_at_1_applies_it_at_on
         )
         .await;
         assert_eq!(runs(), vec![4]);
+        // D335 item 3 (b): on the loop's own thread, inline, and that thread placed as a
+        // network worker by the node's placement (feed1248's S1 on #2319).
+        let (inline, network) = crate::serve::replica::WATCHED
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.dir == dirs[0])
+            .map(|w| (w.inline.clone(), w.network.clone()))
+            .unwrap_or_default();
+        assert_eq!(inline, vec![true]);
+        assert_eq!(network, vec![true]);
 
         set_acks(ports[0], "p3", 1).await.unwrap();
         for port in [ports[0], ports[2]] {

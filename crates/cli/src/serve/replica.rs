@@ -59,6 +59,11 @@ pub(crate) const RUN_EVENTS: usize = 256;
 /// #2293 (64 and 1 ms got about half the p99 back).
 const COALESCE_EVENTS: usize = 128;
 
+thread_local! {
+    /// Set on a replica loop's own thread ([`Replica::start`]): its applies run inline.
+    static OWN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// At `replica_acks` 0, the longest a cluster replica copy holds a run for more events (see
 /// [`COALESCE_EVENTS`]): how much staler the copy may be than it would have been.
 const COALESCE_WAIT: Duration = Duration::from_millis(2);
@@ -612,6 +617,11 @@ pub(crate) struct Replica {
     /// `promote` (cli692's F4 on #1583).
     promoting: AtomicBool,
     stop: watch::Sender<bool>,
+    /// Set as the runtime that started the loop shuts down ([`start`](Self::start)): unlike
+    /// [`stop`](Self::stop)'s promote or close, nothing that arrived is applied after it, so
+    /// no apply starts against a database the server's shutdown is closing (feed1248's Q1 on
+    /// #2319). The copy resumes from what it stored, as after any stop.
+    shut_down: AtomicBool,
     /// Cuts the loop's pause after a failed follow short (D330 amendment 2): a map that
     /// changes the partition's owner, epoch or history wakes a cluster copy, so it finds the
     /// new owner at once rather than after up to [`MAX_BACKOFF`]. A wake while it follows
@@ -691,6 +701,22 @@ pub(crate) struct Watched {
     pub runs: Vec<usize>,
     /// Each acknowledgement noted, and the position applied when it was: none may pass it.
     pub acks: Vec<(u64, u64)>,
+    /// Whether each run applied inline, on the loop's own thread ([`Replica::start`]).
+    pub inline: Vec<bool>,
+    /// Whether each run applied on a thread placed as a network worker, by the server's
+    /// placement (feed1248's S1 on #2319).
+    pub network: Vec<bool>,
+    /// Set when the loop on its own thread returned.
+    pub ended: bool,
+}
+
+/// Records into [`WATCHED`]'s entry for node dir `dir`, if a test listed it.
+#[cfg(test)]
+fn watched_at(dir: &Path, record: impl FnOnce(&mut Watched)) {
+    let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(w) = watched.iter_mut().find(|w| w.dir == dir) {
+        record(w);
+    }
 }
 
 /// The tests' inspection seam: the served database's path for each bootstrap that swapped
@@ -780,6 +806,7 @@ impl Replica {
             unconfirmed: AtomicBool::new(false),
             ranges: super::ranges::RangeGate::default(),
             stop: watch::channel(false).0,
+            shut_down: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             task: Mutex::new(None),
             applied: watch::channel(0).0,
@@ -1089,30 +1116,141 @@ impl Replica {
         );
     }
 
-    /// Starts the loop on the current runtime.
-    pub(crate) fn spawn(self: &Arc<Self>, shared: Arc<Shared>) {
-        let me = Arc::clone(self);
-        let task = tokio::spawn(async move {
+    /// Starts the loop ([`start`](Self::start)), its thread placed as a network worker by
+    /// `placement` (the server's, `None` in tests).
+    pub(crate) fn spawn(
+        self: &Arc<Self>,
+        shared: Arc<Shared>,
+        placement: Option<Arc<super::placement::Placement>>,
+    ) {
+        self.start(placement, move |me| async move {
             let on = On {
                 service: &shared.router.service,
                 idle: shared.limits.stream_idle,
             };
             me.run(&on).await;
         });
-        *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }
 
-    /// Starts the loop on the current runtime for a cluster node's replica copy (D328):
+    /// Starts the loop ([`start`](Self::start)) for a cluster node's replica copy (D328):
     /// `service` is the copy's, and `idle` the node's `--stream-idle-ms`.
-    pub(crate) fn spawn_on(self: &Arc<Self>, service: Arc<Service>, idle: Duration) {
-        let me = Arc::clone(self);
-        let task = tokio::spawn(async move {
+    pub(crate) fn spawn_on(
+        self: &Arc<Self>,
+        service: Arc<Service>,
+        idle: Duration,
+        placement: Option<Arc<super::placement::Placement>>,
+    ) {
+        self.start(placement, move |me| async move {
             let on = On {
                 service: &service,
                 idle,
             };
             me.run(&on).await;
         });
+    }
+
+    /// Runs the loop on a thread of its own with a single-threaded runtime, where each
+    /// apply runs inline (D335 item 3 (b)): on the request runtime, an apply's return waited
+    /// about 52 µs for a busy worker to take the loop up again (spawn_blocking's wake),
+    /// once per apply.
+    ///
+    /// - **CPUs:** with the server's `placement`, the thread is placed as a request runtime
+    ///   worker is, and takes a newer mask a partition's open or close publishes (D317
+    ///   ticket 6) as it parks and unparks (feed1248's S1 on #2319). Without one (tests),
+    ///   it keeps its creator's.
+    /// - **Its connection waits out an apply:** the follow stream's HTTP/2 connection runs on
+    ///   this thread, so its frames, window updates and pings aren't read while an apply
+    ///   runs. An apply stalled past the owner's keepalive (20 s ping, 20 s timeout) drops
+    ///   the stream, and the copy follows again from what it stored.
+    /// - **Stopping:** a task on the current runtime stands for the thread. [`stop`] awaits
+    ///   that task. That runtime's shutdown drops it, which stops the loop as it did when the
+    ///   loop was the task: an apply in flight finishes, and no other starts.
+    /// - **Fallback:** a thread that can't start, or a runtime it can't build, leaves the loop
+    ///   on the current runtime, applying through its blocking pool.
+    /// - **Cost:** one thread per copy, each with its own I/O driver.
+    ///
+    /// [`stop`]: Self::stop
+    fn start<F, Fut>(self: &Arc<Self>, placement: Option<Arc<super::placement::Placement>>, run: F)
+    where
+        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        struct StopOnDrop(Arc<Replica>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.shut_down.store(true, Ordering::Release);
+                self.0.stop.send_replace(true);
+            }
+        }
+        // `true` once the loop ran on the thread; `false` hands `run` back to the fallback.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+        let me = Arc::clone(self);
+        let run = Arc::new(Mutex::new(Some(run)));
+        let on_thread = Arc::clone(&run);
+        // The copy's node's dir, read while the node is alive: the loop's end is recorded
+        // by it, since the shutdown that ends the loop can drop the node first (#2319's CI).
+        #[cfg(test)]
+        let watch_dir = self.node_dir();
+        let spawned = std::thread::Builder::new()
+            .name("phdb-serve-replica".into())
+            .spawn(move || {
+                let Some(run) = on_thread
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                else {
+                    return;
+                };
+                let mut builder = tokio::runtime::Builder::new_current_thread();
+                if let Some(p) = placement {
+                    p.enter_network();
+                    builder
+                        .on_thread_park(super::placement::refresh)
+                        .on_thread_unpark(move || p.unpark_network());
+                }
+                match builder.enable_all().build() {
+                    Ok(rt) => {
+                        OWN_THREAD.set(true);
+                        rt.block_on(run(Arc::clone(&me)));
+                        rt.shutdown_background();
+                        #[cfg(test)]
+                        if let Some(dir) = &watch_dir {
+                            watched_at(dir, |w| w.ended = true);
+                        }
+                        let _ = done_tx.send(true);
+                    }
+                    Err(e) => {
+                        me.status().last_error = format!("starting the replica's runtime: {e}");
+                        *on_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
+                        let _ = done_tx.send(false);
+                    }
+                }
+            });
+        let task = match spawned {
+            Ok(_) => {
+                let guard = StopOnDrop(Arc::clone(self));
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if let Ok(false) = done_rx.await {
+                        let run = run.lock().unwrap_or_else(PoisonError::into_inner).take();
+                        if let Some(run) = run {
+                            run(me).await;
+                        }
+                    }
+                })
+            }
+            Err(e) => {
+                self.status().last_error = format!("starting the replica's thread: {e}");
+                let me = Arc::clone(self);
+                let run = run.lock().unwrap_or_else(PoisonError::into_inner).take();
+                tokio::spawn(async move {
+                    if let Some(run) = run {
+                        run(me).await;
+                    }
+                })
+            }
+        };
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }
 
@@ -1750,16 +1888,18 @@ impl Replica {
     /// Records into [`WATCHED`]'s entry for this copy's node, if a test listed it.
     #[cfg(test)]
     fn watched(&self, record: impl FnOnce(&mut Watched)) {
-        let Upstream::Owner { node, .. } = &self.upstream else {
-            return;
-        };
-        let Some(node) = node.upgrade() else {
-            return;
-        };
-        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(w) = watched.iter_mut().find(|w| node.dir() == w.dir) {
-            record(w);
+        if let Some(dir) = self.node_dir() {
+            watched_at(&dir, record);
         }
+    }
+
+    /// The copy's node's dir, while the node is alive (a cluster replica copy only).
+    #[cfg(test)]
+    fn node_dir(&self) -> Option<PathBuf> {
+        let Upstream::Owner { node, .. } = &self.upstream else {
+            return None;
+        };
+        Some(node.upgrade()?.dir().to_owned())
     }
 
     /// Applies `run` (if any) in one call, with its last event's token. A refusal that says
@@ -1785,6 +1925,14 @@ impl Replica {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        if self.shut_down.load(Ordering::Acquire) {
+            // The starting runtime shut down ([`start`](Self::start)): the server is closing
+            // its databases, and this run waits for the copy's next follow.
+            run.events.clear();
+            run.bytes = 0;
+            run.since = None;
+            return Ok(());
+        }
         let applied = last.primary_seqno();
         let events = std::mem::take(&mut run.events);
         run.bytes = 0;
@@ -1793,19 +1941,29 @@ impl Replica {
         let seen = events.len();
         let db = db.clone();
         let rearm = self.ranges.pending().then(|| db.clone());
-        tokio::task::spawn_blocking(move || {
+        let apply = move || {
             let token = events.last().map(|e| e.token().clone());
             match token {
                 Some(t) => db.apply_replicated(&events, &t),
                 None => Ok(()),
             }
-        })
-        .await
-        .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
-        .map_err(|e| applying("applying a run", &e))?;
+        };
+        // On the loop's own thread, inline ([`start`](Self::start)).
+        let applied_run = if OWN_THREAD.get() {
+            apply()
+        } else {
+            tokio::task::spawn_blocking(apply)
+                .await
+                .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
+        };
+        applied_run.map_err(|e| applying("applying a run", &e))?;
         self.set_applied(applied);
         #[cfg(test)]
-        self.watched(|w| w.runs.push(seen));
+        self.watched(|w| {
+            w.runs.push(seen);
+            w.inline.push(OWN_THREAD.get());
+            w.network.push(super::placement::placed_as_network());
+        });
         // D331 PR 3: a gate waiting for a row (a target's serving row, a source's moved-away
         // one) looks again once the run that may have brought it is in.
         if let Some(db) = rearm {

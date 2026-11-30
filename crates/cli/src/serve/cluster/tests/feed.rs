@@ -3353,10 +3353,15 @@ fn between_the_hand_over_and_cleaning_a_resume_waits_rather_than_expiring() {
             };
             let mut s = subscribe_known(c, req(None)).await;
             let last = put_order(c, "a1").await;
-            let (seen, _) = commits(&mut s, 1).await;
-            let token = seen[0].token.clone().unwrap();
+            commits(&mut s, 1).await;
             move_orders_to(&ports, "m", last, MovePhase::HandedOver).await;
-            // Not rerouted: nothing ends it within a while.
+            // Not rerouted. A commit below the moved range has the merge polled, so it has
+            // looked at the hand-over's map when it sends it: a quiet merge isn't polled, and
+            // would pass the wait below whatever it made of that map (#2306).
+            put_order(c, "a2").await;
+            let (seen, _) = commits(&mut s, 1).await;
+            assert_eq!(seen[0].rows, ["a2"], "{seen:?}");
+            let token = seen[0].token.clone().unwrap();
             assert!(
                 tokio::time::timeout(Duration::from_millis(1500), s.message())
                     .await
