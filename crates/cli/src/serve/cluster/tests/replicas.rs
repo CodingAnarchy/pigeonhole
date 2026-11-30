@@ -3389,3 +3389,56 @@ fn a_planned_promote_checks_the_fenced_owners_feed_head_not_its_live_frontier() 
         );
     });
 }
+
+/// D335, the coordinator's ruling on #2333's finding: a promote under `replica_acks` needs
+/// writer terms, so the map that takes its copy out of the replicas records it pending.
+/// Without them (`failover` off, no term) it's refused up front, saying how to turn them
+/// on, rather than by the map's two-step check with a message about `replicas_leaving`.
+#[test]
+fn a_promote_under_replica_acks_needs_writer_terms() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    let (_stops, ports) = three_leased(&rt, &dirs);
+    let p3 = async |port: u16| {
+        client(port)
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    rt.block_on(async {
+        table_on_p3(&ports).await;
+        set_replicas(ports[0], "p3", &["a"]).await;
+        set_acks(ports[0], "p3", 1).await.unwrap();
+        eventually("the writer to finish raising replica_acks", async || {
+            p3(ports[0])
+                .await
+                .partitions
+                .iter()
+                .any(|q| q.id == "p3" && q.replica_acks_failover.is_none())
+        })
+        .await;
+        let m = p3(ports[0]).await;
+        assert!(!m.failover && m.writer_term == 0, "no writer terms: {m:?}");
+        let e = within(super::super::promote::promote(
+            &args_at(ports[0]),
+            "p3",
+            "a",
+            false,
+            false,
+            None,
+        ))
+        .await
+        .err()
+        .expect("refused without writer terms");
+        assert!(
+            e.message().contains("needs writer terms")
+                && e.message().contains("\"failover\": true"),
+            "{}",
+            e.message()
+        );
+        // Nothing changed: no map was set.
+        assert_eq!(p3(ports[0]).await.map_version, m.map_version);
+    });
+}
