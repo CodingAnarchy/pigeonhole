@@ -1008,9 +1008,11 @@ message LocalPartition {
   // D331: the range moves naming this partition, as source or target.
   repeated MoveStatus moves = 27;
   // D331: for a move's target, its range followers' lag behind the source, in milliseconds:
-  // the largest of the moves catching up into it (CATCHING_UP), 0 when none is. A follower
-  // that doesn't run here, or hasn't had an event from the source since its catch-up started,
-  // reports UINT64_MAX (unknown), never 0. 1.3.0 to 1.3.2 never set it (they report 0).
+  // the largest of the moves catching up into it (CATCHING_UP), so each move's driver waits
+  // for every move into the same partition, and 0 when none is. Measured by the target's
+  // clock against the source's commit timestamps. A follower that doesn't run here, or isn't
+  // reading the source (its catch-up stream hasn't had an event yet, or ended), reports
+  // UINT64_MAX (unknown), never 0. 1.3.0 to 1.3.2 never set it (they report 0).
   uint64 move_follower_lag_ms = 28;
   // D332: the partition's load on this node, for the cluster balancer, each an exponential
   // average over `--balance-window` (each 30 s reading weighing `1 − e^(−30/window)`). 0 for a

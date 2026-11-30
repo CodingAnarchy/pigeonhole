@@ -678,8 +678,12 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                     || "the source unlisted".to_owned(),
                     |lp| format!("{} shares in doubt on the source", lp.in_doubt),
                 );
-                wait.tick(&format!("the catch-up is {lag} ms behind; {doubt}"))
-                    .await?;
+                let behind = if lag == super::range_follow::LAG_UNKNOWN {
+                    "the catch-up's lag is unknown (it hasn't read the source yet)".to_owned()
+                } else {
+                    format!("the catch-up is {lag} ms behind")
+                };
+                wait.tick(&format!("{behind}; {doubt}")).await?;
             }
             MovePhase::HandingOver => {
                 let since = *fenced_since.get_or_insert_with(tokio::time::Instant::now);

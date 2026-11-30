@@ -84,9 +84,10 @@ pub(crate) struct Progress {
     pub copy_done: AtomicBool,
     /// The source's seqno the catch-up has passed (`MoveStatus.source_applied_seqno`).
     pub applied: AtomicU64,
-    /// How far behind the source's commits the catch-up applies, in milliseconds:
-    /// [`LAG_UNKNOWN`] until its first event, so a catch-up that hasn't started never reads
-    /// as caught up.
+    /// How far behind the source's commits the catch-up applies, in milliseconds, by this
+    /// node's clock against the commits' timestamps (the source's clock): [`LAG_UNKNOWN`]
+    /// until a catch-up stream's first event, and again once it ends or fails, so a catch-up
+    /// that isn't reading never reads as caught up.
     pub lag_ms: AtomicU64,
     /// It applied the source's history through the move's `final_seqno`.
     pub done: AtomicBool,
@@ -349,7 +350,13 @@ impl Follower {
             if *self.stop.borrow() {
                 return;
             }
-            match self.step().await {
+            let step = self.step().await;
+            // Its catch-up stream ended or failed: the lag it measured is stale until the next
+            // one's first event (cli692's S1 on #2330), so the gate never fences on it.
+            if !matches!(step, Ok(Step::Done)) {
+                self.progress.lag_ms.store(LAG_UNKNOWN, Ordering::Relaxed);
+            }
+            match step {
                 Ok(Step::More) => backoff = MIN_BACKOFF,
                 Ok(Step::Done) => {
                     self.progress.done.store(true, Ordering::Release);
@@ -666,6 +673,7 @@ impl Follower {
     /// Applies the source's history of the range from the copy's token (or the catch-up's
     /// own), until the move's `final_seqno` is passed.
     async fn catch_up(&mut self, cx: &Ctx, head: &Head) -> Result<Step, Failed> {
+        self.progress.lag_ms.store(LAG_UNKNOWN, Ordering::Relaxed);
         #[cfg(test)]
         hold_at(&HOLD_CATCH_UP, &cx.shared, 0, &mut self.stop).await;
         let chunks = read_chunks(&cx.db, &self.id)?;
