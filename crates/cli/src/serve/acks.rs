@@ -173,10 +173,12 @@ pub(crate) fn node_set(map: &proto::ClusterMap) -> Vec<String> {
 }
 
 /// What a lease round carries for a degraded partition (PR 2b): the position its fallback
-/// starts at, or that it ended.
+/// starts at, or that it ended. A start also carries how many clears the fallback had
+/// handed to rounds when it was taken ([`Degraded::clears`]): its echoes count only while
+/// no clear was handed out since (#2332).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mark {
-    From(Pos),
+    From(Pos, u64),
     Clear,
 }
 
@@ -195,6 +197,11 @@ struct Degraded {
     last_uncovered: Option<Pos>,
     /// Leaving: the rounds carry the clear, and writes wait for their acknowledgements.
     clearing: bool,
+    /// How many rounds this fallback's clear was handed to. A grantor that answered one
+    /// recorded CLEAR, which overwrites the start it recorded before, so the start must be
+    /// recorded again by a later round: an echo of a start taken before the last clear
+    /// counts for nothing (#2332).
+    clears: u64,
 }
 
 /// One partition's acknowledgements, on its owner.
@@ -589,9 +596,10 @@ impl ReplicaAcks {
             d.clearing = true;
         }
         Some(if d.clearing {
+            d.clears += 1;
             Mark::Clear
         } else {
-            Mark::From(d.from)
+            Mark::From(d.from, d.clears)
         })
     }
 
@@ -610,7 +618,7 @@ impl ReplicaAcks {
             return;
         };
         match mark {
-            Mark::From(from) if from == d.from && !d.clearing => {
+            Mark::From(from, clears) if from == d.from && clears == d.clears && !d.clearing => {
                 d.recorded = Some(nodes.to_vec());
                 inner.wake_uncovered(now);
             }
@@ -648,6 +656,7 @@ impl ReplicaAcks {
             recorded: None,
             last_uncovered: Some(Pos::commit(visible)),
             clearing: false,
+            clears: 0,
         });
         drop(inner);
         self.kick();
@@ -833,12 +842,18 @@ fn closed(partition: &str) -> ApiError {
 }
 
 impl Inner {
-    /// Enters the fallback, or stays in it (short again while leaving: the clear is given
-    /// up, the start and its record kept). Whether a lease round should go now.
+    /// Enters the fallback, or stays in it. Short again while leaving: the clear is given
+    /// up, and so is the start's record (#2332). Once a round carried the clear, the
+    /// grantors that answered it may hold CLEAR, so nothing is answered uncovered until a
+    /// majority records the start again, and a round goes at once to ask it. Whether a
+    /// lease round should go now.
     fn enter(&mut self) -> bool {
         match self.degraded.as_mut() {
             Some(d) => {
-                d.clearing = false;
+                if d.clearing {
+                    d.clearing = false;
+                    d.recorded = None;
+                }
                 d.recorded.is_none()
             }
             None => {
@@ -851,6 +866,7 @@ impl Inner {
                     recorded: None,
                     last_uncovered: None,
                     clearing: false,
+                    clears: 0,
                 });
                 self.degraded_total += 1;
                 true
@@ -1508,11 +1524,11 @@ mod tests {
         let gate = leased_gate();
         acks.admit("p1").unwrap();
         assert_eq!(acks.degraded_from(), Some(Pos::default()));
-        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default())));
+        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
         // Not recorded: the write waits.
         assert!(pending(&acks, &gate, Pos::commit(5)).await);
         // Recorded over another node set: still not.
-        acks.marked(Mark::From(Pos::default()), &nodes(&["n1", "n2"]));
+        acks.marked(Mark::From(Pos::default(), 0), &nodes(&["n1", "n2"]));
         assert!(pending(&acks, &gate, Pos::commit(5)).await);
         // A waiting write is answered the moment the record lands.
         let waiting = {
@@ -1520,7 +1536,7 @@ mod tests {
             tokio::spawn(async move { acks.wait(Pos::commit(5), &gate).await })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
-        acks.marked(Mark::From(Pos::default()), &nodes(&["n1", "n2", "n3"]));
+        acks.marked(Mark::From(Pos::default(), 0), &nodes(&["n1", "n2", "n3"]));
         assert_eq!(waiting.await.unwrap().unwrap(), 0);
         // And a later one at once.
         assert_eq!(acks.wait(Pos::commit(6), &gate).await.unwrap(), 0);
@@ -1538,7 +1554,7 @@ mod tests {
         // for its acknowledgement as usual.
         let a = acks.attach("a");
         a.ack(Pos::commit(4));
-        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default())));
+        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
         a.ack(Pos::commit(6));
         assert_eq!(acks.lease_mark(), Some(Mark::Clear));
         assert!(pending(&acks, &gate, Pos::commit(8)).await);
@@ -1552,9 +1568,13 @@ mod tests {
         assert_eq!(out.degraded_total, "{partition=\"p1\"} 1\n");
     }
 
-    /// Short again while leaving: the clear is given up, the start and its record kept.
+    /// Short again once its clear went out (#2332): the grantors that answered that round
+    /// may hold CLEAR, so the start's record is given up with the clear. Nothing is answered
+    /// uncovered until a round taken after the clear records the start again: not on the
+    /// clear's own echo counted late, and not on an echo of a start taken before the clear
+    /// (rounds can overlap).
     #[tokio::test]
-    async fn short_again_while_leaving_keeps_the_start_and_its_record() {
+    async fn short_again_after_its_clear_went_out_waits_for_the_start_to_be_recorded_again() {
         let acks = fallback(1);
         let gate = leased_gate();
         let a = acks.attach("a");
@@ -1569,14 +1589,41 @@ mod tests {
         acks.admit("p1").unwrap();
         let from = Pos { seqno: 3, n: 1 };
         assert_eq!(acks.degraded_from(), Some(from), "just past the frontier");
-        acks.marked(Mark::From(from), &nodes(&["n1", "n2", "n3"]));
+        // A start taken before any clear, as a round in flight across it would carry.
+        assert_eq!(acks.lease_mark(), Some(Mark::From(from, 0)));
+        acks.marked(Mark::From(from, 0), &nodes(&["n1", "n2", "n3"]));
         assert_eq!(acks.wait(Pos::commit(4), &gate).await.unwrap(), 0);
         a.ack(Pos::commit(4));
+        // The clear goes out: from here the grantors that answer it record CLEAR.
         assert_eq!(acks.lease_mark(), Some(Mark::Clear));
+        // Short again before its echoes are counted: a round is asked for at once.
+        let kick = Arc::new(Notify::new());
+        acks.set_kick(Arc::clone(&kick));
         drop(a);
         acks.admit("p1").unwrap();
-        assert_eq!(acks.lease_mark(), Some(Mark::From(from)));
-        assert_eq!(acks.wait(Pos::commit(5), &gate).await.unwrap(), 0);
+        tokio::time::timeout(Duration::from_millis(50), kick.notified())
+            .await
+            .expect("a round asked to record the start again");
+        assert_eq!(acks.degraded_from(), Some(from), "the start kept");
+        // A write now waits: the record was given up with the clear.
+        assert!(pending(&acks, &gate, Pos::commit(5)).await);
+        // The clear's own echo, counted late: ignored, still in the fallback.
+        acks.marked(Mark::Clear, &nodes(&["n1", "n2", "n3"]));
+        assert_eq!(acks.degraded_from(), Some(from));
+        assert!(pending(&acks, &gate, Pos::commit(5)).await);
+        // An echo of the start taken before the clear, from a round that overlapped it:
+        // ignored too.
+        acks.marked(Mark::From(from, 0), &nodes(&["n1", "n2", "n3"]));
+        assert!(pending(&acks, &gate, Pos::commit(5)).await);
+        // A round taken now carries the start again, and its echo records it.
+        assert_eq!(acks.lease_mark(), Some(Mark::From(from, 1)));
+        let waiting = {
+            let (acks, gate) = (Arc::clone(&acks), Arc::clone(&gate));
+            tokio::spawn(async move { acks.wait(Pos::commit(5), &gate).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        acks.marked(Mark::From(from, 1), &nodes(&["n1", "n2", "n3"]));
+        assert_eq!(waiting.await.unwrap().unwrap(), 0);
         let mut out = Rendered::default();
         acks.render("p1", &mut out);
         assert_eq!(out.degraded_total, "{partition=\"p1\"} 1\n", "one entry");
@@ -1597,12 +1644,12 @@ mod tests {
 
         let reopened = fallback(1);
         reopened.resume(Pos::commit(3), 10);
-        assert_eq!(reopened.lease_mark(), Some(Mark::From(Pos::commit(3))));
+        assert_eq!(reopened.lease_mark(), Some(Mark::From(Pos::commit(3), 0)));
         reopened.lower_from(Pos::commit(2));
         assert_eq!(reopened.degraded_from(), Some(Pos::commit(2)));
         let a = reopened.attach("a");
         a.ack(Pos::commit(9));
-        assert_eq!(reopened.lease_mark(), Some(Mark::From(Pos::commit(2))));
+        assert_eq!(reopened.lease_mark(), Some(Mark::From(Pos::commit(2), 0)));
         a.ack(Pos::commit(10));
         assert_eq!(reopened.lease_mark(), Some(Mark::Clear));
         // REFUSE (no fallback) never resumes at k = 0.

@@ -396,6 +396,133 @@ fn an_async_partition_answers_uncovered_only_once_a_majority_recorded_its_fallba
     fail_records(&dirs[1], false);
 }
 
+/// Loses (or stops losing) the echoes of the owner's rounds that carry a clear.
+fn lose_clear_echoes(dir: &Path, on: bool) {
+    let mut lost = super::super::seams::LOSE_CLEAR_ECHOES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    lost.retain(|d| d != dir);
+    if on {
+        lost.push(dir.to_owned());
+    }
+}
+
+/// #2332 (audit120): an owner short again after its clear went out answers nothing
+/// uncovered on its old record. Here the clear rounds' echoes are lost on c, so every
+/// grantor records CLEAR while c is still leaving; then a and b can't record anything new,
+/// and a's acknowledgements stop again. c's record of the start was given up with the
+/// clear, so with only its own record no majority can record it again: writes answer
+/// `OutcomeUnknown`, never uncovered. Before the fix c kept the record and answered at once
+/// with `replica_acks` 0 while a majority durably held CLEAR, which a failover reads as
+/// COVERED.
+#[test]
+fn an_owner_short_again_after_its_clear_went_out_answers_nothing_uncovered_on_its_old_record() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops) = following(&rt);
+    let write = async |row: &str| {
+        write_acked(
+            ports[2],
+            row,
+            ReplicationMode::Default,
+            Durability::Unspecified,
+            None,
+        )
+        .await
+    };
+    let degraded = async || {
+        owned_row(ports[2], "p3")
+            .await
+            .and_then(|lp| lp.degraded_from)
+    };
+    rt.block_on(async {
+        set_policy(&ports, "p3", 1, ReplicaAckPolicy::Async)
+            .await
+            .unwrap();
+        assert_eq!(write("k2").await.unwrap().replica_acks, 1);
+        // In the fallback, recorded by a majority: writes answered uncovered.
+        hold(&dirs[2], true);
+        eventually_why(
+            FOLLOW,
+            "c to answer writes uncovered",
+            async || match write("k3").await {
+                Ok(c) if c.replica_acks == 0 => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        )
+        .await;
+        // a counts again, and c's clear goes out, but c never counts its echoes: every
+        // grantor records CLEAR, and c is still leaving.
+        lose_clear_echoes(&dirs[2], true);
+        hold(&dirs[2], false);
+        for &port in &ports {
+            eventually_why(
+                FOLLOW,
+                "every node to record p3 clear",
+                async || match record_at(port, "p3").await {
+                    (DegradedState::Clear, None) => Ok(()),
+                    other => Err(format!("node at {port}: {other:?}")),
+                },
+            )
+            .await;
+        }
+        assert!(
+            degraded().await.is_some(),
+            "c counted no clear, so it's still leaving"
+        );
+        // a and b keep CLEAR from here: they can't record the start again.
+        fail_records(&dirs[0], true);
+        fail_records(&dirs[1], true);
+        // a's acknowledgements stop again: a write waits out the stall, and a is short.
+        hold(&dirs[2], true);
+        let e = write("k4").await.unwrap_err();
+        assert_eq!(code_of(&e), "OutcomeUnknown", "{e:?}");
+        // Short again: never answered uncovered while a majority records CLEAR.
+        for row in ["k5", "k6", "k7"] {
+            match write(row).await {
+                Ok(c) => panic!(
+                    "{row} answered with {} acknowledgements while a and b record CLEAR: {:?} {:?}",
+                    c.replica_acks,
+                    record_at(ports[0], "p3").await,
+                    record_at(ports[1], "p3").await,
+                ),
+                Err(e) => assert_eq!(code_of(&e), "OutcomeUnknown", "{row}: {e:?}"),
+            }
+        }
+        assert_eq!(record_at(ports[0], "p3").await.0, DegradedState::Clear);
+        assert_eq!(record_at(ports[1], "p3").await.0, DegradedState::Clear);
+        // They record again: the start is recorded anew, and writes go uncovered once a
+        // majority holds it.
+        fail_records(&dirs[0], false);
+        fail_records(&dirs[1], false);
+        eventually_why(
+            FOLLOW,
+            "c to answer writes uncovered again",
+            async || match write("k8").await {
+                Ok(c) if c.replica_acks == 0 => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        )
+        .await;
+        let from = degraded().await.unwrap().seqno;
+        let mut recorded = Vec::new();
+        for &port in &ports {
+            recorded.push(record_at(port, "p3").await);
+        }
+        let flagged = recorded
+            .iter()
+            .filter(|&&r| r == (DegradedState::Flagged, Some(from)))
+            .count();
+        assert!(
+            flagged >= 2,
+            "answered uncovered with no majority's record: {recorded:?}"
+        );
+    });
+    lose_clear_echoes(&dirs[2], false);
+    hold(&dirs[2], false);
+    fail_records(&dirs[0], false);
+    fail_records(&dirs[1], false);
+}
+
 /// REFUSE (the default, and an explicit one) is 2a's: a short partition refuses writes,
 /// and enters no fallback.
 #[test]
