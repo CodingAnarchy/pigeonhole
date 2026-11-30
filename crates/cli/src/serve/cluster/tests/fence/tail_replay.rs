@@ -151,18 +151,53 @@ fn tail_rig_on(t: Rig, names: &[&str], setup: impl AsyncFnOnce(u16)) -> Rig {
     t
 }
 
-/// Cuts c off until p3 fails over to b, with c's tail PENDING; then lifts b's hold, joins c
-/// again and closes c's p3 there. Returns the event.
+/// Cuts c off and promotes p3 to b by hand (`promote --old-unreachable`), with c's tail
+/// PENDING; then lifts b's hold, joins c again and closes c's p3 there. Returns the event.
+///
+/// #2320: by hand, not by the writer's failover. b's held copy stops being fresh at the
+/// tail's first commit, and c renews until the cut. A tail written over more than a
+/// heartbeat (a slow runner's table drops, a spanning transaction) leaves b staler than c's
+/// last renewal, which D330's rule refuses ("no fresh replica"), as it should. At
+/// `replica_acks` 0, `--old-unreachable` takes no freshness check and records the same
+/// PENDING tail. The writer's failover stays on: if it wins the race, its event is taken.
+/// fence.rs's own tests cover the automatic failover.
 fn fail_over_to_b(t: &Rig) -> crate::serve::proto::FailoverEvent {
     let a = t.ports[0];
     cut(t, 2, true);
     let e = t.rt.block_on(async {
-        eventually_within(FAILOVER_WINDOW * 2, "p3 to fail over to b", async || {
-            map_of(a)
-                .await
-                .partitions
-                .iter()
-                .any(|p| p.id == "p3" && p.node == "b")
+        let args = super::super::super::cli::NodeArgs {
+            own: None,
+            node: format!("http://127.0.0.1:{a}"),
+            token_file: None,
+            ca: None,
+        };
+        eventually_why(FAILOVER_WINDOW * 2, "p3 to be promoted to b", async || {
+            let on_b = |m: &crate::serve::proto::ClusterMap| {
+                m.partitions.iter().any(|p| p.id == "p3" && p.node == "b")
+            };
+            if on_b(&map_of(a).await) {
+                return Ok(());
+            }
+            let promoted = super::super::super::promote::promote(
+                &args,
+                "p3",
+                "b",
+                true,
+                false,
+                Some(Duration::from_secs(10)),
+            )
+            .await;
+            if on_b(&map_of(a).await) {
+                return Ok(());
+            }
+            let why = match promoted {
+                Ok(_) => "the promote returned with p3 not on b".to_owned(),
+                Err(f) => f.message().to_owned(),
+            };
+            Err(format!(
+                "{why}; the writer's failover_blocked: {:?}",
+                status_of(a).await.failover_blocked
+            ))
         })
         .await;
         p3_event(&map_of(a).await).expect("p3's event")
