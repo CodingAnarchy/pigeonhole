@@ -388,7 +388,8 @@ pub(super) async fn remove(args: &NodeArgs, s: &str) -> Result<Ended, Failure> {
         if let Some(file) = drop_settled(&at, s).await? {
             dropped.push(format!("{node}: {file}"));
         }
-        for r in &p.replicas {
+        // D335 PR 3b: a copy leaving P is dropped with the others (cli692's Q1 on #2312).
+        for r in super::map::failover_replicas(&p) {
             let Some(n) = m0.nodes.iter().find(|n| n.id == *r) else {
                 continue;
             };

@@ -45,6 +45,7 @@ pub(crate) mod replay_tag;
 mod restore;
 pub(crate) mod route;
 pub(crate) mod schema;
+mod settle;
 pub(crate) mod spanning;
 pub(crate) mod stamp;
 pub(crate) mod tail_replay;

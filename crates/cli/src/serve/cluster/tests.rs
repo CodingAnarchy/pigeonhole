@@ -155,6 +155,8 @@ fn the_map(version: u64, ports: &[u16; 3]) -> ClusterMap {
             .iter()
             .map(|(id, node)| Partition {
                 replica_ack_policy: 0,
+                replicas_leaving: Vec::new(),
+                replica_acks_failover: None,
                 replica_acks: 0,
                 moves_history: Default::default(),
                 pinned: Default::default(),
@@ -265,6 +267,10 @@ impl HeldPort {
 /// reuse) is served until the node's graceful shutdown reaches it, and `serve` returns
 /// after its grace without ending the tasks it spawned, so in a test, where the runtime
 /// outlives the node, a call on such a connection can still be answered in full.
+///
+/// A connection with a stream open (a replica's `Follow`) isn't ended by the stop at all:
+/// a test that stops such a node runs it on a runtime of its own and shuts that down, as
+/// a process's exit would end it (#2308).
 async fn stopped(port: u16) {
     // The node is taken out of the registry before the port is seen free: once it is, the
     // OS can hand the port to another test's node, and a lookup by port would find that one.
@@ -276,21 +282,14 @@ async fn stopped(port: u16) {
             .expect("a node this module's `serve` or `data_node_served` started");
         served.remove(at).1
     };
-    stopped_listening(port).await;
-    eventually("the node's connections to end", async || {
-        connections.open() == 0
-    })
-    .await;
-}
-
-/// The port half of [`stopped`] alone, for a rig where a connection to the stopped node is
-/// meant to stay open, or can't be ended: say which at the call. A call on a connection a
-/// peer still holds can be answered after this returns (#2278).
-async fn stopped_listening(port: u16) {
     eventually("the node to stop listening", async || {
         tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_err()
+    })
+    .await;
+    eventually("the node's connections to end", async || {
+        connections.open() == 0
     })
     .await;
 }
@@ -1850,7 +1849,7 @@ fn data_node_served(
         // D335: its replica acks from the map, as `run` arms them (PR 2b: the kick, and a
         // fallback this node recorded resumed).
         if let (Some(pp), Ok(map)) = (part.part_opt(), node.get_map()) {
-            node.arm_acks(&pp.acks, &map, p, db.visible_seqno());
+            node.arm_acks(&pp.acks, &map, p, &db);
         }
         parts.push((p.to_owned(), part));
         dbs.push(db);
@@ -3341,6 +3340,23 @@ fn three_nodes_at(
     Vec<u16>,
     Vec<pigeonhole::Pigeonhole>,
 ) {
+    three_nodes_on([rt, rt, rt], inflight, hold, dirs, request_timeout)
+}
+
+/// [`three_nodes_at`] with a's, b's and c's nodes on `rts`: a node on a runtime of its own
+/// can be stopped as a process is, its tasks and connections ending with the runtime.
+fn three_nodes_on(
+    rts: [&tokio::runtime::Runtime; 3],
+    inflight: usize,
+    hold: bool,
+    dirs: &[PathBuf; 3],
+    // The nodes' request timeout, if not the test default's (5 s).
+    request_timeout: Option<Duration>,
+) -> (
+    Vec<tokio::sync::oneshot::Sender<()>>,
+    Vec<u16>,
+    Vec<pigeonhole::Pigeonhole>,
+) {
     let listeners: Vec<std::net::TcpListener> = (0..3)
         .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -3351,11 +3367,12 @@ fn three_nodes_at(
     let map = three_way(&[ports[0], ports[1], ports[2]]);
     let mut stops = Vec::new();
     let mut dbs = Vec::new();
-    for (((l, id), p), dir) in listeners
+    for ((((l, id), p), dir), rt) in listeners
         .into_iter()
         .zip(["a", "b", "c"])
         .zip(["p1", "p2", "p3"])
         .zip(dirs)
+        .zip(rts)
     {
         super::write_map(dir, &super::map::canonical_json(&map)).unwrap();
         // Room for the stalled-stream test's scans: each holds a slot on its entry node and
@@ -4921,6 +4938,8 @@ fn split_nodes(
         partitions: (0..n)
             .map(|i| Partition {
                 replica_ack_policy: 0,
+                replicas_leaving: Vec::new(),
+                replica_acks_failover: None,
                 replica_acks: 0,
                 moves_history: Default::default(),
                 pinned: Default::default(),

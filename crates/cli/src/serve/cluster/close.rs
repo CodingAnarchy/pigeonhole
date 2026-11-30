@@ -432,7 +432,7 @@ impl Node {
             && let Some(p) = map
                 .partitions
                 .iter()
-                .find(|p| p.id == id && p.replicas.iter().any(|r| *r == self.id))
+                .find(|p| p.id == id && super::map::holds_copy(p, &self.id))
         {
             let path = self.dir.join(format!("{id}.phdb"));
             let epoch = tokio::task::spawn_blocking(move || {
