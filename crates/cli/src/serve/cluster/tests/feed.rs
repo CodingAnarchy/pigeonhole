@@ -1690,11 +1690,6 @@ fn a_partitions_open_subscription_ends_when_its_lease_lapses() {
     t.cut(0, false);
 }
 
-/// How long b must go on granting p1 to a after a closed it, for the release to count as
-/// lost: a delivered one drops the grant within a push, and a grant renewed a third of a
-/// lease before the close has two thirds of [`TEST_LEASE`] (1 s) left.
-const LOST_RELEASE_HELD: Duration = Duration::from_millis(200);
-
 #[test]
 fn a_planned_move_with_its_release_lost_resumes_on_the_new_node_once_its_lease_starts() {
     // feed1248's §6 test on D326 PR 2: a's p1 holds a real lease, and its release when the
@@ -1728,50 +1723,21 @@ fn a_planned_move_with_its_release_lost_resumes_on_the_new_node_once_its_lease_s
         let token = seen[at].token.clone().unwrap();
         let mut want: Vec<String> = seen[at + 1..].iter().flat_map(|x| x.rows.clone()).collect();
 
-        // The release is lost for real (#2306): once a has closed p1, b still grants it to
-        // a, and goes on doing so. A release that arrived would drop b's grant at once, and
-        // the move would pass with nothing to wait out.
-        let held = tokio::spawn(async move {
-            use crate::serve::proto::LocalPartitionState as St;
-            let status = async |port: u16| {
-                client(port)
-                    .await
-                    .status(StatusRequest::default())
-                    .await
-                    .unwrap()
-                    .into_inner()
-            };
-            let mut since: Option<tokio::time::Instant> = None;
-            loop {
-                let closed = !status(a)
-                    .await
-                    .partitions
-                    .iter()
-                    .any(|lp| lp.id == "p1" && lp.state() != St::Closed);
-                let granted = status(b)
-                    .await
-                    .grants
-                    .iter()
-                    .any(|g| g.partition == "p1" && g.holder == "a");
-                if closed && granted {
-                    let at = *since.get_or_insert_with(tokio::time::Instant::now);
-                    if at.elapsed() >= LOST_RELEASE_HELD {
-                        return;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
         let r = within(super::super::moving::run(&args, "p1", "c", true, None))
             .await
             .unwrap();
         assert_eq!(r.document["epoch"], 2, "{:?}", r.document);
-        // Seen before the move returned: c serves only once a's grants have run out.
+        // The release was lost for real (#2306): a's close of p1 made one, and the seam kept
+        // it from b and c. Without this the test passes with the release delivered, or with
+        // the seam naming a directory no node runs in.
+        let dropped = super::super::fence::RELEASES_DROPPED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         assert!(
-            held.is_finished(),
-            "b never held a's grant of p1 for {LOST_RELEASE_HELD:?} past a's close of it"
+            dropped.contains(&(t.dirs[0].clone(), "p1".to_owned())),
+            "a's release of p1 was not dropped: {dropped:?}"
         );
-        held.await.unwrap();
         let mut s = subscribe(
             b,
             SubscribeRequest {
