@@ -710,6 +710,15 @@ pub(crate) struct Watched {
     pub ended: bool,
 }
 
+/// Records into [`WATCHED`]'s entry for node dir `dir`, if a test listed it.
+#[cfg(test)]
+fn watched_at(dir: &Path, record: impl FnOnce(&mut Watched)) {
+    let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(w) = watched.iter_mut().find(|w| w.dir == dir) {
+        record(w);
+    }
+}
+
 /// The tests' inspection seam: the served database's path for each bootstrap that swapped
 /// its copy in (a failed attempt isn't one), so a test can tell a follower that resumed from
 /// one that bootstrapped again (D328).
@@ -1178,6 +1187,10 @@ impl Replica {
         let me = Arc::clone(self);
         let run = Arc::new(Mutex::new(Some(run)));
         let on_thread = Arc::clone(&run);
+        // The copy's node's dir, read while the node is alive: the loop's end is recorded
+        // by it, since the shutdown that ends the loop can drop the node first (#2319's CI).
+        #[cfg(test)]
+        let watch_dir = self.node_dir();
         let spawned = std::thread::Builder::new()
             .name("phdb-serve-replica".into())
             .spawn(move || {
@@ -1201,7 +1214,9 @@ impl Replica {
                         rt.block_on(run(Arc::clone(&me)));
                         rt.shutdown_background();
                         #[cfg(test)]
-                        me.watched(|w| w.ended = true);
+                        if let Some(dir) = &watch_dir {
+                            watched_at(dir, |w| w.ended = true);
+                        }
                         let _ = done_tx.send(true);
                     }
                     Err(e) => {
@@ -1873,16 +1888,18 @@ impl Replica {
     /// Records into [`WATCHED`]'s entry for this copy's node, if a test listed it.
     #[cfg(test)]
     fn watched(&self, record: impl FnOnce(&mut Watched)) {
-        let Upstream::Owner { node, .. } = &self.upstream else {
-            return;
-        };
-        let Some(node) = node.upgrade() else {
-            return;
-        };
-        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(w) = watched.iter_mut().find(|w| node.dir() == w.dir) {
-            record(w);
+        if let Some(dir) = self.node_dir() {
+            watched_at(&dir, record);
         }
+    }
+
+    /// The copy's node's dir, while the node is alive (a cluster replica copy only).
+    #[cfg(test)]
+    fn node_dir(&self) -> Option<PathBuf> {
+        let Upstream::Owner { node, .. } = &self.upstream else {
+            return None;
+        };
+        Some(node.upgrade()?.dir().to_owned())
     }
 
     /// Applies `run` (if any) in one call, with its last event's token. A refusal that says
