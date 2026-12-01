@@ -55,6 +55,11 @@ pub(crate) static OLD_MEMORY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static OLD_BULK_LOAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// A fault seam (tests): nodes acting as a build before #2330, by cluster directory: a
+/// range move's source reports no `MoveStatus.source_head_seqno`.
+#[cfg(test)]
+pub(crate) static OLD_MOVE_HEAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// A fault seam (tests): nodes acting as a build before `ClusterMap.indexes` (#1722), by
 /// cluster directory: their `Status` leaves `indexes` out.
 #[cfg(test)]

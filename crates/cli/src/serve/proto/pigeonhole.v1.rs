@@ -7466,6 +7466,12 @@ pub struct MoveStatus {
     /// driver's timeout, never an error.
     #[prost(string, tag = "14")]
     pub follower_waiting: ::prost::alloc::string::String,
+    /// \#2330, on the source: the source partition's visible seqno when its Status answered. The
+    /// driver's CATCHING_UP gate times the target's `source_applied_seqno` against it on the
+    /// driver's own clock, so no node's clock is compared with another's. 0 on the target, and
+    /// from an older build (the driver then doesn't wait, as 1.3.0 to 1.3.2 didn't).
+    #[prost(uint64, tag = "16")]
+    pub source_head_seqno: u64,
 }
 /// D330: one failover of a partition to a replica, or one writer election, as the writer
 /// that made it recorded it in the map.
@@ -7884,8 +7890,13 @@ pub struct LocalPartition {
     /// D331: the range moves naming this partition, as source or target.
     #[prost(message, repeated, tag = "27")]
     pub moves: ::prost::alloc::vec::Vec<MoveStatus>,
-    /// D331: for a move's target, its range follower's lag behind the source, in milliseconds
-    /// (0 when it has none).
+    /// D331: for a move's target, its range followers' lag behind the source, in milliseconds:
+    /// the largest of the moves catching up into it (CATCHING_UP), and 0 when none is. Measured
+    /// by the target's clock against the source's commit timestamps, so a skewed clock skews it:
+    /// for people and /metrics only. The driver's gate uses `MoveStatus.source_head_seqno`. A
+    /// follower that doesn't run here, or isn't reading the source (its catch-up stream hasn't
+    /// had an event yet, or ended), reports UINT64_MAX (unknown), never 0. 1.3.0 to 1.3.2 never
+    /// set it (they report 0).
     #[prost(uint64, tag = "28")]
     pub move_follower_lag_ms: u64,
     /// D332: the partition's load on this node, for the cluster balancer, each an exponential
