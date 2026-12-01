@@ -1660,12 +1660,12 @@ mod tests {
         // Short at once (no replica yet): a fresh fallback at (0, 0).
         acks.admit("p1").unwrap();
         assert_eq!(acks.degraded_from(), Some(Pos::default()));
-        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default())));
+        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
         // The replica attaches and acknowledges its stored token, below what the earlier
         // run may have answered: no clear.
         let a = acks.attach("a");
         a.ack(Pos::commit(9));
-        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default())));
+        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
         // Once it holds the writes up to the visible seqno at open: the clear.
         a.ack(Pos::commit(10));
         assert_eq!(acks.lease_mark(), Some(Mark::Clear));
