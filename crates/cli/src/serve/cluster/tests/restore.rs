@@ -136,7 +136,34 @@ fn a_restore_puts_the_backup_back_at_new_epochs_and_old_tokens_expire() {
         assert!(on_each(&ports, "close").await.iter().all(Result::is_ok));
         let report = restore(&args(a), &restore_args(&out)).await.unwrap();
         assert_eq!(report.document["partitions"], 3, "{:?}", report.document);
-        assert_eq!(report.document["missed"], 0, "{:?}", report.document);
+        // Every node holds the restore's map (#2356). Not "no push missed": a pushed node
+        // answers once it has installed the map, which here opens its restored partition,
+        // and a push that outlasts the rig's 500 ms timeout is reported missed while it
+        // still lands, as on a slow Windows runner.
+        let version = report.document["map_version"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{:?}", report.document));
+        for port in ports.iter().copied() {
+            eventually_why(
+                Duration::from_secs(30),
+                "every node to hold the restore's map",
+                async || {
+                    let at = client(port)
+                        .await
+                        .get_map(GetMapRequest {})
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .into_inner()
+                        .map_version;
+                    if at >= version {
+                        Ok(())
+                    } else {
+                        Err(format!("the node at port {port} is at map version {at}"))
+                    }
+                },
+            )
+            .await;
+        }
 
         for (port, (_, p)) in ports.iter().zip(NODES) {
             eventually(&format!("{p} to serve again"), async || {
