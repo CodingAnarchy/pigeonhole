@@ -5297,6 +5297,20 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
 
 **Design:** the note on #2149 (rev 2, with simp724's and feed1248's reviews, mapped point by point in its §16).
 
+<a id="d338"></a>
+## D338 — A replica's inert prepares, and their conversion at promote (feed1248; coordinator, 2026-11-30; reviewed by simp724, perf2 and cli692; engine, pigeonhole, #2149, ICR 0149) · D315, D329, D335
+
+**Problem.** D335 PR 4 covers spanning transactions on covered partitions: a branch's external PREPARE must be on its replicas, so a failover's promoted copy can still decide it. A replica has no in-doubt state of its own, and a real prepare with holds on every replica would add engine state to every apply for no read benefit (D335 §9's option (a), rejected).
+
+**Decided:**
+- **The feed** (opt-in, a replica's follower only): an external share is delivered as a `Prepared` once every participant's ExternalPrepare record is read, and an abort as an `Aborted` at its own seqno, in stream order. On a resume, only shares prepared before the token and decided after it come out again, judged by the WAL alone (simp724).
+- **The replica** keeps each as a `prepared/<xid>` row in its existing state table (REPLICA_TABLE), written with its run and token, deleted in the same commit as the share's decided apply or its `Aborted`. No new table id, format or compat bit, or WAL type.
+- **The promote** writes a `promoting` row first (applies and decides refused from it), then converts each row into a real ExternalPrepare through the ordinary prepare path (a logged batch, validated after the mark: perf2), then deletes the rows, then drops the table.
+- **A crash at any step** reopens to a fully promoted file: a writable open that finds `promoting` finishes the promote before it returns, redoing by xid (a row whose xid is in doubt is deleted, one that isn't is prepared again).
+- **An older build** on a file left mid-promote isn't supported (adopted features); FORMAT.md and the guide say what it does.
+
+**Rejected.** One shard op per share for the conversion (perf2): a share spans its participant shards, and only every participant's record makes it in doubt at open, so per-shard atomicity isn't atomic for the xid. A compat bit for a mid-promote file (the owner was told it was considered).
+
 <a id="d337"></a>
 ## D337 — Recovery's end of log: a later segment nothing chains to is corruption (audit120; coordinator, 2026-11-28; wal, #2283, #2279)
 
