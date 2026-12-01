@@ -781,10 +781,12 @@ fn serve_shared(s: Serving<'_>, stderr: &mut dyn std::io::Write) -> Result<ExitS
                     args.cluster_replication_threads
                 );
                 let (tls, app) = (tls.clone(), http::router(Arc::clone(&shared)));
+                // Its own count of connections (simp724's S1 on #2352).
                 let bounds = listener::Bounds {
                     connections: Arc::clone(&shared.router.service.connections),
                     first_byte: shared.limits.request_timeout,
-                };
+                }
+                .for_replication();
                 let grace = Duration::from_millis(args.shutdown_grace_ms);
                 let send_buffer = args
                     .http2_send_buffer

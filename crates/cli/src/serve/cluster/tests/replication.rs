@@ -186,3 +186,73 @@ fn an_old_style_follower_follows_through_the_owners_address() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|d| *d != a_dir);
 }
+
+/// simp724's S1 on #2352: the replication listener counts its connections apart from
+/// `--listen`'s. With c's `--listen` at its cap (idle clients), a's follower, restarted, still
+/// follows through c's replication listener.
+#[test]
+fn a_follower_follows_through_the_replication_listener_while_clients_fill_the_main_cap() {
+    let client = node_runtime();
+    let mut repl = 0;
+    let mut nodes = Restartable::start_then(|dirs| repl = replication_on(&dirs[2]));
+    let repl = format!("127.0.0.1:{repl}");
+    let (ports, a_dir) = (nodes.ports.clone(), nodes.dirs[0].clone());
+    follow_p3(&client, &ports);
+    // A channel to c opened before the flood, to write through.
+    let writes = client.block_on(async {
+        name_replication(ports[0], "c", &repl).await.unwrap();
+        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", ports[2]))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap()
+    });
+    // c's --listen at its cap (the harness's 64): idle clients hold every place, and more
+    // wait refused.
+    let flood: Vec<tonic::transport::Channel> = client.block_on(async {
+        let mut dials = tokio::task::JoinSet::new();
+        for _ in 0..96 {
+            let url = format!("http://127.0.0.1:{}", ports[2]);
+            dials.spawn(async move {
+                tonic::transport::Endpoint::from_shared(url)
+                    .unwrap()
+                    .connect()
+                    .await
+                    .ok()
+            });
+        }
+        dials.join_all().await.into_iter().flatten().collect()
+    });
+    nodes.restart(0, &client);
+    client.block_on(async {
+        let mut w = put_row("k2", "v");
+        w.row.as_mut().unwrap().table = "r".into();
+        let written = crate::serve::proto::data_client::DataClient::new(writes)
+            .mutate(crate::serve::proto::MutateRequest {
+                replication: 0,
+                writes: Some(w),
+                durability: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .commit
+            .map_or(0, |c| c.seqno);
+        eventually_why(FOLLOW, "a's copy to follow c through its listener", async || {
+            let lp = copy_of(ports[0], "p3").await;
+            let last = last_dial(&a_dir);
+            if lp.as_ref().is_some_and(|lp| {
+                lp.replica_state() == ReplicaState::Following && lp.replica_applied_seqno >= written
+            }) && last.as_deref() == Some(repl.as_str())
+            {
+                return Ok(());
+            }
+            Err(format!(
+                "past {written}, last dialed {last:?}: {}",
+                copy_why(lp.as_ref())
+            ))
+        })
+        .await;
+    });
+    drop(flood);
+}

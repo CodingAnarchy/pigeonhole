@@ -243,8 +243,8 @@ The owner's bar ruling: replication's connections run on a runtime of their own,
 
 ### Semantics
 
-- **The listener** serves the same router as `--listen`, with the same TLS, tokens and connection bounds, on a multi-thread runtime placed as the network threads are. It stops at the same signal.
-- **Followers:** a replica copy's follower dials the owner's `replication_address` when the map names one. When that dial fails, it dials `address` and logs the fallback once per listener missed.
+- **The listener** serves the same router as `--listen`, with the same TLS, tokens and first-byte limit, on a multi-thread runtime placed as the network threads are. A copy's bootstrap download (`Admin.BackupDownload`) comes through it too. It counts its connections apart, an eighth of `--max-connections` (at least 16), so a client flood at `--listen`'s cap can't keep followers out. It stops at the same signal.
+- **Followers:** a replica copy's follower dials the owner's `replication_address` when the map names one. When that dial fails, or the dial's follow (or download) never served, the listener is put aside for 30 s: the follower dials `address` meanwhile, then tries the listener again. The fall back is logged once, and its end once.
 - **`--listen` keeps serving replication:** an older follower ignores the field. No map feature gates the field.
 - **The writer:** a non-forced map that sets or changes a node's `replication_address` is refused (`FailedPrecondition`) unless that node's `Status` reports exactly that address. An older build reports none, so only a node running the flag gets one. Clearing the field needs no check. A forced map isn't checked, and followers fall back as above.
 - **`map::validate`:** without TLS, `replication_address` must be loopback, as `address` must.

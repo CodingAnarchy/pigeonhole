@@ -1938,6 +1938,7 @@ fn data_node_served(
         .cluster
         .as_ref()
         .map(|c| Arc::clone(&c.range_follows));
+    let connections = crate::serve::listener::Connections::new(64);
     // D335: the node's replication listener, if it starts with one, served until the main
     // one's stop, as `run` serves it (here on the same runtime).
     let replication = {
@@ -1951,6 +1952,12 @@ fn data_node_served(
     let (stop_replication, mut replication_stopped) = tokio::sync::watch::channel(false);
     if let Some(l) = replication {
         let app = crate::serve::http::router(Arc::clone(&shared));
+        // Its own count, as `run` bounds it.
+        let bounds = crate::serve::listener::Bounds {
+            connections: Arc::clone(&connections),
+            first_byte: Duration::from_secs(5),
+        }
+        .for_replication();
         rt.spawn(async move {
             l.set_nonblocking(true).unwrap();
             let l = tokio::net::TcpListener::from_std(l).unwrap();
@@ -1963,16 +1970,12 @@ fn data_node_served(
                 },
                 Duration::from_millis(100),
                 None,
-                crate::serve::listener::Bounds {
-                    connections: crate::serve::listener::Connections::new(64),
-                    first_byte: Duration::from_secs(5),
-                },
+                bounds,
             )
             .await;
         });
     }
     let app = crate::serve::http::router(shared);
-    let connections = crate::serve::listener::Connections::new(64);
     SERVED.lock().unwrap().push((
         listener.local_addr().unwrap().port(),
         Arc::clone(&connections),
