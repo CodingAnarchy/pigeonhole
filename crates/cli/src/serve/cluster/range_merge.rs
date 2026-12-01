@@ -50,12 +50,15 @@ const UNLISTED: &str = "the map has no such partition";
 
 /// `phdb cluster merge S --into T`: [`run_as`] with the CLI's records (`range-<ms>`).
 /// `fit: false` skips the plan's fit check (`--skip-fit-check`).
+/// With `allow_uncovered` (`--allow-uncovered`, D335 PR 3c), into a partition that covers
+/// S's writes on fewer replicas too.
 pub(super) async fn run(
     args: &NodeArgs,
     from: &str,
     into: &str,
     timeout: Option<Duration>,
     fit: bool,
+    allow_uncovered: bool,
 ) -> Result<Report, Failure> {
     run_as(
         args,
@@ -65,6 +68,7 @@ pub(super) async fn run(
         fit,
         &Start {
             prefix: "range",
+            allow_uncovered,
             ..Start::default()
         },
     )
@@ -102,6 +106,17 @@ pub(super) async fn run_as(
             break Ended::Removed { dropped, left };
         }
         check(&m, from, into)?;
+        // D335 PR 3c (§8b): not into a partition that covers S's writes on fewer replicas,
+        // unless forced (never the balancer's).
+        let part = |id: &str| m.partitions.iter().find(|p| p.id == id);
+        if !start.allow_uncovered
+            && let (Some(s), Some(t)) = (part(from), part(into))
+            && let Some(why) = map::less_covered(s, t)
+        {
+            return Err(Failure::usage(&format!(
+                "{why}. Merge it with --allow-uncovered to go ahead anyway"
+            )));
+        }
         if let Some(r) = m
             .moves
             .iter()
@@ -115,7 +130,7 @@ pub(super) async fn run_as(
             if map::phase(r) == MovePhase::Aborting {
                 range_move::abort(args, &r.id, timeout).await?;
             } else {
-                range_move::resume(args, &r.id, timeout).await?;
+                range_move::resume_with(args, &r.id, timeout, start.allow_uncovered).await?;
                 moved += 1;
             }
             continue;

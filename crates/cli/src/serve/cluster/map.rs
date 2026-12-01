@@ -1942,6 +1942,62 @@ pub(crate) fn failover_acks(p: &super::proto::Partition) -> u32 {
     p.replica_acks_failover.unwrap_or(p.replica_acks)
 }
 
+/// D335 PR 3c: the `replica_acks` that `p` guarantees: the lower of the map's and a settling
+/// raise's old one, so a partition mid-way through a raise counts at its old k.
+pub(crate) fn cover(p: &super::proto::Partition) -> u32 {
+    p.replica_acks.min(failover_acks(p))
+}
+
+/// D335 PR 3c: how `p` covers what it acknowledges, as a range move's target compares it:
+/// its [`cover`], and whether it refuses writes below that many healthy replicas rather than
+/// fall back to `ASYNC`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Cover {
+    pub(crate) k: u32,
+    pub(crate) refuses: bool,
+}
+
+impl Cover {
+    pub(crate) fn of(p: &super::proto::Partition) -> Self {
+        Self {
+            k: cover(p),
+            refuses: p.replica_ack_policy() != super::proto::ReplicaAckPolicy::Async,
+        }
+    }
+
+    /// Whether a range moved from a partition covering as `self` into one covering as `t`
+    /// would lose its guarantee (§8b): `t` covers fewer replicas, or as many under `ASYNC`
+    /// where `self` refuses. Never when `self` covers nothing.
+    pub(crate) fn lost_into(self, t: Self) -> bool {
+        self.k > 0 && (t.k < self.k || (t.k == self.k && self.refuses && !t.refuses))
+    }
+}
+
+/// D335 PR 3c: why a range moved from `s` into `t` would lose its guarantee (§8b), if it
+/// would ([`Cover::lost_into`]).
+pub(crate) fn less_covered(
+    s: &super::proto::Partition,
+    t: &super::proto::Partition,
+) -> Option<String> {
+    let (cs, ct) = (Cover::of(s), Cover::of(t));
+    if !cs.lost_into(ct) {
+        return None;
+    }
+    Some(if ct.k < cs.k {
+        format!(
+            "partition {:?} covers its writes on {} replica(s) (replica_acks), fewer than \
+             {:?}'s {}: the moved range's acknowledged writes would lose that cover",
+            t.id, ct.k, s.id, cs.k
+        )
+    } else {
+        format!(
+            "partition {:?} falls back to ASYNC below {} healthy replicas, where {:?} refuses \
+             writes: the moved range's writes could be acknowledged uncovered",
+            t.id, ct.k, s.id
+        )
+    })
+}
+
 /// D335 PR 3b: whether `p` is mid-way through a two-step change, waiting for its owner to
 /// settle before the writer finishes it.
 pub(crate) fn settling(p: &super::proto::Partition) -> bool {
@@ -2059,6 +2115,50 @@ pub(crate) fn force_first_step(current: &ClusterMap, next: &mut ClusterMap) -> V
 mod tests {
     use super::*;
     use crate::serve::proto::{Node, Partition, TablePlacement};
+
+    #[test]
+    fn a_range_loses_its_cover_into_fewer_replicas_or_async_at_the_same_k() {
+        // D335 PR 3c (§8b).
+        use crate::serve::proto::ReplicaAckPolicy as Policy;
+        let p = |id: &str, k: u32, failover: Option<u32>, policy: Policy| Partition {
+            id: id.into(),
+            replica_acks: k,
+            replica_acks_failover: failover,
+            replica_ack_policy: policy as i32,
+            ..Partition::default()
+        };
+        let s = p("s", 2, None, Policy::Refuse);
+        assert!(less_covered(&s, &p("t", 2, None, Policy::Unspecified)).is_none());
+        assert!(less_covered(&s, &p("t", 3, None, Policy::Async)).is_none());
+        assert!(less_covered(&s, &p("t", 1, None, Policy::Refuse)).is_some());
+        assert!(less_covered(&s, &p("t", 2, None, Policy::Async)).is_some());
+        // A T mid-way through a raise to 2 counts at its old 1.
+        assert!(less_covered(&s, &p("t", 2, Some(1), Policy::Refuse)).is_some());
+        // An S mid-way through a raise counts at its old k too.
+        assert!(
+            less_covered(
+                &p("s", 2, Some(1), Policy::Refuse),
+                &p("t", 1, None, Policy::Refuse)
+            )
+            .is_none()
+        );
+        // An ASYNC S loses nothing into an ASYNC T at its k.
+        assert!(
+            less_covered(
+                &p("s", 1, None, Policy::Async),
+                &p("t", 1, None, Policy::Async)
+            )
+            .is_none()
+        );
+        // An S covering nothing loses nothing.
+        assert!(
+            less_covered(
+                &p("s", 0, None, Policy::Refuse),
+                &p("t", 0, None, Policy::Async)
+            )
+            .is_none()
+        );
+    }
 
     fn text(s: &str) -> SplitKey {
         SplitKey {

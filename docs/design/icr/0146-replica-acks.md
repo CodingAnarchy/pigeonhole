@@ -226,3 +226,51 @@ The network API (`pigeonhole.v1`), additive, all in `cluster.proto`:
   - `cluster/spanning.rs` and `service/spanning.rs`, the prepare's opt-down and the owner's refusal;
   - `cluster/map.rs` and `features.rs`.
 - No crate outside `pigeonhole-cli` changes.
+
+## PR 3c: range moves, splits and merges
+
+Design note §8b (simp724's M5). The coordinator's rulings of 2026-11-30 decide the details. Numbers come from the coordinator.
+
+### Change
+
+- **`MoveStatus.acks_target = 15`** (`Position`, on the target). This is the position its acked frontier (`LocalPartition.acked_position`) must reach before the move goes on, where the target has replica acks:
+  - at CATCHING_UP, its feed head now;
+  - at HANDING_OVER, once it has applied the source through `final_seqno`, its feed head at that moment, taken once and kept;
+  - absent otherwise, and from an older build.
+- **`--allow-uncovered`** on `phdb cluster move-range` and `merge`.
+- **`phdb cluster split --replica-nodes`.**
+- No library or engine change, and no new feature string.
+
+### Semantics
+
+- **A move into a T with replica acks** (`replica_acks >= 1`, the map's value, so a T mid-way through a raise waits too) waits twice:
+  - **Before the fence:** once the catch-up is within the gate (#2330), the driver records T's `acks_target` and waits, unfenced, under `--timeout`, until T's acked frontier reaches it. A split's new partition starts with empty copies, so they catch up here rather than inside the fenced window.
+  - **Before the hand-over:** T has applied through `final_seqno`, and its acked frontier has reached the `acks_target` it took then.
+  - The second wait is a wait, not a stall, and #2160's 60 s HANDING_OVER bound and the writer's orphan abort cover it.
+  - An older T reports no target, which reads as not reached, so the move waits and aborts at the bound rather than handing over.
+- **The writer's check:** a map that moves a record from HANDING_OVER to HANDED_OVER into such a T is refused (`FailedPrecondition`) unless T's owner reports, in its `Status`, `acked_position >= acks_target` for that move. This holds whichever driver sets the map, an older `phdb` included. It costs one `Status` call on that one change.
+- **Less covered** (`map::Cover`):
+  - A partition's cover is `min(replica_acks, replica_acks_failover)`, so a partition mid-way through a raise counts at its old k.
+  - A range loses its cover moving from S into T when T's cover is lower, or equal under `ASYNC` while S refuses. An S covering nothing loses nothing.
+  - The driver refuses such a move or merge unless `--allow-uncovered`: at the start (no record is written), and again before the fence, since T's k may have dropped mid-move (the record is then aborted).
+  - The flag lives only in the driver, never in the map. A `--resume` of a forced move passes it again.
+  - The balancer never merges into a less-covered partition and never forces. Its node moves keep a partition's own replicas and k, and its splits copy them.
+- **A split of P with replica acks:**
+  - The change recording the split creates `<P>-<v>` with P's `replicas` (never one in `replicas_leaving`) less the new partition's node, P's `replica_acks` and P's policy. No `replica_acks_failover` is needed, since it's empty.
+  - Too few nodes left for k is refused, naming `--replica-nodes`. That option overrides the nodes: they must be map nodes, not the new partition's node, at least k of them, and each listed once.
+  - Each replica node must answer `Status` before the split starts.
+  - A P without replica acks gets no replicas unless they're named, as before.
+  - An aborted split moves the new partition's replica copies aside on their nodes after its own file (simp724). A replica node that's down moves its copy aside at its next open.
+- **Byte budgets: deferred.** §8b said a split refuses when P's replica nodes "can't take a copy (their budgets)". No node reports a byte, disk or copy budget today, so 3c checks only that each replica node answers. A budget would be new design, deferred by the coordinator (2026-11-30). The guide says so.
+
+### Callers
+
+- `pigeonhole-cli` (`serve`):
+  - `cluster/range_move.rs`: the driver's waits, `AckWait`, `less_covered_in`, `split_cover`, the abort's replica drops and the writer's `check_hand_over_acks`;
+  - `cluster/range_merge.rs`;
+  - `cluster/status.rs` and `range_follow.rs`: the target's `acks_target`;
+  - `cluster/install.rs`;
+  - `cluster/map.rs`: `cover`, `Cover` and `less_covered`;
+  - `cluster/balance.rs` and `balancing.rs`;
+  - `cluster/cli.rs` and `moving.rs`.
+- No crate outside `pigeonhole-cli` changes.

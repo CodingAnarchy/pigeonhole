@@ -159,6 +159,8 @@ pub(crate) struct PartView {
     pub(crate) ranges: Vec<KeySpan>,
     /// The tables' pinned ranges that overlap its own (`TablePlacement.pinned_ranges`).
     pub(crate) pinned_ranges: Vec<KeySpan>,
+    /// D335 PR 3c: how it covers its writes: never merged into one that covers fewer.
+    pub(crate) cover: super::map::Cover,
     /// #2340 (D335 PR 2b): its owner reports it in its `ASYNC` fallback: no move, split or
     /// merge names it until it's clear (one would only wait), and the pass says so.
     pub(crate) degraded: bool,
@@ -895,6 +897,9 @@ pub(crate) fn decide(
                 && !counters.resting(&q.id, now)
                 && ((p.bytes + q.bytes) as f64) < b.partition_max_bytes as f64 / 2.0
                 && p.load + q.load < b.partition_max_load / 2.0
+                // D335 PR 3c (§8b): never into a partition covering its writes on fewer
+                // replicas; the balancer never forces it.
+                && !p.cover.lost_into(q.cover)
         };
         let target = p
             .neighbours
@@ -1356,6 +1361,44 @@ mod tests {
             !matches!(&d, Decision::Act(Action::Merge { .. }, _)),
             "{d:?}"
         );
+    }
+
+    #[test]
+    fn a_small_partition_never_merges_into_a_neighbour_covering_its_writes_on_fewer_replicas() {
+        // D335 PR 3c (§8b): p1 (k 1, REFUSE) and its neighbour p2, small and cold.
+        use super::super::map::Cover;
+        let nodes = [node("a"), node("b")];
+        let merges = |into: Cover| {
+            let mut p1 = part("p1", "a", 0.001, 1 << 20);
+            p1.cover = Cover {
+                k: 1,
+                refuses: true,
+            };
+            p1.neighbours = vec!["p2".into()];
+            let mut p2 = part("p2", "a", 0.01, 1 << 20);
+            p2.cover = into;
+            p2.neighbours = vec!["p1".into()];
+            let parts = [p1, p2, part("p3", "b", 0.3, 8 << 30)];
+            let (mut c, mut t) = (Counters::default(), 0);
+            let d = run(&nodes, &parts, &Bounds::default(), &mut c, &mut t, 10);
+            matches!(&d, Decision::Act(Action::Merge { from, into }, _) if from == "p1" && into == "p2")
+        };
+        assert!(!merges(Cover::default()), "k 0");
+        assert!(
+            !merges(Cover {
+                k: 1,
+                refuses: false
+            }),
+            "k 1 under ASYNC"
+        );
+        assert!(merges(Cover {
+            k: 1,
+            refuses: true
+        }));
+        assert!(merges(Cover {
+            k: 2,
+            refuses: false
+        }));
     }
 
     fn spread() -> Vec<PartView> {
