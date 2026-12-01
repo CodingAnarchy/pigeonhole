@@ -243,6 +243,11 @@ struct Inner {
     uncovered: BTreeMap<Pos, Instant>,
     /// The partition closed here: no write waits any more.
     closed: bool,
+    /// The partition's visible seqno when it opened here ([`ReplicaAcks::opened_at`]): an
+    /// earlier run of this owner may have answered any write up to it uncovered, and a
+    /// grantor's record of that fallback may not reach this owner before it enters a new
+    /// one, so every fallback it enters takes them as possibly uncovered (#2334).
+    opened: Option<Pos>,
     /// The fallback (PR 2b), while in it.
     degraded: Option<Degraded>,
     /// Times the fallback began: `/metrics`' `_degraded_total`.
@@ -641,6 +646,18 @@ impl ReplicaAcks {
         }
     }
 
+    /// The partition opened here with `visible` its visible seqno (once per open; later
+    /// calls change nothing). Every fallback it enters from now takes the writes up to it as
+    /// possibly answered uncovered, so it ends only once the replicas hold them: an earlier
+    /// run of this owner may have answered them uncovered without its own record saying so
+    /// (#2334).
+    pub(crate) fn opened_at(&self, visible: u64) {
+        let mut inner = self.lock();
+        if inner.opened.is_none() && visible > 0 {
+            inner.opened = Some(Pos::commit(visible));
+        }
+    }
+
     /// The partition reopened here while its own grantor record says FLAGGED from `from`
     /// (simp724's P1): the fallback resumes, with every position up to `visible` (its
     /// visible seqno at open) taken as possibly answered uncovered, so it ends only once
@@ -864,7 +881,7 @@ impl Inner {
                 self.degraded = Some(Degraded {
                     from,
                     recorded: None,
-                    last_uncovered: None,
+                    last_uncovered: self.opened,
                     clearing: false,
                     clears: 0,
                 });
@@ -1627,6 +1644,39 @@ mod tests {
         let mut out = Rendered::default();
         acks.render("p1", &mut out);
         assert_eq!(out.degraded_total, "{partition=\"p1\"} 1\n", "one entry");
+    }
+
+    /// #2334 (audit120): an owner reopened without its own record of an earlier fallback
+    /// that enters a new one before any round tells it of the old: every write up to its
+    /// visible seqno at open may have been answered uncovered, so the new fallback ends
+    /// only once the replicas hold them, whatever the new start. One that opened with
+    /// nothing written ends as soon as a replica is healthy.
+    #[tokio::test]
+    async fn a_fallback_entered_after_a_reopen_covers_what_came_before_it() {
+        let acks = fallback(1);
+        acks.opened_at(10);
+        // Later calls in the same open change nothing.
+        acks.opened_at(20);
+        // Short at once (no replica yet): a fresh fallback at (0, 0).
+        acks.admit("p1").unwrap();
+        assert_eq!(acks.degraded_from(), Some(Pos::default()));
+        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
+        // The replica attaches and acknowledges its stored token, below what the earlier
+        // run may have answered: no clear.
+        let a = acks.attach("a");
+        a.ack(Pos::commit(9));
+        assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
+        // Once it holds the writes up to the visible seqno at open: the clear.
+        a.ack(Pos::commit(10));
+        assert_eq!(acks.lease_mark(), Some(Mark::Clear));
+
+        // Opened with nothing written: nothing earlier to cover.
+        let fresh = fallback(1);
+        fresh.opened_at(0);
+        fresh.admit("p1").unwrap();
+        let a = fresh.attach("a");
+        a.ack(Pos::commit(1));
+        assert_eq!(fresh.lease_mark(), Some(Mark::Clear));
     }
 
     /// A grantor's earlier start lowers the owner's (it lost its own); a reopen resumes
