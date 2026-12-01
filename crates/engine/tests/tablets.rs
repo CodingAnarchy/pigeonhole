@@ -8545,3 +8545,38 @@ fn a_one_shard_database_keeps_every_tablet_on_shard_0_for_its_open() {
     );
     db.close();
 }
+
+/// D339 (feed1248 on #2361): on a one-shard database under skewed writes, cold adjacent
+/// tablets still merge, and nothing moves. (Its own regression check: it doesn't separate
+/// `choose` skipping the cross-shard steps from `decide` dropping their changes, since a
+/// dropped skew move only delays a merge until each other shard is claimed, a pass each.)
+#[test]
+fn a_one_shard_database_still_merges_cold_tablets_under_skew() {
+    let shards = 4;
+    let n = 8;
+    let mut db = open(shards, |o| {
+        o.balance_interval_nanos = u64::MAX; // only the explicit balancer passes below
+        o.balance_min_writes = 10;
+        o.balance_cold_passes = Some(5);
+        o.tablets_on_one_shard = true;
+    });
+    tablets_on(&mut db, n, |_| 0);
+    assert_eq!(tablets_per_shard(&db, shards), vec![n, 0, 0, 0]);
+    let before = tablet_changes(&db.engine);
+    let mut written = 0;
+    let mut passes = 0;
+    // Tablets 0 to 5 written (shard 0 carries all the load: skewed), 6 and 7 cold.
+    while tablet_changes(&db.engine).1 == before.1 && passes < 200 {
+        write_and_balance(&mut db, n, |t| if t < 6 { 20 } else { 0 }, &mut written);
+        passes += 1;
+    }
+    let after = tablet_changes(&db.engine);
+    assert!(
+        after.1 > before.1,
+        "no merge in {passes} skewed passes: (splits, merges, moves) {before:?} -> {after:?}"
+    );
+    assert_eq!(after.2, before.2, "a tablet moved");
+    assert_eq!(tablets_per_shard(&db, shards)[1..], [0, 0, 0]);
+    assert_eq!(db.scan_rows().len() as u64, written);
+    db.close();
+}

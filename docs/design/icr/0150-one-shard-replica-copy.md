@@ -24,13 +24,13 @@ No format, WAL or feed change. The option is process-local: the file records not
 
 - **At open,** every tablet goes to shard 0 (`Catalog::place` with every tablet preferring shard 0, whatever its slots). An in-doubt external share's pinned tablet still goes to its pinned shard first. D140's chunk sizing counts the slots as placed.
 - **For the open:**
-  - the balancer's chosen change is dropped when it hands a tablet to another shard (a move, or a split with an owner elsewhere); size splits onto the shard itself and merges still run;
+  - the balancer tries none of the steps that hand a tablet to another shard (packing, skew, consolidation), so size splits onto the shard itself and merges run as on any shard, and nothing is claimed for a change it won't make. A change handing a tablet elsewhere is dropped as a backstop;
   - a table created during the open gets its tablet on shard 0 (the manifest applies a new `PutTablet` as for one shard).
 - **An open without it** places the tablets as D139 does, over every shard.
 - **Explicit tablet requests** (test hooks) aren't filtered.
 
 ## Callers
 
-- `phdb serve` (`cluster/start.rs`, `open_partitions`): every cluster replica copy it opens, at start and while serving. A bootstrap's swap keeps it (`replace_with` reopens with the handle's options).
-- Engine: `engine.rs` (the open), `catalog.rs` (`place`), `shard/tablets.rs` (`decide`), `manifest.rs` (`new_tablet_shards`).
+- `phdb serve` (`cluster/start.rs`, `open_partitions`): every cluster replica copy it opens, at start and while serving. A bootstrap's swap and an automatic recovery's reopen keep it (both reopen with the handle's options, `reopen_options`).
+- Engine: `engine.rs` (the open), `catalog.rs` (`place`), `shard/tablets.rs` (`choose`, `decide`), `manifest.rs` (`new_tablet_shards`).
 - No other crate changes.

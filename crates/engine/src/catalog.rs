@@ -792,7 +792,7 @@ impl Catalog {
     /// persisted, D130). In tablet id order, a tablet goes to shard `tablet % shards` when
     /// that fits, else to the shard holding the fewest slots. A tablet in `pins` (an
     /// in-doubt external share's, D329) goes to its pinned shard first, whatever its slots.
-    /// With `one_shard` (D339), every other tablet goes to shard 0, whatever its slots.
+    /// With `one_shard` (D339), every unpinned tablet goes to shard 0, whatever its slots.
     /// Returns the most slots any shard ends up holding, above `max_slots` only when the
     /// tablets fit no other way (or `one_shard` puts them all on one).
     pub(crate) fn place(

@@ -2893,6 +2893,7 @@ impl ShardState {
         let chosen = self.choose(now, mem_per, &mut cleanups);
         // D339: while every tablet stays on one shard, no change that hands one to another:
         // no move, and no split onto another shard (a size split onto this one still runs).
+        // `choose` tries no such step there; this is the backstop.
         let chosen =
             chosen.filter(|k| !self.shared.balance.one_shard || k.targets(self.id).is_empty());
         (chosen, cleanups)
@@ -2961,7 +2962,12 @@ impl ShardState {
         // means handing load to the active shards, and claims would hold its moves to one
         // per target per dwell.
         let active = self.active_shards();
-        if usize::from(self.id.0) >= active && !dwelling {
+        // D339: on a one-shard database, none of the steps that hand a tablet to another
+        // shard (packing, skew, consolidation) is tried, so a size split or a merge isn't
+        // starved by changes `decide` would drop, and nothing is claimed for them (feed1248
+        // on #2361).
+        let spreads = !cfg.one_shard;
+        if spreads && usize::from(self.id.0) >= active && !dwelling {
             let stale = cfg.interval_nanos.saturating_mul(3).max(1);
             let mut targets: Vec<(u64, usize)> = self.shared.loads[..active]
                 .iter()
@@ -3020,7 +3026,7 @@ impl ShardState {
                     self.published_loads(now),
                 )
             };
-            let Some(writes) = loads.filter(|_| ready && !dwelling) else {
+            let Some(writes) = loads.filter(|_| spreads && ready && !dwelling) else {
                 continue;
             };
             let settled: Vec<TabletEntry> = owned
@@ -3107,6 +3113,9 @@ impl ShardState {
                     }
                 }
             }
+        }
+        if !spreads {
+            return None;
         }
         // 4. Consolidate (#103): a cold tablet whose left neighbour lives on another shard
         //    moves there when the two are small together, so that shard can merge them.
