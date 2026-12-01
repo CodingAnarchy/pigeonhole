@@ -1727,6 +1727,17 @@ fn a_planned_move_with_its_release_lost_resumes_on_the_new_node_once_its_lease_s
             .await
             .unwrap();
         assert_eq!(r.document["epoch"], 2, "{:?}", r.document);
+        // The release was lost for real (#2306): a's close of p1 made one, and the seam kept
+        // it from b and c. Without this the test passes with the release delivered, or with
+        // the seam naming a directory no node runs in.
+        let dropped = super::super::fence::RELEASES_DROPPED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            dropped.contains(&(t.dirs[0].clone(), "p1".to_owned())),
+            "a's release of p1 was not dropped: {dropped:?}"
+        );
         let mut s = subscribe(
             b,
             SubscribeRequest {
