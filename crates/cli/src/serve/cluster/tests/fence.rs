@@ -3437,6 +3437,8 @@ fn an_orphaned_stamped_copy_bootstraps_again_once_added_back() {
 ///
 /// The second answer leaves the change's outcome unknown, so `done` is asked after each:
 /// when the change landed after all there is nothing to run again, and no report (`None`).
+/// One match covers both: the second answer ("ran out before the push") carries the first's
+/// text, "holds no writer lease", as its cause.
 async fn once_the_writer_is_leased(
     what: &str,
     run: impl AsyncFn() -> Result<crate::output::Report, crate::exit::Failure>,
