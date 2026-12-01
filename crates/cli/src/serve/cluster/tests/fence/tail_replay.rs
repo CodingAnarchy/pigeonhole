@@ -1816,3 +1816,93 @@ fn drop_partition_on_the_old_owner_waits_for_its_tail_to_settle() {
 fn c_file_kept(dir: &std::path::Path) -> bool {
     dir.join("p3.phdb").exists()
 }
+
+/// #2339: a planned promote with the old owner reachable, after commits the copy never
+/// heard of. b's stream from c ends (the fault seam) once b has applied all it heard, so
+/// c's next commit is durable there and b's last-heard durable seqno equals what it applied.
+/// c is then fenced by the operator, and closed too where `close`. The copy can't settle (it
+/// hears nothing after the fence), or the owner is closed, so the promote's count is only a
+/// lower bound: it reports 0 lost, and the tail stays PENDING (it was NONE), so a replay
+/// recovers the commit.
+fn a_lower_bound_promote_keeps_the_tail(close: bool) {
+    let t = tail_rig(&["t0"]);
+    let [a, _, c] = t.ports;
+    let b_dir = t.dirs[1].clone();
+    crate::serve::replica::HOLD_APPLIES
+        .lock()
+        .unwrap()
+        .retain(|d| *d != b_dir);
+    crate::serve::replica::END_STREAM
+        .lock()
+        .unwrap()
+        .push(b_dir.clone());
+    let req = || crate::serve::proto::PartitionRequest {
+        partition: "p3".into(),
+        ..Default::default()
+    };
+    let r = t.rt.block_on(async {
+        // The seam ends b's stream at its next 20 ms look: past that, b hears nothing more.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        put_in(a, "t0", "k1", "v1").await;
+        client(c).await.fence(req()).await.unwrap();
+        if close {
+            client(c).await.close(req()).await.unwrap();
+        }
+        let args = super::super::super::cli::NodeArgs {
+            own: None,
+            node: format!("http://127.0.0.1:{a}"),
+            token_file: None,
+            ca: None,
+        };
+        super::super::super::promote::promote(
+            &args,
+            "p3",
+            "b",
+            false,
+            false,
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap()
+    });
+    crate::serve::replica::END_STREAM
+        .lock()
+        .unwrap()
+        .retain(|d| *d != b_dir);
+    let doc = &r.document;
+    assert!(
+        doc["lost_commits_counted"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("a lower bound")),
+        "{doc:?}"
+    );
+    // The case #2339 names: by the copy's count, nothing is past it.
+    assert_eq!(doc["lost_commits"], 0, "{doc:?}");
+    t.rt.block_on(async {
+        let e = p3_event(&map_of(a).await).expect("p3's event");
+        assert_eq!(e.tail_state(), TailState::Pending, "{e:?}");
+        assert_eq!(
+            get_in(a, "t0", "k1").await.unwrap(),
+            None,
+            "c's commit alone"
+        );
+        if !close {
+            client(c).await.close(req()).await.unwrap();
+        }
+        let r = replay_until_done(a).await;
+        assert_eq!(r["refused"], 0, "{r:?}");
+        assert_eq!(get_in(a, "t0", "k1").await.unwrap(), Some(b"v1".to_vec()));
+    });
+}
+
+/// [`a_lower_bound_promote_keeps_the_tail`], with the owner closed.
+#[test]
+fn a_planned_promote_from_a_closed_owner_keeps_the_tail() {
+    a_lower_bound_promote_keeps_the_tail(true);
+}
+
+/// [`a_lower_bound_promote_keeps_the_tail`], with the owner fenced and the copy unsettled.
+#[test]
+fn a_planned_promote_whose_copy_never_settles_keeps_the_tail() {
+    a_lower_bound_promote_keeps_the_tail(false);
+}
