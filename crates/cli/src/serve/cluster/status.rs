@@ -318,6 +318,8 @@ impl Node {
                         .and_then(|m| m.partitions.iter().find(|p| p.id == id))
                         .filter(|p| p.node == self.id)
                     {
+                        // #2333: what a planned promote's copy must reach.
+                        lp.feed_head = Some(crate::serve::acks::feed_head(&part.db).into());
                         let (acked, healthy) = part.acks.status(&p.replicas);
                         lp.acked_position = acked.map(Into::into);
                         lp.healthy_replicas = healthy;
@@ -357,12 +359,44 @@ impl Node {
                         s.fence_seqno = fences.seqno(&s.id);
                     }
                 }
+                // #2330: a source's head, which the driver's CATCHING_UP gate times its
+                // target's catch-up against, on the driver's clock.
+                if let Some(part) = open.get(&id) {
+                    let head = part.db.visible_seqno();
+                    #[cfg(test)]
+                    let head = if super::seams::seam(&super::seams::OLD_MOVE_HEAD, &self.dir) {
+                        0
+                    } else {
+                        head
+                    };
+                    for s in lp.moves.iter_mut().filter(|s| s.source) {
+                        s.source_head_seqno = head;
+                    }
+                }
                 if let Some(drops) = self.range_drops() {
                     for s in &mut lp.moves {
                         s.dropped = drops.dropped(&s.id);
                     }
                 }
                 if let Some(follows) = self.range_follows() {
+                    // The catch-up gate's lag (range_move's CATCHING_UP): the largest of the
+                    // moves catching up into this partition, and unknown for one whose
+                    // follower doesn't run here or hasn't measured it yet. It was never set
+                    // before, so the gate read 0 and fenced the source as soon as the copy
+                    // was done.
+                    lp.move_follower_lag_ms = lp
+                        .moves
+                        .iter()
+                        .filter(|s| !s.source && s.phase() == proto::MovePhase::CatchingUp)
+                        .map(|s| {
+                            follows
+                                .progress(&s.id)
+                                .map_or(super::range_follow::LAG_UNKNOWN, |p| {
+                                    p.lag_ms.load(std::sync::atomic::Ordering::Relaxed)
+                                })
+                        })
+                        .max()
+                        .unwrap_or(0);
                     for s in lp.moves.iter_mut().filter(|s| !s.source) {
                         if let Some(p) = follows.progress(&s.id) {
                             s.copied_bytes =

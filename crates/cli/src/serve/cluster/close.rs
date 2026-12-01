@@ -423,6 +423,17 @@ impl Node {
                 super::tail_source::TAIL_SOURCE_IDLE.as_secs()
             )));
         }
+        // D336 §9 (cli692's Amendment 2, #2335): this node's file is an old owner's tail
+        // while a PENDING event names it, between replays as well as during one. Moved aside,
+        // the replay finds no file and can only discard the tail.
+        if let Some(e) = self.pending_tail_of_file(id).await {
+            return Err(ApiError::failed_precondition(format!(
+                "this node's file of partition {id:?} (epoch {}) holds its old owner's tail, \
+                 PENDING since the failover to node {:?} at epoch {}: replay it or discard it \
+                 (phdb cluster replay-tail {id} [--discard]) before dropping it",
+                e.from_epoch, e.to, e.to_epoch
+            )));
+        }
         // D331 PR 6 (audit120's S1): a node the map still lists among the partition's
         // replicas keeps its copy, open or not (seeding, a failed open), now that a merge
         // drops files with no operator looking. One exception (R1): a copy an unfinished
@@ -492,6 +503,44 @@ impl Node {
             lp.file
         );
         Ok(lp)
+    }
+
+    /// The PENDING failover event of partition `id` whose tail is this node's file of it (the
+    /// event names this node, and the file's epoch is the event's `from_epoch`), if any. A
+    /// file whose identity can't be read is taken as the tail's while any PENDING event
+    /// names this node: refusing a drop is the safe side (#2335).
+    async fn pending_tail_of_file(&self, id: &str) -> Option<crate::serve::proto::FailoverEvent> {
+        let map = self.get_map().ok()?;
+        let pending: Vec<_> = map
+            .failovers
+            .into_iter()
+            .filter(|e| {
+                e.kind() == crate::serve::proto::FailoverKind::Partition
+                    && e.partition == id
+                    && e.from == self.id
+                    && e.tail_state() == crate::serve::proto::TailState::Pending
+            })
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let path = self.dir.join(format!("{id}.phdb"));
+        let epoch = tokio::task::spawn_blocking(move || {
+            if !path.exists() {
+                return Ok(None);
+            }
+            super::identity::read_file(&path).map(|i| i.map(|i| i.epoch))
+        })
+        .await
+        // A read that didn't finish is one that couldn't tell: refused, as below
+        // (feed1248 on #2349).
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match epoch {
+            // No file here: nothing to drop, nor to keep.
+            Ok(None) => None,
+            Ok(Some(epoch)) => pending.into_iter().find(|e| e.from_epoch == epoch),
+            Err(_) => pending.into_iter().next(),
+        }
     }
 }
 

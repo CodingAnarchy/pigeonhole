@@ -712,6 +712,9 @@ fn a_share_in_doubt_shows_in_status_and_is_decided_by_hand_only_when_its_home_ca
         &mut t.stops[1],
         tokio::sync::oneshot::channel().0,
     ));
+    // Stopped for good first: a b still in its shutdown grace would answer the decide's
+    // ask, and the unforced decide would be refused (#2306).
+    t.rt.block_on(stopped(b));
     t.rt.block_on(async {
         assert!(in_doubt(&t, &bob));
         let lp = decide(a, "p1", &bob, false, false).await.unwrap();
