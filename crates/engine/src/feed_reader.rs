@@ -835,6 +835,10 @@ pub struct FeedReader {
     /// D335 PR 4a (ICR 0149): external prepares and aborts delivered too (a replica's
     /// follower), from [`include_prepares`](Self::include_prepares).
     include_prepares: bool,
+    /// A reader process, or `include_prepares`: the one flag an emission tests before its
+    /// view (perf2 on #2337; the two never go together, as a reader process refuses
+    /// `include_prepares`).
+    emit_cold: bool,
     /// Each external share's participant records read so far, by its id.
     prepare_parts: HashMap<Seqno, PrepareParts>,
     /// Prepared shares queued in read order, taken with
@@ -998,6 +1002,7 @@ impl FeedReader {
         let history = read_history(&shared, session, &tables)?;
         let key = (3 << 62) | NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let db_id = shared.pager.db_id();
+        let emit_cold = origin.writer.is_none();
         let mut this = FeedReader {
             tables,
             prefix: spec.prefix,
@@ -1062,6 +1067,7 @@ impl FeedReader {
             drop_seqno: 0,
             drops: BTreeMap::new(),
             include_prepares: false,
+            emit_cold,
             prepare_parts: HashMap::new(),
             prepared_out: VecDeque::new(),
             prepared_ids: HashMap::new(),
@@ -1557,6 +1563,7 @@ impl FeedReader {
             ));
         }
         self.include_prepares = true;
+        self.emit_cold = true;
         Ok(())
     }
 
@@ -1650,6 +1657,36 @@ impl FeedReader {
             }
         }
         !self.prepared_out.is_empty() && self.first_takeable().is_some()
+    }
+
+    /// The view an emission at `key` takes its commit under, for a reader process or a
+    /// feed that includes prepares (`emit_cold`); `None` to hold the emission back.
+    /// - ICR 0149: a prepared share goes out before the next commit (simp724).
+    /// - A reader process's view can lag the writer's manifest: a value separated at commit
+    ///   time names a blob file the manifest committed before the commit was logged, which a
+    ///   view record of an older manifest version doesn't list yet (simp724's question on
+    ///   #1352). Wait for a newer view, up to a bound, rather than take the commit and
+    ///   expire; past the bound, the take expires as for a file retention removed.
+    #[cold]
+    #[inline(never)]
+    fn emit_view_cold(&mut self, key: Seqno) -> Result<Option<Arc<crate::snapshot::View>>> {
+        if self.include_prepares && self.release_prepared(Some(key)) {
+            return Ok(None);
+        }
+        let view = (self.view)()?;
+        if self.writer.is_none() {
+            let listed = self
+                .ready
+                .first_key_value()
+                .is_some_and(|(_, p)| self.blobs_listed(&view, p));
+            if !listed {
+                let since = *self.blob_wait.get_or_insert_with(Instant::now);
+                if since.elapsed() < READER_BLOB_WAIT {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(view))
     }
 
     /// Delivers the abort at `key` (ICR 0149), if one is there: an empty commit at its seqno,
@@ -1870,6 +1907,10 @@ impl FeedReader {
         polled
     }
 
+    // Inlined into `poll`, its one caller, as before ICR 0149's checks grew it: out of line,
+    // `poll` then inlined into `try_next`, which stopped inlining into the library's
+    // `try_step`, a call level more per commit (x86 callgrind on #2337, +14 per commit).
+    #[inline(always)]
     fn poll_inner(&mut self) -> Result<Polled> {
         if let Some(e) = &self.failed {
             return Err(Error::Corruption(format!(
@@ -2773,32 +2814,18 @@ impl FeedReader {
                 }
                 return Ok(Emitted::Nothing);
             }
-            // ICR 0149: a prepared share goes out before the next commit (simp724).
-            if self.include_prepares && self.release_prepared(Some(key)) {
-                return Ok(Emitted::Nothing);
-            }
             // Before anything is taken: the view can fail (a reader process's attachment
             // whose writer is gone, or whose view is being republished), and a failure here
-            // leaves the commit to the next call.
-            let view = (self.view)()?;
-            // A reader process's view can lag the writer's manifest: a value separated at
-            // commit time names a blob file the manifest committed before the commit was
-            // logged, which a view record of an older manifest version doesn't list yet
-            // (simp724's question on #1352). Wait for a newer view, up to a bound, rather
-            // than take the commit and expire; past the bound, the take below expires as for
-            // a file retention removed.
-            if self.writer.is_none() {
-                let listed = self
-                    .ready
-                    .first_key_value()
-                    .is_some_and(|(_, p)| self.blobs_listed(&view, p));
-                if !listed {
-                    let since = *self.blob_wait.get_or_insert_with(Instant::now);
-                    if since.elapsed() < READER_BLOB_WAIT {
-                        return Ok(Emitted::Nothing);
-                    }
+            // leaves the commit to the next call. A reader process's and a follower's checks
+            // first, behind one flag ([`emit_view_cold`](Self::emit_view_cold)).
+            let view = if self.emit_cold {
+                match self.emit_view_cold(key)? {
+                    Some(view) => view,
+                    None => return Ok(Emitted::Nothing),
                 }
-            }
+            } else {
+                (self.view)()?
+            };
             self.blob_wait = None;
             let (_, p) = self.ready.pop_first().expect("checked");
             self.forget_ready(&p);
