@@ -2168,7 +2168,6 @@ fn a_held_run_applies_when_the_owners_stream_ends() {
     unwatch(&dirs[0]);
 }
 
-
 /// Starts recording what the replica copies on the node over `dir` do ([`WATCHED`]).
 ///
 /// [`WATCHED`]: crate::serve::replica::WATCHED
