@@ -262,6 +262,17 @@ fn a_reader_attached_before_the_handover_reads_the_new_generation() {
 /// instance closed.
 #[test]
 fn wait_failed_returns_at_a_failure_at_the_deadline_and_at_the_close() {
+    /// Returns once a thread is blocked in `db`'s `wait_failed` (#2306): the failure or the
+    /// close that follows then wakes a waiter, where one that hadn't started waiting yet
+    /// would get the same answer at once and show nothing.
+    fn blocked(db: &Engine) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while db.failure_waiters() == 0 {
+            assert!(Instant::now() < until, "no thread waits in wait_failed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     let (vfs, gate) = gate::vfs(1603);
     let db = Engine::open(Path::new(DB), options(vfs, 2)).unwrap();
     let t = db
@@ -275,6 +286,7 @@ fn wait_failed_returns_at_a_failure_at_the_deadline_and_at_the_close() {
     let db2 = Arc::clone(&db);
     let waiter =
         std::thread::spawn(move || db2.wait_failed(Instant::now() + Duration::from_secs(30)));
+    blocked(&db);
     gate.fail(&wal(s));
     let (db2, t2) = (Arc::clone(&db), Arc::clone(&t));
     let _ = gate::within(10, move || {
@@ -296,7 +308,7 @@ fn wait_failed_returns_at_a_failure_at_the_deadline_and_at_the_close() {
     let h2 = Arc::clone(&healthy);
     let waiter =
         std::thread::spawn(move || h2.wait_failed(Instant::now() + Duration::from_secs(30)));
-    std::thread::sleep(Duration::from_millis(20));
+    blocked(&healthy);
     healthy.close().unwrap();
     let woke =
         gate::within(10, move || waiter.join().unwrap()).expect("the close did not end the wait");
@@ -308,7 +320,7 @@ fn wait_failed_returns_at_a_failure_at_the_deadline_and_at_the_close() {
     let r2 = Arc::clone(&reader);
     let waiter =
         std::thread::spawn(move || r2.wait_failed(Instant::now() + Duration::from_secs(30)));
-    std::thread::sleep(Duration::from_millis(20));
+    blocked(&reader);
     reader.close().unwrap();
     let woke = gate::within(10, move || waiter.join().unwrap())
         .expect("the reader's close did not end the wait");
