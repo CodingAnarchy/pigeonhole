@@ -4,9 +4,9 @@ All notable changes to Pigeonhole are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
-## [1.3.3] - 2026-11-30
+## [1.3.3] - 2026-12-01
 
-Fixes for `phdb serve` clusters' read replicas and range moves. Upgrade if you run cluster replica copies under load, or move ranges (`phdb cluster move-range`, `split`, `merge`, or the balancer). The public crates move to 1.3.3; the internal crates stay 3.1.2, `pigeonhole-otel` 0.1.2 and `pigeonhole-embed` 0.1.1. The file format, the shared-memory layout and the feed token layout are unchanged, so 1.3.x processes work together and files move freely between them, and a cluster can be upgraded one node at a time.
+Fixes for replicas and for `phdb serve` clusters' range moves. Upgrade if you run replicas of any kind (one built on the library's `Pigeonhole::apply_replicated`, `phdb serve --replica-of`, or a cluster's replica copies), or move ranges (`phdb cluster move-range`, `split`, `merge`, or the balancer). The public crates move to 1.3.3; the internal crates stay 3.1.2, `pigeonhole-otel` 0.1.2 and `pigeonhole-embed` 0.1.1. The file format, the shared-memory layout and the feed token layout are unchanged, so 1.3.x processes work together and files move freely between them, and a cluster can be upgraded one node at a time.
 
 ### Fixed
 - **Replicas: a replica's apply rate no longer falls as writes arrive** (#2264, #2267). Each apply read the replica's state cell to check that its run chains on the last one, and that read cost grew with every apply since the last flush, so a busy replica fell further behind the longer it ran. The apply now uses the state the last apply stored, kept in memory. Present since 1.2.0.
