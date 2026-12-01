@@ -4,6 +4,18 @@ All notable changes to Pigeonhole are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-01
+
+Fixes for replicas and for `phdb serve` clusters' range moves. Upgrade if you run replicas of any kind (one built on the library's `Pigeonhole::apply_replicated`, `phdb serve --replica-of`, or a cluster's replica copies), or move ranges (`phdb cluster move-range`, `split`, `merge`, or the balancer). The public crates move to 1.3.3; the internal crates stay 3.1.2, `pigeonhole-otel` 0.1.2 and `pigeonhole-embed` 0.1.1. The file format, the shared-memory layout and the feed token layout are unchanged, so 1.3.x processes work together and files move freely between them, and a cluster can be upgraded one node at a time.
+
+### Fixed
+- **Replicas: a replica's apply rate no longer falls as writes arrive** (#2264, #2267). Each apply read the replica's state cell to check that its run chains on the last one, and that read cost grew with every apply since the last flush, so a busy replica fell further behind the longer it ran. The apply now uses the state the last apply stored, kept in memory. Present since 1.2.0.
+- **`phdb serve` clusters: a range move waits in CATCHING_UP until its target is within about a second of the source, as documented** (#2330). The wait is timed on the driver's clock alone, with no node clocks compared. From 1.3.0 the wait never held: the source fenced the range as soon as the copy was done, so the range's writes were refused (`Fenced`, retry-safe) for the whole catch-up, and from 1.3.1 a catch-up over 60 s aborted the move. No write was lost. A move's source reports its head in the new `MoveStatus.source_head_seqno` (field 16, as in 1.4.0); a source on an older build reports none, and the driver then doesn't wait, as before. `LocalPartition.move_follower_lag_ms` is now set on a move's target (`UINT64_MAX` while unknown), for people and `/metrics`.
+- **`phdb serve` clusters: a range move's hand-over no longer keeps the range's writes refused for up to `--feed-quiet` (10 s) when its source takes writes outside the range** (#2331). The source sends its position as soon as the fence's seqno is recorded, so the hand-over takes well under a second, as documented. 1.3.0 to 1.3.2 waited for the next progress event. No write was lost.
+
+### Changed
+- **`phdb serve` clusters: a replica copy gathers up to 2 ms (or 128 commits) of its owner's stream before applying it** (#2313). A loaded copy had been applying each message as it arrived. Each apply is a cross-shard sync on the shard threads it shares with the node's own partitions, and that raised the owner's p99 under load. A copy can now be up to about 2 ms further behind, so a read-from-replica bound of a few milliseconds answers `ReplicaBehind` more often, and a read-your-writes wait can include those 2 ms. A standalone `--replica-of` replica still applies at once.
+
 ## [1.3.2] - 2026-11-29
 
 A data-loss fix for **macOS, Windows, and Linux on filesystems without `fallocate`**, and two fixes for `phdb serve`. **Upgrade now if you run Pigeonhole on any of those platforms.** Linux with `fallocate` (ext4, XFS, btrfs and most others) was not affected by the data loss. The public crates move to 1.3.2 and the internal crates to 3.1.2; `pigeonhole-otel` stays 0.1.2 and `pigeonhole-embed` 0.1.1. The file format, the shared-memory layout and the feed token layout are unchanged, so 1.3.x processes work together and files move freely between them, and a cluster can be upgraded one node at a time.
@@ -1329,7 +1341,8 @@ The first release: the **Phase 1 core engine** of an embedded, single-file, wide
 - Application-owned mode still runs the default I/O backend's 2-16 I/O threads (Phase 3).
 - `pigeonhole-cli` (`phdb`) is a placeholder until Phase 4.
 
-[Unreleased]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.3...HEAD
+[1.3.3]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/CodingAnarchy/pigeonhole/compare/v1.2.0...v1.3.0
