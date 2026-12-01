@@ -2698,6 +2698,8 @@ fn a_partition_takes_every_option_a_single_node_does() {
         "cluster-failover-after-ms",
         "cluster-failover-max-lag-ms",
         "cluster-replica-ack-timeout-ms",
+        // D335's replication listener: the node's, never an engine option.
+        "cluster-replication-listen",
         "balance-window",
         "tls-key",
         "tls-cert",
