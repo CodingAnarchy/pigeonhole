@@ -84,6 +84,12 @@ impl CatchUp {
         }
     }
 
+    /// Whether the window is full: a target that has reached no sample is then further
+    /// behind than the window, not merely behind the heads noted so far.
+    pub(super) fn full(&self) -> bool {
+        self.samples.len() >= CATCH_UP_SAMPLES
+    }
+
     /// How far T, at `applied`, is behind S at most: since the latest sample whose head it
     /// has reached. `None` while it has reached none.
     pub(super) fn lag(
@@ -731,6 +737,10 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                 let behind = match lag {
                     _ if old_source => "the source reports no head (an older build)".to_owned(),
                     Some(l) => format!("the catch-up is within {} ms of the source", l.as_millis()),
+                    None if catch_up.full() => format!(
+                        "the catch-up is more than the last {CATCH_UP_SAMPLES} polls behind the \
+                         source (it's at seqno {applied}, the source at {head})"
+                    ),
                     None => format!(
                         "the catch-up hasn't reached the source's seqno {head} yet (it's at {applied})"
                     ),
@@ -1486,6 +1496,7 @@ mod tests {
             c.note(at(1000 + i), 1000 + i);
         }
         assert_eq!(c.samples.len(), CATCH_UP_SAMPLES);
+        assert!(c.full());
         assert_eq!(
             c.lag(220, at(5000)),
             None,
