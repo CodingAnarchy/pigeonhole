@@ -3499,7 +3499,36 @@ fn a_move_into_a_partition_covering_fewer_replicas_needs_allow_uncovered() {
             refused.message()
         );
         assert!(the_map_at(a).await.moves.is_empty());
-        move_r_to_p2(a, true).await.unwrap().unwrap();
+        // cli692's Q1 and Q2 on #2353: a forced move stopped at CATCHING_UP, resumed without
+        // --allow-uncovered, is refused there and keeps its record; with it, it goes on.
+        use crate::serve::proto::MovePhase;
+        let args = args_at(a);
+        super::super::range_move::STOP
+            .lock()
+            .unwrap()
+            .push((args.node.clone(), MovePhase::CatchingUp));
+        let Err(stopped) = move_r_to_p2(a, true).await.unwrap() else {
+            panic!("the forced move ran past CATCHING_UP");
+        };
+        assert!(stopped.message().contains("stopped at"), "{stopped:?}");
+        let id = the_map_at(a).await.moves[0].id.clone();
+        let timeout = Some(Duration::from_secs(120));
+        let Err(refused) = super::super::range_move::resume_with(&args, &id, timeout, false).await
+        else {
+            panic!("the forced move resumed without --allow-uncovered");
+        };
+        assert!(
+            refused.message().contains("stays at CATCHING_UP")
+                && !refused.message().contains("aborted"),
+            "{}",
+            refused.message()
+        );
+        let m = the_map_at(a).await;
+        assert_eq!(m.moves.len(), 1, "{:?}", m.moves);
+        assert_eq!(super::super::map::phase(&m.moves[0]), MovePhase::CatchingUp);
+        super::super::range_move::resume_with(&args, &id, timeout, true)
+            .await
+            .unwrap();
         assert!(the_map_at(a).await.moves.is_empty());
     });
 }

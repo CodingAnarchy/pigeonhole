@@ -1274,6 +1274,41 @@ mod tests {
     }
 
     #[test]
+    fn a_split_never_lands_on_a_node_holding_one_of_its_partitions_replicas() {
+        // cli692's S1 on #2353: the balancer's split passes no --replica-nodes, so its new
+        // partition takes P's replicas less its own node (`split_cover`). P's replica on b,
+        // the coldest node, sends the split to c, so no replica is lost; with c holding one
+        // too, none goes.
+        let nodes = [node("a"), node("b"), node("c")];
+        let tab = |start: &str, load: f64| Tablet {
+            table: "users".into(),
+            start: start.as_bytes().to_vec(),
+            bytes: 1 << 20,
+            load,
+        };
+        let mut p = part("p1", "a", 0.8, 1 << 30);
+        p.tablets = vec![tab("", 0.4), tab("m", 0.4)];
+        p.ranges = vec![span("", None)];
+        p.replicas = vec!["b".into()];
+        let parts = [p.clone(), part("p2", "c", 0.1, 1 << 30)];
+        let b = bounds();
+        let (mut c, mut t) = (Counters::default(), 0);
+        let d = run(&nodes, &parts, &b, &mut c, &mut t, 10);
+        assert!(
+            matches!(&d, Decision::Act(Action::Split { node, .. }, _) if node == "c"),
+            "{d:?}"
+        );
+        p.replicas = vec!["b".into(), "c".into()];
+        let parts = [p, part("p2", "c", 0.1, 1 << 30)];
+        let (mut c, mut t) = (Counters::default(), 0);
+        let d = run(&nodes, &parts, &b, &mut c, &mut t, 10);
+        assert!(
+            !matches!(&d, Decision::Act(Action::Split { .. }, _)),
+            "{d:?}"
+        );
+    }
+
+    #[test]
     fn a_split_never_moves_a_pin_above_its_key_in_the_same_range() {
         // ai1249 on #2103 round 1: P owns users' [m, ), with [p, r) pinned. A split at n
         // would send [n, ) to the new partition, the pin with it: passed over. One at s

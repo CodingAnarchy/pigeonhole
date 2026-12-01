@@ -778,6 +778,8 @@ async fn drive(
     // D335 PR 3c: T's feed head when the catch-up was first within the gate, which T's
     // replicas acknowledge before S fences (the wait before the fence).
     let mut pre_fence_acks: Option<crate::serve::acks::Pos> = None;
+    // D335 PR 3c: whether this driver has passed CATCHING_UP's less-covered check once.
+    let mut cover_checked = false;
     let mut wait = Waiting::new(
         format!("moving the range (move {id})"),
         timeout,
@@ -855,7 +857,18 @@ async fn drive(
                 let clear = s_lp.as_ref().is_some_and(|lp| lp.in_doubt == 0);
                 // D335 PR 3c: a T that covers the range's writes on fewer replicas than S,
                 // checked again before the fence (T's k may have dropped since the start).
+                // On this driver's first pass it refuses and keeps the record: a resume or
+                // rerun of a forced move without --allow-uncovered (cli692's Q1 on #2353).
+                // Once past it, T's k dropped under this driver, and the move aborts.
+                let first = !std::mem::replace(&mut cover_checked, true);
                 if !allow_uncovered && let Some(why) = less_covered_in(&m, &r) {
+                    if first {
+                        return Err(Failure::usage(&format!(
+                            "move {id}: {why}. The move stays at CATCHING_UP, unfenced: run it \
+                             again with --allow-uncovered to go ahead, or abort it (phdb \
+                             cluster move-range --abort {id})"
+                        )));
+                    }
                     abort_record(args, &r, timeout).await?;
                     return Err(Failure::usage(&format!(
                         "move {id} aborted: {why}. The range stays on {}; move it with \
@@ -1261,8 +1274,11 @@ pub(super) async fn abort_record(
     })
     .await?;
     drop_unmapped(&at, &r.to).await?;
-    // Then its replica copies, which closed with that map (D328). A replica node that's
-    // down moves its copy aside at its next open, whose map no longer lists it.
+    // Then its replica copies, which closed with that map (D328). Nothing else moves an
+    // unmapped copy aside: a node doesn't open it, and the split-file reconcile leaves a file
+    // holding rows. So a replica node that doesn't answer, or a stop between the map and
+    // these drops (a rerun finds no record), leaves its copy on that node, unserved, for
+    // drop-partition (cli692's Q3 on #2353; the guide says so).
     for n in replicas {
         let Ok((_, address)) = node_of_id(&m, &n) else {
             continue;
@@ -1283,9 +1299,11 @@ pub(super) async fn abort_record(
             }
             Err(f) => eprintln!(
                 "phdb cluster move-range: split {} aborted; node {n:?} doesn't answer ({}), \
-                 and moves its replica copy of {} aside at its next open",
+                 so its replica copy of {} stays there, unserved. Run phdb cluster \
+                 drop-partition {} --node <its URL> once it's back",
                 r.id,
                 f.message(),
+                r.to,
                 r.to
             ),
         }
