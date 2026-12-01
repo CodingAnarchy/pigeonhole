@@ -207,6 +207,22 @@ pub(crate) async fn promote(
             m.map_version
         )));
     };
+    // D335 (the coordinator's ruling on #2333's finding): under `replica_acks` a promote's
+    // first map takes its copy out of P's replicas, which 3b's two-step rule allows only in
+    // the map that records the promote pending, and only writer terms record it. Without
+    // them the copy would leave the failover's count at once, so the promote is refused here,
+    // saying how to turn them on, rather than by the map's two-step check.
+    if super::map::failover_acks(&p) > 0 && !(m.writer_term > 0 || m.failover) {
+        return Err(Failure::usage(&format!(
+            "partition {partition} has replica_acks {}: a promote under replica_acks needs \
+             writer terms (D330), so the map records it pending while its copy leaves the \
+             replicas. Turn them on by setting the map's \"failover\": true (phdb cluster \
+             set-map; every node must keep the writer_terms map feature); to keep automatic \
+             failover off for a partition, set its \"failover\": \"FAILOVER_MODE_OFF\" in \
+             the same map",
+            super::map::failover_acks(&p)
+        )));
+    }
     let url = |id: &str| {
         m.nodes
             .iter()
