@@ -639,3 +639,283 @@ fn an_owner_restarted_in_its_fallback_resumes_it_and_ends_it_once_covered() {
     });
     hold(&c_dir, false);
 }
+
+/// #2340: p3 (c's) at k 1 under ASYNC, every grantor's record clear, then c holding back
+/// a's acknowledgements until p3 answers writes uncovered: in its fallback, recorded.
+async fn into_fallback(dirs: &[PathBuf; 3], ports: &[u16]) {
+    set_policy(ports, "p3", 1, ReplicaAckPolicy::Async)
+        .await
+        .unwrap();
+    for &port in ports {
+        eventually_why(
+            FOLLOW,
+            "every node to record p3 clear",
+            async || match record_at(port, "p3").await {
+                (DegradedState::Clear, None) => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        )
+        .await;
+    }
+    hold(&dirs[2], true);
+    let mut n = 0;
+    eventually_why(FOLLOW, "c to answer p3's writes uncovered", async || {
+        n += 1;
+        match write_acked(
+            ports[2],
+            &format!("f{n}"),
+            ReplicationMode::Default,
+            Durability::Unspecified,
+            None,
+        )
+        .await
+        {
+            Ok(c) if c.replica_acks == 0 => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
+}
+
+/// #2340: p3 out of its fallback once c counts a's acknowledgements again.
+async fn out_of_fallback(dirs: &[PathBuf; 3], ports: &[u16]) {
+    hold(&dirs[2], false);
+    eventually_why(FOLLOW, "p3's fallback to end", async || {
+        match owned_row(ports[2], "p3").await {
+            Some(lp) if lp.degraded_from.is_none() => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
+}
+
+/// #2340 (D335 PR 2b): a whole-partition move of a partition in its ASYNC fallback waits,
+/// the partition serving meanwhile, since the move's new epoch, on a new node, would start
+/// clear and a later failover would claim covered what it acknowledged without replica
+/// acks. Past its `--timeout` it says why and leaves p3 serving on c; once p3 is clear, it
+/// moves.
+#[test]
+fn a_move_of_a_partition_in_its_async_fallback_waits_until_its_clear() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops) = following(&rt);
+    rt.block_on(async {
+        into_fallback(&dirs, &ports).await;
+        let args = super::replicas::args_at(ports[0]);
+        let Err(e) =
+            super::super::moving::run(&args, "p3", "b", false, Some(Duration::from_secs(3))).await
+        else {
+            panic!("the move of p3 in its fallback went ahead");
+        };
+        assert!(e.message().contains("ASYNC fallback"), "{}", e.message());
+        let lp = owned_row(ports[2], "p3").await.expect("c lists p3");
+        assert_eq!(
+            lp.state(),
+            crate::serve::proto::LocalPartitionState::Serving,
+            "{lp:?}"
+        );
+        out_of_fallback(&dirs, &ports).await;
+        super::super::moving::run(&args, "p3", "b", false, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        let m = client(ports[0])
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(m.partitions.iter().any(|p| p.id == "p3" && p.node == "b"));
+    });
+}
+
+/// #2340: the writer refuses a map that raises the epoch of a partition in its fallback
+/// within its history, whichever driver sets it: here a range move's hand-over out of p3,
+/// which raises p3's epoch. Once p3 is clear, the same hand-over lands.
+#[test]
+fn the_writer_refuses_a_hand_over_out_of_a_partition_in_its_async_fallback() {
+    use crate::serve::proto::{
+        LocalPartition, MoveKind, MovePhase, PartitionRole, RangeMove, SplitKey, split_key,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops) = following(&rt);
+    let a = ports[0];
+    let map_now = async || {
+        client(a)
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    let set = async |m: ClusterMap, expected: u64| {
+        client(a)
+            .await
+            .set_map(SetMapRequest {
+                force: false,
+                expected_map_version: expected,
+                map: Some(m),
+                copies: Vec::new(),
+            })
+            .await
+    };
+    let step = async |f: &dyn Fn(&mut ClusterMap, u64)| {
+        for _ in 0..100 {
+            let mut m = map_now().await;
+            let expected = m.map_version;
+            m.map_version += 1;
+            f(&mut m, expected + 1);
+            if set(m, expected).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the step never landed");
+    };
+    let move_status = async |port: u16, p: &str| {
+        client(port)
+            .await
+            .status(StatusRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .partitions
+            .into_iter()
+            .find(|lp: &LocalPartition| lp.id == p && lp.role() != PartitionRole::Replica)
+            .and_then(|lp| lp.moves.into_iter().find(|s| s.id == "mv1"))
+    };
+    rt.block_on(async {
+        into_fallback(&dirs, &ports).await;
+        step(&|m, _| {
+            m.moves.push(RangeMove {
+                id: "mv1".into(),
+                kind: MoveKind::Range as i32,
+                table: "r".into(),
+                start: Some(SplitKey {
+                    key: Some(split_key::Key::Text("m".into())),
+                }),
+                end: None,
+                from: "p3".into(),
+                to: "p2".into(),
+                phase: MovePhase::Copying as i32,
+                ..Default::default()
+            });
+        })
+        .await;
+        eventually_why(FOLLOW, "b to copy the range", async || {
+            match move_status(ports[1], "p2").await {
+                Some(s) if s.copy_done => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        })
+        .await;
+        for phase in [MovePhase::CatchingUp, MovePhase::HandingOver] {
+            step(&|m, _| m.moves[0].phase = phase as i32).await;
+        }
+        let mut fence = 0;
+        eventually_why(FOLLOW, "c's fence to report its seqno", async || {
+            fence = move_status(ports[2], "p3")
+                .await
+                .map_or(0, |s| s.fence_seqno);
+            if fence != 0 {
+                Ok(())
+            } else {
+                Err("not yet".into())
+            }
+        })
+        .await;
+        step(&|m, _| m.moves[0].final_seqno = fence).await;
+        eventually_why(
+            FOLLOW,
+            "b to apply through the fence",
+            async || match move_status(ports[1], "p2").await {
+                Some(s) if s.source_applied_seqno >= fence => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        )
+        .await;
+        let hand_over = || async {
+            let mut m = map_now().await;
+            let expected = m.map_version;
+            m.map_version += 1;
+            let t = m.tables.iter_mut().find(|t| t.name == "r").unwrap();
+            *t = super::super::map::handed_over(t, b"m", None, "p2");
+            let p3 = m.partitions.iter_mut().find(|p| p.id == "p3").unwrap();
+            p3.epoch += 1;
+            m.moves[0].phase = MovePhase::HandedOver as i32;
+            m.moves[0].handed_over_term = m.writer_term;
+            m.moves[0].handed_over_version = expected + 1;
+            set(m, expected).await
+        };
+        let refused = hand_over().await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "{refused:?}"
+        );
+        assert!(refused.message().contains("#2340"), "{refused:?}");
+        out_of_fallback(&dirs, &ports).await;
+        eventually_why(FOLLOW, "the hand-over to land", async || {
+            hand_over()
+                .await
+                .map(|_| ())
+                .map_err(|e| e.message().to_owned())
+        })
+        .await;
+    });
+}
+
+/// #2340: the range driver doesn't hand over a range out of a partition in its fallback:
+/// it waits at CATCHING_UP, the range unfenced, and goes on once the partition is clear.
+#[test]
+fn a_range_move_out_of_a_partition_in_its_async_fallback_waits_unfenced_until_its_clear() {
+    use crate::serve::proto::{LocalPartition, MovePhase, PartitionRole};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops) = following(&rt);
+    rt.block_on(async {
+        into_fallback(&dirs, &ports).await;
+        let args = super::replicas::args_at(ports[0]);
+        let spec = super::super::range_move::Spec {
+            table: "r".into(),
+            from: "p3".into(),
+            to: "p2".into(),
+            start: Some(b"m".to_vec()),
+            end: None,
+        };
+        let Err(e) =
+            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(5)), true).await
+        else {
+            panic!("the range move out of p3 in its fallback went ahead");
+        };
+        assert!(e.message().contains("ASYNC fallback"), "{}", e.message());
+        let m = client(ports[0])
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(m.moves.len(), 1, "{:?}", m.moves);
+        assert_eq!(m.moves[0].phase(), MovePhase::CatchingUp, "{:?}", m.moves);
+        let s = client(ports[2])
+            .await
+            .status(StatusRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .partitions
+            .into_iter()
+            .find(|lp: &LocalPartition| lp.id == "p3" && lp.role() != PartitionRole::Replica)
+            .and_then(|lp| lp.moves.into_iter().next())
+            .expect("c reports the move");
+        assert_eq!(s.fence_seqno, 0, "the range was fenced: {s:?}");
+        out_of_fallback(&dirs, &ports).await;
+        super::super::range_move::run(&args, &spec, Some(Duration::from_secs(60)), true)
+            .await
+            .unwrap();
+        let m = client(ports[0])
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(m.moves.is_empty(), "{:?}", m.moves);
+    });
+}

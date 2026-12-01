@@ -196,7 +196,7 @@ pub(super) fn following_on(
 }
 
 /// The node args of a `phdb cluster` command through node `port`.
-fn args_at(port: u16) -> super::super::cli::NodeArgs {
+pub(super) fn args_at(port: u16) -> super::super::cli::NodeArgs {
     super::super::cli::NodeArgs {
         own: None,
         node: format!("http://127.0.0.1:{port}"),
