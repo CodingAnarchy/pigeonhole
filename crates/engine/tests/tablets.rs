@@ -8484,3 +8484,64 @@ fn a_pending_first_pack_publishes_the_count_it_is_heading_for() {
     assert_eq!(db.scan_rows().len() as u64, written);
     db.close();
 }
+
+/// D339: a database with every tablet on one shard (a cluster replica copy's) keeps them
+/// there. Reopened with `tablets_on_one_shard`, eight tablets spread two to a shard all go to
+/// shard 0; under skewed writes the balancer moves none of them; a table created then is on
+/// shard 0 too. Reopened without it (a promoted copy opens as its partition), they spread
+/// over every shard again at open (D139).
+#[test]
+fn a_one_shard_database_keeps_every_tablet_on_shard_0_for_its_open() {
+    let shards = 4;
+    let n = 8;
+    let vfs = SimVfs::new(339);
+    let base = |o: &mut EngineOptions| {
+        o.balance_interval_nanos = u64::MAX; // only the explicit balancer passes below
+        o.balance_min_writes = 10;
+    };
+    let mut db = open_on(&vfs, shards, base);
+    tablets_on(&mut db, n, |t| (t % shards) as u16);
+    assert_eq!(tablets_per_shard(&db, shards), vec![2, 2, 2, 2]);
+    db.close();
+
+    let mut db = open_on(&vfs, shards, |o| {
+        base(o);
+        o.tablets_on_one_shard = true;
+    });
+    assert_eq!(
+        tablets_per_shard(&db, shards),
+        vec![n, 0, 0, 0],
+        "placed at open"
+    );
+    let mut written = 0;
+    for _ in 0..60 {
+        write_and_balance(&mut db, n, |_| 20, &mut written);
+    }
+    assert_eq!(
+        tablets_per_shard(&db, shards),
+        vec![n, 0, 0, 0],
+        "the balancer moved a tablet off the one shard"
+    );
+    // Tables created now, four in a row (consecutive tablet ids, which `tablet % shards`
+    // would spread): all on shard 0 too.
+    for name in ["u0", "u1", "u2", "u3"] {
+        let u = db
+            .engine
+            .create_table(name, &[("f".into(), FamilyOptions::default())])
+            .unwrap();
+        let snap = db.engine.snapshot().unwrap();
+        let (_, shard) = snap.view().tablets().route(u.id, b"row").unwrap();
+        assert_eq!(shard.0, 0, "table {name} created on a one-shard database");
+    }
+
+    assert_eq!(db.scan_rows().len() as u64, written);
+    db.close();
+
+    let db = open_on(&vfs, shards, base);
+    let spread = tablets_per_shard(&db, shards);
+    assert!(
+        spread.iter().filter(|n| **n > 0).count() > 1,
+        "reopened without it, still on one shard: {spread:?}"
+    );
+    db.close();
+}

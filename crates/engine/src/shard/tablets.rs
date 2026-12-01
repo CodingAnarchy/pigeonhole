@@ -266,6 +266,10 @@ pub(crate) struct BalanceConfig {
     pub pack: bool,
     /// Unwritten passes before a tablet is cold (`EngineOptions::balance_cold_passes`, D224).
     pub cold_passes: u64,
+    /// D339 (`EngineOptions::tablets_on_one_shard`, with tablet changes on): every tablet
+    /// stays on one shard for the open. No change hands a tablet to another shard, and a new
+    /// table's tablet goes to shard 0.
+    pub one_shard: bool,
 }
 
 pub(crate) use crate::load_slot::LoadSlot;
@@ -2886,7 +2890,12 @@ impl ShardState {
         mem_per: &HashMap<TabletId, u64>,
     ) -> (Option<TabletOpKind>, Vec<(TabletId, FamilyId)>) {
         let mut cleanups = Vec::new();
-        (self.choose(now, mem_per, &mut cleanups), cleanups)
+        let chosen = self.choose(now, mem_per, &mut cleanups);
+        // D339: while every tablet stays on one shard, no change that hands one to another:
+        // no move, and no split onto another shard (a size split onto this one still runs).
+        let chosen =
+            chosen.filter(|k| !self.shared.balance.one_shard || k.targets(self.id).is_empty());
+        (chosen, cleanups)
     }
 
     fn choose(
