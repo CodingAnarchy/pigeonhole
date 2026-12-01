@@ -1942,17 +1942,22 @@ pub(crate) fn failover_acks(p: &super::proto::Partition) -> u32 {
     p.replica_acks_failover.unwrap_or(p.replica_acks)
 }
 
-/// D335 PR 3c: the `replica_acks` that `p` guarantees: the lower of the map's and a settling
-/// raise's old one, so a partition mid-way through a raise counts at its old k.
+/// D335 PR 3c: the `replica_acks` that a failover of `p` guarantees: the lower of the map's
+/// and a settling raise's old one, so a partition mid-way through a raise counts at its old k.
 pub(crate) fn cover(p: &super::proto::Partition) -> u32 {
     p.replica_acks.min(failover_acks(p))
 }
 
-/// D335 PR 3c: how `p` covers what it acknowledges, as a range move's target compares it:
-/// its [`cover`], and whether it refuses writes below that many healthy replicas rather than
-/// fall back to `ASYNC`.
+/// D335 PR 3c: how `p` covers what it acknowledges, compared one way as a range move's
+/// source and the other as its target, and whether it refuses writes below that many healthy
+/// replicas rather than fall back to `ASYNC`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Cover {
+    /// As a source: the k its owner answers writes at, the map's `replica_acks`. From a
+    /// raise's first step that is the new k (simp724 on #2353), so a source mid-way through a
+    /// raise counts at its new k.
+    pub(crate) acked: u32,
+    /// As a target: the k its failover guarantees ([`cover`]), the old one mid-raise.
     pub(crate) k: u32,
     pub(crate) refuses: bool,
 }
@@ -1960,16 +1965,18 @@ pub(crate) struct Cover {
 impl Cover {
     pub(crate) fn of(p: &super::proto::Partition) -> Self {
         Self {
+            acked: p.replica_acks,
             k: cover(p),
             refuses: p.replica_ack_policy() != super::proto::ReplicaAckPolicy::Async,
         }
     }
 
     /// Whether a range moved from a partition covering as `self` into one covering as `t`
-    /// would lose its guarantee (§8b): `t` covers fewer replicas, or as many under `ASYNC`
-    /// where `self` refuses. Never when `self` covers nothing.
+    /// would lose its guarantee (§8b): `t` guarantees fewer replicas than `self` acknowledges
+    /// on, or as many under `ASYNC` where `self` refuses. Never when `self` acknowledges on
+    /// none.
     pub(crate) fn lost_into(self, t: Self) -> bool {
-        self.k > 0 && (t.k < self.k || (t.k == self.k && self.refuses && !t.refuses))
+        self.acked > 0 && (t.k < self.acked || (t.k == self.acked && self.refuses && !t.refuses))
     }
 }
 
@@ -1983,11 +1990,11 @@ pub(crate) fn less_covered(
     if !cs.lost_into(ct) {
         return None;
     }
-    Some(if ct.k < cs.k {
+    Some(if ct.k < cs.acked {
         format!(
             "partition {:?} covers its writes on {} replica(s) (replica_acks), fewer than \
              {:?}'s {}: the moved range's acknowledged writes would lose that cover",
-            t.id, ct.k, s.id, cs.k
+            t.id, ct.k, s.id, cs.acked
         )
     } else {
         format!(
@@ -2134,11 +2141,19 @@ mod tests {
         assert!(less_covered(&s, &p("t", 2, None, Policy::Async)).is_some());
         // A T mid-way through a raise to 2 counts at its old 1.
         assert!(less_covered(&s, &p("t", 2, Some(1), Policy::Refuse)).is_some());
-        // An S mid-way through a raise counts at its old k too.
+        // An S mid-way through a raise counts at its new k: its owner answers writes at it
+        // from the raise's first step (simp724 on #2353).
         assert!(
             less_covered(
                 &p("s", 2, Some(1), Policy::Refuse),
                 &p("t", 1, None, Policy::Refuse)
+            )
+            .is_some()
+        );
+        assert!(
+            less_covered(
+                &p("s", 2, Some(1), Policy::Refuse),
+                &p("t", 2, None, Policy::Refuse)
             )
             .is_none()
         );

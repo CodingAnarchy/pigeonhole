@@ -248,10 +248,11 @@ Design note §8b (simp724's M5). The coordinator's rulings of 2026-11-30 decide 
   - **Before the hand-over:** T has applied through `final_seqno`, and its acked frontier has reached the `acks_target` it took then.
   - The second wait is a wait, not a stall, and #2160's 60 s HANDING_OVER bound and the writer's orphan abort cover it.
   - An older T reports no target, which reads as not reached, so the move waits and aborts at the bound rather than handing over.
+  - T's owner keeps the HANDING_OVER `acks_target` in memory only, so a restart of T's owner loses it. The restarted owner takes its feed head again, which is no earlier than the lost target, so the wait only gets longer: a restart costs liveness, never safety.
 - **The writer's check:** a map that moves a record from HANDING_OVER to HANDED_OVER into such a T is refused (`FailedPrecondition`) unless T's owner reports, in its `Status`, `acked_position >= acks_target` for that move. This holds whichever driver sets the map, an older `phdb` included. It costs one `Status` call on that one change.
 - **Less covered** (`map::Cover`):
-  - A partition's cover is `min(replica_acks, replica_acks_failover)`, so a partition mid-way through a raise counts at its old k.
-  - A range loses its cover moving from S into T when T's cover is lower, or equal under `ASYNC` while S refuses. An S covering nothing loses nothing.
+  - The two sides count a raise differently. S counts at `replica_acks`, the k its owner answers writes at, which is the new k from a raise's first step. T counts at `min(replica_acks, replica_acks_failover)`, the k its failover guarantees, which is the old k until the raise settles.
+  - A range loses its cover moving from S into T when T's k is lower than S's, or equal under `ASYNC` while S refuses. An S at k 0 loses nothing.
   - The driver refuses such a move or merge unless `--allow-uncovered`: at the start (no record is written), and again before the fence, since T's k may have dropped mid-move (the record is then aborted).
   - The flag lives only in the driver, never in the map. A `--resume` of a forced move passes it again.
   - The balancer never merges into a less-covered partition and never forces. Its node moves keep a partition's own replicas and k, and its splits copy them.

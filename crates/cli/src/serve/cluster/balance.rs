@@ -1365,15 +1365,13 @@ mod tests {
 
     #[test]
     fn a_small_partition_never_merges_into_a_neighbour_covering_its_writes_on_fewer_replicas() {
-        // D335 PR 3c (§8b): p1 (k 1, REFUSE) and its neighbour p2, small and cold.
+        // D335 PR 3c (§8b): p1 (REFUSE) and its neighbour p2, small and cold.
         use super::super::map::Cover;
+        let cover = |acked, k, refuses| Cover { acked, k, refuses };
         let nodes = [node("a"), node("b")];
-        let merges = |into: Cover| {
+        let merges = |from: Cover, into: Cover| {
             let mut p1 = part("p1", "a", 0.001, 1 << 20);
-            p1.cover = Cover {
-                k: 1,
-                refuses: true,
-            };
+            p1.cover = from;
             p1.neighbours = vec!["p2".into()];
             let mut p2 = part("p2", "a", 0.01, 1 << 20);
             p2.cover = into;
@@ -1383,22 +1381,19 @@ mod tests {
             let d = run(&nodes, &parts, &Bounds::default(), &mut c, &mut t, 10);
             matches!(&d, Decision::Act(Action::Merge { from, into }, _) if from == "p1" && into == "p2")
         };
-        assert!(!merges(Cover::default()), "k 0");
+        let k1 = cover(1, 1, true);
+        assert!(!merges(k1, Cover::default()), "k 0");
+        assert!(!merges(k1, cover(1, 1, false)), "k 1 under ASYNC");
+        assert!(merges(k1, cover(1, 1, true)));
+        assert!(merges(k1, cover(2, 2, false)));
+        // A p2 mid-way through a raise to 2 guarantees its old 1; a p1 mid-way through one
+        // acknowledges at its new 2 (simp724 on #2353).
+        assert!(merges(k1, cover(2, 1, true)));
         assert!(
-            !merges(Cover {
-                k: 1,
-                refuses: false
-            }),
-            "k 1 under ASYNC"
+            !merges(cover(2, 1, true), cover(1, 1, true)),
+            "p1 raising to 2"
         );
-        assert!(merges(Cover {
-            k: 1,
-            refuses: true
-        }));
-        assert!(merges(Cover {
-            k: 2,
-            refuses: false
-        }));
+        assert!(merges(cover(2, 1, true), cover(2, 2, true)));
     }
 
     fn spread() -> Vec<PartView> {
