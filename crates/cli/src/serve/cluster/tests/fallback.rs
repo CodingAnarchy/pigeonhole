@@ -118,13 +118,23 @@ impl Restartable {
     /// Stops node `i` (its server and its tasks), then starts it again on its port with
     /// its database, as a restarted node.
     pub(super) fn restart(&mut self, i: usize, client: &tokio::runtime::Runtime) {
+        self.stop(i, client);
+        self.start_again(i);
+    }
+
+    /// Stops node `i` (its server and its tasks), and waits until its port is closed.
+    pub(super) fn stop(&mut self, i: usize, client: &tokio::runtime::Runtime) {
         let _ = self.stops[i].take().expect("running").send(());
         self.runtimes[i]
             .take()
             .expect("running")
             .shutdown_background();
+        client.block_on(stopped(self.ports[i]));
+    }
+
+    /// Starts node `i`, stopped, again on its port with its database, as a restarted node.
+    pub(super) fn start_again(&mut self, i: usize) {
         let port = self.ports[i];
-        client.block_on(stopped(port));
         let listener = HeldPort::take(port).listen();
         listener.set_nonblocking(true).unwrap();
         let rt = node_runtime();

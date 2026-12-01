@@ -1551,7 +1551,12 @@ impl Replica {
             .unwrap_or_else(PoisonError::into_inner)
             .usable(listener, Instant::now());
         if unserved {
-            self.log_fallback(owner, listener, address, "it served nothing on the last dial");
+            self.log_fallback(
+                owner,
+                listener,
+                address,
+                "it served nothing on the last dial",
+            );
         }
         usable
     }
@@ -1589,7 +1594,12 @@ impl Replica {
             .unwrap_or_else(PoisonError::into_inner)
             .served();
         if let Some(listener) = ended {
-            let owner = self.now.lock().unwrap_or_else(PoisonError::into_inner).0.clone();
+            let owner = self
+                .now
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+                .clone();
             eprintln!(
                 "phdb serve: the replica copy of {}: following through node {owner}'s \
                  replication listener at {listener} again",

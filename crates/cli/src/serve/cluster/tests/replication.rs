@@ -207,27 +207,60 @@ fn a_follower_follows_through_the_replication_listener_while_clients_fill_the_ma
             .await
             .unwrap()
     });
-    // c's --listen at its cap (the harness's 64): idle clients hold every place, and more
-    // wait refused.
-    let flood: Vec<tonic::transport::Channel> = client.block_on(async {
-        let mut dials = tokio::task::JoinSet::new();
-        for _ in 0..96 {
-            let url = format!("http://127.0.0.1:{}", ports[2]);
-            dials.spawn(async move {
-                tonic::transport::Endpoint::from_shared(url)
-                    .unwrap()
-                    .connect()
-                    .await
-                    .ok()
-            });
-        }
-        dials.join_all().await.into_iter().flatten().collect()
-    });
-    nodes.restart(0, &client);
+    // a stopped first: its own connections to c (its follow, its peers') close and give
+    // their places back before the flood takes them.
+    nodes.stop(0, &client);
+    let held = || {
+        SERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(p, _)| *p == ports[2])
+            .map_or(0, |(_, c)| c.open())
+    };
+    // c's --listen at its cap (the harness's 64): idle clients hold every place, dialed until
+    // c has accepted 64 (a dial returns before its accept loop counts it).
+    let mut flood: Vec<tonic::transport::Channel> = Vec::new();
+    client.block_on(eventually_why(
+        FOLLOW,
+        "the flood to fill c's --listen",
+        async || {
+            let n = held();
+            // Full, and still full a moment later: a's own connections, closing since its
+            // stop, have given their places back by then.
+            if n >= 64 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if held() >= 64 {
+                    return Ok(());
+                }
+            }
+            for _ in held()..64 {
+                if let Ok(c) = tonic::transport::Endpoint::from_shared(format!(
+                    "http://127.0.0.1:{}",
+                    ports[2]
+                ))
+                .unwrap()
+                .connect()
+                .await
+                {
+                    flood.push(c);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err(format!(
+                "{} of 64 ({} flood connections)",
+                held(),
+                flood.len()
+            ))
+        },
+    ));
+    nodes.start_again(0);
     client.block_on(async {
         let mut w = put_row("k2", "v");
         w.row.as_mut().unwrap().table = "r".into();
-        let written = crate::serve::proto::data_client::DataClient::new(writes)
+        // A clone: the connection stays open, holding its place, until the test ends.
+        let written = crate::serve::proto::data_client::DataClient::new(writes.clone())
             .mutate(crate::serve::proto::MutateRequest {
                 replication: 0,
                 writes: Some(w),
@@ -238,21 +271,30 @@ fn a_follower_follows_through_the_replication_listener_while_clients_fill_the_ma
             .into_inner()
             .commit
             .map_or(0, |c| c.seqno);
-        eventually_why(FOLLOW, "a's copy to follow c through its listener", async || {
-            let lp = copy_of(ports[0], "p3").await;
-            let last = last_dial(&a_dir);
-            if lp.as_ref().is_some_and(|lp| {
-                lp.replica_state() == ReplicaState::Following && lp.replica_applied_seqno >= written
-            }) && last.as_deref() == Some(repl.as_str())
-            {
-                return Ok(());
-            }
-            Err(format!(
-                "past {written}, last dialed {last:?}: {}",
-                copy_why(lp.as_ref())
-            ))
-        })
+        eventually_why(
+            FOLLOW,
+            "a's copy to follow c through its listener",
+            async || {
+                let lp = copy_of(ports[0], "p3").await;
+                let last = last_dial(&a_dir);
+                if lp.as_ref().is_some_and(|lp| {
+                    lp.replica_state() == ReplicaState::Following
+                        && lp.replica_applied_seqno >= written
+                }) && last.as_deref() == Some(repl.as_str())
+                {
+                    return Ok(());
+                }
+                Err(format!(
+                    "past {written}, last dialed {last:?}: {}",
+                    copy_why(lp.as_ref())
+                ))
+            },
+        )
         .await;
     });
-    drop(flood);
+    // Still full: the follow went through the replication listener's own places, not one a
+    // flood connection gave back.
+    let still = held();
+    assert!(still >= 64, "c's --listen gave places back: {still} of 64");
+    drop((flood, writes));
 }
