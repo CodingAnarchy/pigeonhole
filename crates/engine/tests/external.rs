@@ -1916,3 +1916,125 @@ fn a_share_goes_out_as_prepared_only_once_its_coordinator_has_it_in_doubt() {
     assert_eq!(prepared.shares.len(), 2, "every participant's share");
     db.decide(b"held", false).unwrap().expect("in doubt");
 }
+
+/// cli692 on #2337 (ICR 0149): a share passed over while not yet in doubt still holds its
+/// feed's resume point. The single delivered past it moves the token past the share's
+/// records, yet a feed resumed from that token reads the share again (#2189's in-doubt
+/// start rule) and delivers its Prepared once it's in doubt: whether the resume comes
+/// before the coordinator records it in doubt or after.
+#[test]
+fn a_feed_resumed_past_a_share_not_yet_in_doubt_still_delivers_it() {
+    use pigeonhole_engine::{FeedOptions, FeedReader, FeedSpec, FeedStart, HookSite, Next};
+    use std::future::Future;
+    use std::sync::mpsc;
+    use std::task::{Context, Poll, Waker};
+    let vfs = SimVfs::new(59);
+    let mut o = owned(Arc::clone(&vfs), 2);
+    let mut f = FeedOptions::default();
+    f.retention_bytes = 16 << 20;
+    o.feed = Some(f);
+    let db = Engine::open(Path::new(DB), o).unwrap();
+    let t = db
+        .create_table("t", &[("f".into(), FamilyOptions::default())])
+        .unwrap();
+    let u = db
+        .create_table("u", &[("f".into(), FamilyOptions::default())])
+        .unwrap();
+    let (fam, ufam) = (t.family("f").unwrap().id, u.family("f").unwrap().id);
+    let here = db.shard_of(t.id, b"x").expect("routed");
+    if db.shard_of(u.id, b"x") == Some(here) {
+        finish(
+            db.move_tablet_pending(u.id, b"x", (1 - here) as u16)
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    let spec = |start| FeedSpec {
+        tables: vec![t.id, u.id],
+        prefix: Vec::new(),
+        durable: false,
+        start,
+    };
+    let mut feed = db.feed(spec(FeedStart::Now)).unwrap();
+    feed.include_prepares().unwrap();
+    let (reached, at_install) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    db.on_next(
+        HookSite::ExternalInstall,
+        Box::new(move || {
+            reached.send(()).unwrap();
+            let _ = released.recv();
+        }),
+    );
+    let mut txn = db.begin().unwrap();
+    txn.batch()
+        .put(t.id, fam, b"x", b"q", None, ValueRef::Bytes(b"x"))
+        .unwrap();
+    txn.batch()
+        .put(u.id, ufam, b"x", b"q", None, ValueRef::Bytes(b"x"))
+        .unwrap();
+    let mut prepare = txn.submit_prepare(b"held", Durability::GroupSync).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    at_install
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the coordinator never reached the install");
+    // A single past the share, delivered while the share is passed over.
+    let mut wb = WriteBatch::new();
+    wb.put(u.id, ufam, b"single", b"q", None, ValueRef::Bytes(b"s"))
+        .unwrap();
+    let info = db.commit(wb, Some(Durability::GroupSync)).unwrap();
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the single never came"
+        );
+        let delivered =
+            matches!(feed.try_next().unwrap(), Next::Commit(c) if c.seqno == info.seqno);
+        assert!(feed.take_prepared().is_none(), "not in doubt yet");
+        if delivered {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let token = feed.token();
+    drop(feed);
+    let resume = || {
+        let mut r = db.feed(spec(FeedStart::Token(token.clone()))).unwrap();
+        r.include_prepares().unwrap();
+        r
+    };
+    let prepared_of = |r: &mut FeedReader| loop {
+        let now = std::time::Instant::now();
+        assert!(now < deadline, "the resumed feed never delivered the share");
+        let _ = r.wait(deadline - now).unwrap();
+        if let Some(p) = r.take_prepared() {
+            break p;
+        }
+    };
+    // Resumed before the share is in doubt: it reads the share again and passes it over.
+    let mut early = resume();
+    for _ in 0..20 {
+        let _ = early.try_next().unwrap();
+        assert!(early.take_prepared().is_none(), "not in doubt yet");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    release.send(()).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the prepare never answered"
+        );
+        if let Poll::Ready(r) = std::pin::Pin::new(&mut prepare).poll(&mut cx) {
+            r.unwrap();
+            break;
+        }
+        std::thread::yield_now();
+    }
+    for mut r in [early, resume()] {
+        let p = prepared_of(&mut r);
+        assert_eq!(&*p.xid, b"held");
+        assert_eq!(p.shares.len(), 2, "every participant's share");
+    }
+    db.decide(b"held", false).unwrap().expect("in doubt");
+}
