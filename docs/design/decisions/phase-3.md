@@ -5135,6 +5135,8 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
 3. The source, the replay, `replay-tail` and the feed's origin. Done in #2265 (3a) and #2294 (3b, Amendment 3, with #2277 and #2280).
 4. Automatic replay and rejoin, metrics and the guide: `ClusterMap.replay_tails = 19`, `Partition.replay_tail = 16` and D330's reserved `failover_rejoin` activated (ICR 0147's PR 4 section). Done in PR 4.
 
+**Amendment (coordinator, 2026-11-30; #2336, in D335 PR 4b):** the design's R3 report (§7, and Amendment 1's S-d: the replay names each share left in doubt in the old file, with its home's answer) is dropped from 1.4.0 and filed Post-1.0 as #2338. Such a share isn't in the old owner's feed, so the tail never carried it. The failover event's `in_doubt_xids` (as of the old owner's last renewal) is what an operator sees, and the replay's report names none. With D335 PR 4, a covered failover's promoted copy holds those shares itself. The same amendment drops §8's sentence that a range move's `RawCommits` keeps a commit's tag (audit120): `RawCommit` has no tag, and nothing reads one there. ICR 0147's amendment section has the detail.
+
 **Rejected.**
 - *Replaying from a second replica that applied past the fork:* its feed is in its own numbering, and it can't name an origin per commit.
 - *Raising the new owner's timestamp floor to the tail's:* every later write would move forward by the old owner's clock skew.
