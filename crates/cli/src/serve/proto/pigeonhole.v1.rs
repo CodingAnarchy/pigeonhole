@@ -7659,6 +7659,13 @@ pub struct MoveStatus {
     /// from an older build (the driver then doesn't wait, as 1.3.0 to 1.3.2 didn't).
     #[prost(uint64, tag = "16")]
     pub source_head_seqno: u64,
+    /// D335 PR 3c, on the target: the position its acked frontier (`LocalPartition.acked_position`)
+    /// must reach before the move goes on, where the target has replica acks. At CATCHING_UP its
+    /// feed head now (the driver's wait before the fence). At HANDING_OVER, once it has applied
+    /// the source through `final_seqno`, its feed head then, kept from then on (the hand-over's
+    /// wait, which the writer checks too). Absent otherwise, and from an older build.
+    #[prost(message, optional, tag = "15")]
+    pub acks_target: ::core::option::Option<Position>,
 }
 /// D330: one failover of a partition to a replica, or one writer election, as the writer
 /// that made it recorded it in the map.

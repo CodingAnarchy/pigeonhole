@@ -415,6 +415,12 @@ impl Node {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .clone();
+                            // D335 PR 3c: what this partition's replicas must acknowledge.
+                            if let Some(r) = m.moves.iter().find(|r| r.id == s.id)
+                                && let Some(part) = open.get(&id)
+                            {
+                                s.acks_target = acks_target(r, &p, &part.db).map(Into::into);
+                            }
                         }
                     }
                 }
@@ -532,6 +538,32 @@ pub(super) fn used_bytes(db: &pigeonhole::Pigeonhole) -> u64 {
         Ok(info) => info.file_bytes.saturating_sub(info.free_bytes.unwrap_or(0)),
         // The path the database opened, not one built from the id (CodeQL on #2103).
         Err(_) => std::fs::metadata(db.path()).map_or(0, |m| m.len()),
+    }
+}
+
+/// D335 PR 3c: the position a move's target's acked frontier must reach before the move goes
+/// on (`MoveStatus.acks_target`): at CATCHING_UP its feed head now; at HANDING_OVER, once
+/// its follower applied the source through `final_seqno`, its feed head then, taken once and
+/// kept (any head after the follower's last commit for the move covers it). `None`
+/// otherwise.
+fn acks_target(
+    r: &proto::RangeMove,
+    p: &super::range_follow::Progress,
+    db: &pigeonhole::Pigeonhole,
+) -> Option<crate::serve::acks::Pos> {
+    use std::sync::atomic::Ordering;
+    match super::map::phase(r) {
+        proto::MovePhase::CatchingUp => Some(crate::serve::acks::feed_head(db)),
+        proto::MovePhase::HandingOver
+            if r.final_seqno != 0 && p.applied.load(Ordering::Acquire) >= r.final_seqno =>
+        {
+            let mut kept = p
+                .acks_target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(*kept.get_or_insert_with(|| crate::serve::acks::feed_head(db)))
+        }
+        _ => None,
     }
 }
 

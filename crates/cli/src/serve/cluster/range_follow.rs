@@ -96,6 +96,9 @@ pub(crate) struct Progress {
     /// What it waits for before it copies (`MoveStatus.follower_waiting`, D331 PR 5): an
     /// earlier move's drop of an overlapping range here. Empty when it waits for nothing.
     pub waiting: Mutex<String>,
+    /// D335 PR 3c: the target's feed head once it applied the source through the move's
+    /// `final_seqno`, taken then and kept (`MoveStatus.acks_target` at HANDING_OVER).
+    pub acks_target: Mutex<Option<crate::serve::acks::Pos>>,
 }
 
 impl Default for Progress {
@@ -108,6 +111,7 @@ impl Default for Progress {
             done: AtomicBool::new(false),
             failed: Mutex::new(None),
             waiting: Mutex::new(String::new()),
+            acks_target: Mutex::new(None),
         }
     }
 }

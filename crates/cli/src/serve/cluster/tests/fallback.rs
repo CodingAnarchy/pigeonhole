@@ -880,8 +880,11 @@ fn a_range_move_out_of_a_partition_in_its_async_fallback_waits_unfenced_until_it
             start: Some(b"m".to_vec()),
             end: None,
         };
+        // p2 covers its writes on no replica and p3 on one: past the D335 PR 3c refusal, as
+        // this is the fallback wait's test.
         let Err(e) =
-            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(5)), true).await
+            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(5)), true, true)
+                .await
         else {
             panic!("the range move out of p3 in its fallback went ahead");
         };
@@ -907,7 +910,7 @@ fn a_range_move_out_of_a_partition_in_its_async_fallback_waits_unfenced_until_it
             .expect("c reports the move");
         assert_eq!(s.fence_seqno, 0, "the range was fenced: {s:?}");
         out_of_fallback(&dirs, &ports).await;
-        super::super::range_move::run(&args, &spec, Some(Duration::from_secs(60)), true)
+        super::super::range_move::run(&args, &spec, Some(Duration::from_secs(60)), true, true)
             .await
             .unwrap();
         let m = client(ports[0])
