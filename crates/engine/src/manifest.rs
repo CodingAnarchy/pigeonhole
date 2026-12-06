@@ -996,8 +996,11 @@ pub(crate) fn begin(shared: &Shared) -> Option<Commit> {
             Ok(own) => {
                 let new_blobs = added_blobs(&catalog, &own);
                 let mut applied = Ok(());
+                // D339: a new tablet (a table created now) goes to shard 0 while every tablet
+                // stays on one; a split's or move's tablets take their owners below.
+                let shards = new_tablet_shards(shared);
                 for e in &own {
-                    if let Err(err) = catalog.apply(e, shared.shards) {
+                    if let Err(err) = catalog.apply(e, shards) {
                         applied = Err(err);
                         break;
                     }
@@ -1033,7 +1036,7 @@ pub(crate) fn begin(shared: &Shared) -> Option<Commit> {
                         // A half-applied request: start over from the old catalog.
                         catalog = (*old).clone();
                         for e in &edits {
-                            let _ = catalog.apply(e, shared.shards);
+                            let _ = catalog.apply(e, shards);
                         }
                         for (t, shard) in &retargets {
                             catalog.set_shard(*t, *shard);
@@ -1778,4 +1781,15 @@ pub(crate) fn notify(
     tx: Notifier<Result<ManifestVersion>>,
 ) -> impl FnOnce(Result<ManifestVersion>) {
     move |r| tx.notify(r)
+}
+
+/// D339: the shard count a new tablet's place is derived from (`Catalog::apply`'s
+/// `PutTablet`): 1 while every tablet stays on shard 0 (`BalanceConfig::one_shard`), so it
+/// goes there.
+fn new_tablet_shards(shared: &Shared) -> usize {
+    if shared.balance.one_shard {
+        1
+    } else {
+        shared.shards
+    }
 }

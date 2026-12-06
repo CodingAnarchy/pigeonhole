@@ -187,6 +187,14 @@ pub struct EngineOptions {
     /// shards report no busy time, so it never acts on them. Off, tablets spread over every
     /// shard as before. Only read when `tablet_changes` is on.
     pub balance_pack: bool,
+    /// D339: every tablet on shard 0 (default off), for a database that applies another's
+    /// commits (a cluster replica copy, D328): its applies then commit on one shard, never
+    /// across shards. At open every tablet goes to shard 0 (an in-doubt share's pinned tablet
+    /// still goes to its shard first), a table created later goes there too, and for the
+    /// open the balancer moves no tablet off it and splits only onto it. The shard count
+    /// stays as given, so an open without it places the tablets over every shard again
+    /// (D139). Only read when `tablet_changes` is on.
+    pub tablets_on_one_shard: bool,
     /// Merge operators available to this process.
     pub merge_operators: MergeRegistry,
     /// Open read-only instead of failing when this build cannot write the file (D269, ICR
@@ -343,6 +351,7 @@ impl EngineOptions {
             balance_min_writes: 2_000,
             balance_skew: 1.25,
             balance_pack: true,
+            tablets_on_one_shard: false,
             merge_operators: MergeRegistry::default(),
             read_only_fallback: false,
             read_only: false,

@@ -1423,9 +1423,11 @@ impl Engine {
                  with tablet changes on, and decide it first",
             ));
         }
+        // D339: a replica copy's database places every tablet on shard 0.
+        let one_shard = options.tablet_changes && options.tablets_on_one_shard;
         let chunk = if options.tablet_changes {
             let base = arena_chunk_size(arena_len, 0);
-            let placed = catalog.place(shards, max_slots(arena_len, base), &pins);
+            let placed = catalog.place(shards, max_slots(arena_len, base), &pins, one_shard);
             arena_chunk_size(arena_len, placed)
         } else {
             arena_chunk_size(arena_len, catalog.max_slots_per_shard(shards))
@@ -1474,6 +1476,7 @@ impl Engine {
                 // them (D217): D213's pinned placement stays.
                 pack: options.balance_pack,
                 cold_passes: options.balance_cold_passes.unwrap_or(COLD_PASSES),
+                one_shard,
             },
             drivers: if mode == Mode::ApplicationOwned {
                 crate::waker::Drivers::new(shards)
