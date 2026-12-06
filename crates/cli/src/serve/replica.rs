@@ -758,7 +758,9 @@ pub(crate) struct Watched {
     pub dir: PathBuf,
     /// Each run applied, by how many events it held: a queued backlog applied as one run.
     pub runs: Vec<usize>,
-    /// Each acknowledgement noted, and the position applied when it was: none may pass it.
+    /// Each acknowledgement noted, and the seqno of the token the copy's file had stored
+    /// when it was (`replicated_seqno`, read from the database, not the loop's status): an
+    /// acknowledgement past it would be of writes that aren't durable here (#2342).
     pub acks: Vec<(u64, u64)>,
     /// Whether each run applied inline, on the loop's own thread ([`Replica::start`]).
     pub inline: Vec<bool>,
@@ -1729,7 +1731,7 @@ impl Replica {
         // durable), so an owner that reopened, with nothing new to apply here, still learns
         // this replica covers it and can end a fallback without waiting for a write
         // (simp724 on #2256).
-        self.ack(&mut acker);
+        self.ack(&mut acker, &db);
         let mut run = Run::default();
         let mut peeked = None;
         // At `replica_acks` 0: a run ready to apply, held for more until this instant, with
@@ -1762,7 +1764,7 @@ impl Replica {
                                 if let Err(halt) = self.apply_run(&db, &mut run).await {
                                     return halt;
                                 }
-                                self.ack(&mut acker);
+                                self.ack(&mut acker, &db);
                                 if let Err(halt) = self.applied_through(&db, h.caught_up, h.digest)
                                 {
                                     return halt;
@@ -1805,7 +1807,7 @@ impl Replica {
                         if let Err(halt) = self.apply_run(&db, &mut run).await {
                             return halt;
                         }
-                        self.ack(&mut acker);
+                        self.ack(&mut acker, &db);
                     }
                     return halt;
                 }
@@ -1829,7 +1831,7 @@ impl Replica {
                     if let Err(halt) = self.apply_catalog(on, event).await {
                         return halt;
                     }
-                    self.ack(&mut acker);
+                    self.ack(&mut acker, &db);
                     continue;
                 }
                 if event.is_range_drop() {
@@ -1841,7 +1843,7 @@ impl Replica {
                     if let Err(halt) = self.apply_range_drop(on, event).await {
                         return halt;
                     }
-                    self.ack(&mut acker);
+                    self.ack(&mut acker, &db);
                     continue;
                 }
                 run.bytes += bytes.len();
@@ -1853,7 +1855,7 @@ impl Replica {
                     if let Err(halt) = self.apply_run(&db, &mut run).await {
                         return halt;
                     }
-                    self.ack(&mut acker);
+                    self.ack(&mut acker, &db);
                 }
             }
             // The latency bound: no further message ready, so what arrived is applied now.
@@ -1881,7 +1883,7 @@ impl Replica {
                             if let Err(halt) = self.apply_run(&db, &mut run).await {
                                 return halt;
                             }
-                            self.ack(&mut acker);
+                            self.ack(&mut acker, &db);
                         }
                     }
                 }
@@ -2000,12 +2002,19 @@ impl Replica {
 
     /// D335: acknowledges what the copy applied through, once an apply that stored its
     /// token returned (each is a `GroupSync` commit, so it's durable). Never past it.
-    fn ack(&self, acker: &mut Option<Acker>) {
+    fn ack(&self, acker: &mut Option<Acker>, db: &Pigeonhole) {
+        #[cfg(not(test))]
+        let _ = db;
         if let Some(a) = acker {
             let applied = self.status().applied;
             if applied > 0 {
+                // What the file holds, from the file (#2342): the status's `applied` is the
+                // value being checked, so it can't be its own witness.
                 #[cfg(test)]
-                self.watched(|w| w.acks.push((applied, self.status().applied)));
+                {
+                    let stored = db.replicated_seqno().ok().flatten().unwrap_or(0);
+                    self.watched(|w| w.acks.push((applied, stored)));
+                }
                 a.note(super::acks::Pos::commit(applied));
             }
         }

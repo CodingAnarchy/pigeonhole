@@ -59,6 +59,11 @@ pub(crate) struct FailureRecord {
     /// the look and the wait. Guards no data, and nothing is locked while it is held.
     lock: Mutex<()>,
     changed: Condvar,
+    /// The threads blocked in [`FailureRecord::wait`] (an inspection count for tests): raised
+    /// and lowered under `lock`, so while it's above zero a [`FailureRecord::notify`] wakes
+    /// a thread that is waiting, not one yet to look.
+    #[cfg(feature = "test-hooks")]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl FailureRecord {
@@ -95,12 +100,22 @@ impl FailureRecord {
             if stop() || now >= deadline {
                 return false;
             }
+            #[cfg(feature = "test-hooks")]
+            self.waiting.fetch_add(1, Ordering::Release);
             guard = self
                 .changed
                 .wait_timeout(guard, deadline - now)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            #[cfg(feature = "test-hooks")]
+            self.waiting.fetch_sub(1, Ordering::Release);
         }
+    }
+
+    /// How many threads are blocked in [`FailureRecord::wait`] now.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Acquire)
     }
 
     /// Waits until `done` holds, failure or not: for a `close_for_reopen` that lost the race

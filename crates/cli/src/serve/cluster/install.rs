@@ -249,6 +249,9 @@ impl Node {
             || crate::serve::acks::feed_head(db),
         );
         acks.set_kick(Arc::clone(&self.fences.kick));
+        // Every fallback it enters covers what an earlier run may have answered uncovered,
+        // even without its own record of it (#2334).
+        acks.opened_at(visible);
         if let Some(p) = map.partitions.iter().find(|p| p.id == id)
             && let Some(from) = self.degraded.flagged(id, p.epoch, p.history_epoch)
         {
