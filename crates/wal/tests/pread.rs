@@ -94,7 +94,13 @@ struct Gated {
     inner: Arc<SimVfs>,
     pending: Pending,
     fail: Arc<AtomicBool>,
+    grow_first: GrowFirst,
 }
+
+/// A length the file is grown to just before the next `set_len` or `allocate` that would
+/// extend it: the growth another path could make between a caller's length check and its
+/// own extension.
+type GrowFirst = Arc<Mutex<Option<u64>>>;
 
 impl Gated {
     fn new(seed: u64) -> Arc<Self> {
@@ -102,7 +108,13 @@ impl Gated {
             inner: SimVfs::new(seed),
             pending: Default::default(),
             fail: Default::default(),
+            grow_first: Default::default(),
         })
+    }
+
+    /// Grows a file to `len` just before its next extension.
+    fn grow_before_next_extension(&self, len: u64) {
+        *self.grow_first.lock().unwrap() = Some(len);
     }
 
     /// Runs every held sync now.
@@ -131,6 +143,20 @@ struct GatedFile {
     inner: FileRef,
     pending: Pending,
     fail: Arc<AtomicBool>,
+    grow_first: GrowFirst,
+}
+
+impl GatedFile {
+    /// Called before a length change to `end`.
+    fn grow_first(&self, end: u64) -> pigeonhole_io::Result<()> {
+        if end <= self.inner.len()? {
+            return Ok(());
+        }
+        match self.grow_first.lock().unwrap().take() {
+            Some(len) => self.inner.set_len(len),
+            None => Ok(()),
+        }
+    }
 }
 
 impl File for GatedFile {
@@ -174,9 +200,11 @@ impl File for GatedFile {
         self.inner.len()
     }
     fn set_len(&self, len: u64) -> pigeonhole_io::Result<()> {
+        self.grow_first(len)?;
         self.inner.set_len(len)
     }
     fn allocate(&self, offset: u64, len: u64) -> pigeonhole_io::Result<()> {
+        self.grow_first(offset + len)?;
         self.inner.allocate(offset, len)
     }
     fn lock(&self, byte: u64, mode: LockMode) -> pigeonhole_io::Result<()> {
@@ -202,6 +230,7 @@ impl Vfs for Gated {
             inner: self.inner.open(path, opts)?,
             pending: Arc::clone(&self.pending),
             fail: Arc::clone(&self.fail),
+            grow_first: Arc::clone(&self.grow_first),
         }))
     }
     fn remove(&self, path: &Path) -> pigeonhole_io::Result<()> {
@@ -363,6 +392,32 @@ fn a_failed_blocking_sync_or_write_poisons_the_stream() {
     wal.append(&batch(1, 10).record(), Durability::Buffered)
         .unwrap();
     wal.sync().unwrap();
+}
+
+/// #2284: the open-time segment's slot is added past the file's end after a separate length
+/// check. If the file grows between the two (nothing does today; a spares preparation
+/// started during an open would), the extension must leave that growth alone. Off Linux it
+/// was a `set_len` to the slot's end, which cut the file back, as #2279's allocate did.
+#[test]
+fn the_open_time_slot_extension_never_shortens_the_file() {
+    let gated = Gated::new(2284);
+    let vfs: VfsRef = gated.clone();
+    let o = opts(4, 1);
+    let grown = 3 * o.segment_size;
+    gated.grow_before_next_extension(grown);
+    let mut wal = WalStream::create(&vfs, db(), STREAM, DB_ID, o).unwrap();
+    assert_eq!(
+        file_len(&vfs),
+        grown,
+        "the extension kept the length it found"
+    );
+    // The stream works on, in the slot it took.
+    let t = wal
+        .append(&batch(1, 10).record(), Durability::GroupSync)
+        .unwrap();
+    wal.sync().unwrap();
+    gated.release();
+    assert!(wal.satisfies(&t));
 }
 
 /// Real files through the backend `PIGEONHOLE_IO` names: `uring` runs on io_uring (Linux;
