@@ -5134,6 +5134,16 @@ impl Engine {
         }
         failed
     }
+
+    /// How many threads are blocked waiting for this instance's failure or close
+    /// ([`Engine::wait_failed`], and a write's wait for a reply its shard dropped): an
+    /// inspection helper for tests, so one can fail or close the instance under a waiter
+    /// that is already waiting.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn failure_waiters(&self) -> usize {
+        self.inner.shared.failure.waiting()
+    }
 }
 
 /// A change-feed retention hold ([`Engine::hold_feed_retention`], D331): released when

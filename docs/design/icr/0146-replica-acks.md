@@ -190,7 +190,9 @@ The network API (`pigeonhole.v1`), additive, all in `cluster.proto`:
 - **Leaving:**
   - Once k replicas are healthy and the frontier has passed every write answered uncovered, each round carries `degraded_clear`, and writes wait for their acknowledgements as usual.
   - Once a majority echoes the clear, the fallback is over.
-  - Short again first: the clear is given up, and the start and its record are kept.
+  - **Short again (#2332):** the clear is given up, and the start is kept, but its record isn't. Once a round has carried the clear, the grantors that answered it may hold `CLEAR`, which overwrote their record of the start, so the owner's earlier record no longer means a majority holds it. Nothing is answered uncovered until a majority records the start again. A round starts at once to ask for it.
+  - A round's start counts only if no clear was handed to a round after it was taken. Rounds can overlap, so a round that carried the start across the clear could otherwise record it on echoes the clear has since overwritten.
+  - The clear's own echoes, counted after the owner went short again, end nothing.
 - **A grantor's records (simp724's M1, Q2):**
   - **First grant:** a grantor records `CLEAR` when it first grants a `replica_acks` partition at an epoch, so a partition with no record is only ever unknown.
   - **Order:** records compare by epoch first, then state. A lower epoch's round never changes one, so an old owner's late round can't lower what a promoted owner's rounds recorded.
@@ -202,6 +204,7 @@ The network API (`pigeonhole.v1`), additive, all in `cluster.proto`:
   - An owner that opens a partition whose own grantor record is `FLAGGED` at the current epoch and history resumes the fallback from that start.
   - It takes every write up to the partition's visible seqno at open as possibly answered uncovered, so it leaves only once the replicas hold them all.
   - The start is recorded again by the next round, which starts at once.
+  - **Without its own record (#2334):** an owner may have answered writes uncovered in an earlier run while its own record didn't say so (its write failed while two others made the majority, or the file was lost). It then relies on a grantor's unasked echo, which a fallback it enters before its first round never reads as one. So every fallback an owner enters takes the writes up to its visible seqno at open as possibly answered uncovered, whatever its start, and leaves only once the replicas hold them. For a fallback entered long after the open, the replicas are past that seqno by then, so it costs nothing.
   - A replica acknowledges its stored token's position (durable) as soon as a `FollowAcked` stream opens, not only after its next apply. So a reopened partition that stays idle still ends its fallback once its replicas reattach, without waiting for a write (simp724).
 - **Spanning transactions:**
   - The commit-time refusal is 2a's, whatever the policy.

@@ -1086,6 +1086,15 @@ fn an_open_retries_while_a_read_only_open_holds_the_file() {
     .unwrap();
     rt.block_on(async {
         give_c_p3(&ports).await;
+        // The open is under way before the reader goes, then meets its lock for a while:
+        // a sleep alone could end before c had started the open at all, and the open would
+        // then succeed with no retry (#2306).
+        eventually("p3 to be opening", async || {
+            p3_on_c(c)
+                .await
+                .is_some_and(|lp| lp.state() == LocalPartitionState::Opening)
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         drop(reader);
         eventually("p3 to serve once the reader is gone", async || {

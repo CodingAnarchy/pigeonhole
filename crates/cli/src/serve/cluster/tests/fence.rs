@@ -1711,10 +1711,25 @@ fn a_restarted_node_grants_nothing_in_its_start_grace_and_a_majority_still_serve
             status.grace_remaining_ms > 0 && status.grace_remaining_ms <= 1515,
             "{status:?}"
         );
+        // Still inside b's own grace when it serves: on a's and c's grants alone. The grace
+        // is read from the Status that first shows p2 serving, so nothing the test does
+        // after it counts against the grace. Without this, a p2 that served only once the
+        // grace ended would pass (#2306).
+        let mut grace = 0;
         eventually("p2 to serve on b", async || {
-            state(b, "p2").await == LocalPartitionState::Serving
+            let st = client(b)
+                .await
+                .status(StatusRequest::default())
+                .await
+                .unwrap()
+                .into_inner();
+            grace = st.grace_remaining_ms;
+            st.partitions
+                .iter()
+                .any(|lp| lp.id == "p2" && lp.state() == LocalPartitionState::Serving)
         })
         .await;
+        assert!(grace > 0, "p2 served only after b's own grace: {grace}");
         try_put(b, "hank", "1").await.unwrap();
         eventually("b's grace to end", async || {
             client(b)
@@ -3414,6 +3429,39 @@ fn an_orphaned_stamped_copy_bootstraps_again_once_added_back() {
     });
 }
 
+/// A move's command run through a writer just elected, again while it answers that the
+/// writer holds no writer lease, for up to [`FAILOVER_WINDOW`]: the new writer's lease can
+/// lapse between two of its rounds on a slow machine, before a map change or between its
+/// install and its push (simp724's failed run, 2026-11-30). Both answers are retryable, and
+/// a rerun of a move or of its abort resumes from whatever the map then records.
+///
+/// The second answer leaves the change's outcome unknown, so `done` is asked after each:
+/// when the change landed after all there is nothing to run again, and no report (`None`).
+/// One match covers both: the second answer ("ran out before the push") carries the first's
+/// text, "holds no writer lease", as its cause.
+async fn once_the_writer_is_leased(
+    what: &str,
+    run: impl AsyncFn() -> Result<crate::output::Report, crate::exit::Failure>,
+    done: impl AsyncFn() -> bool,
+) -> Option<crate::output::Report> {
+    let until = tokio::time::Instant::now() + FAILOVER_WINDOW;
+    loop {
+        match within(run()).await {
+            Ok(r) => return Some(r),
+            Err(e)
+                if e.message().contains("holds no writer lease")
+                    && tokio::time::Instant::now() < until =>
+            {
+                if done().await {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("{what}: {}", e.message()),
+        }
+    }
+}
+
 #[test]
 fn a_new_writer_finishes_or_aborts_a_whole_partition_move_its_old_writer_left() {
     // D332 PR 2 (the coordinator's test): `phdb cluster move p3 --to b` stops at COPYING,
@@ -3465,14 +3513,24 @@ fn a_new_writer_finishes_or_aborts_a_whole_partition_move_its_old_writer_left() 
                 "{step:?}: the elected map keeps the record"
             );
             if finish {
-                let r = within(super::super::moving::run(&args, "p3", "b", false, None))
-                    .await
-                    .unwrap_or_else(|e| panic!("{step:?}: the rerun: {}", e.message()));
-                assert_ne!(
-                    r.document["recorded"],
-                    serde_json::json!(first),
-                    "a fresh record"
-                );
+                let r = once_the_writer_is_leased(
+                    &format!("{step:?}: the rerun"),
+                    async || super::super::moving::run(&args, "p3", "b", false, None).await,
+                    async || {
+                        let m = map_of(c).await;
+                        super::super::moving::record_of(&m, "p3").is_none()
+                            && m.partitions.iter().any(|p| p.id == "p3" && p.node == "b")
+                    },
+                )
+                .await;
+                // No report when the move's last change landed with its outcome unknown.
+                if let Some(r) = r {
+                    assert_ne!(
+                        r.document["recorded"],
+                        serde_json::json!(first),
+                        "a fresh record"
+                    );
+                }
                 let m = map_of(c).await;
                 let p3 = m.partitions.iter().find(|p| p.id == "p3").unwrap();
                 assert_eq!(p3.node, "b", "{step:?}");
@@ -3482,9 +3540,12 @@ fn a_new_writer_finishes_or_aborts_a_whole_partition_move_its_old_writer_left() 
                 })
                 .await;
             } else {
-                within(super::super::moving::abort(&args, "p3"))
-                    .await
-                    .unwrap_or_else(|e| panic!("{step:?}: the abort: {}", e.message()));
+                once_the_writer_is_leased(
+                    &format!("{step:?}: the abort"),
+                    async || super::super::moving::abort(&args, "p3").await,
+                    async || record(c).await.is_none(),
+                )
+                .await;
                 assert!(record(c).await.is_none(), "{step:?}: the record went");
                 client(c)
                     .await

@@ -330,7 +330,7 @@ impl Server {
         ));
         if let Some(r) = &replica {
             let _guard = runtime.enter();
-            r.spawn(Arc::clone(&shared));
+            r.spawn(Arc::clone(&shared), None);
         }
         Self {
             url,

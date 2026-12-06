@@ -1080,7 +1080,7 @@ impl Node {
                 continue;
             };
             match mark {
-                Mark::From(from) => p.degraded_from = Some(from.into()),
+                Mark::From(from, _) => p.degraded_from = Some(from.into()),
                 Mark::Clear => p.degraded_clear = true,
             }
             marks.push((p.partition.clone(), mark, acks));
@@ -1134,6 +1134,12 @@ impl Node {
         }
         let nodes = crate::serve::acks::node_set(map);
         for (id, mark, acks) in marks {
+            #[cfg(test)]
+            if *mark == Mark::Clear
+                && super::seams::seam(&super::seams::LOSE_CLEAR_ECHOES, &self.dir)
+            {
+                continue;
+            }
             let mut echoed = 0usize;
             let mut lower: Option<Pos> = None;
             for g in answers
@@ -1142,7 +1148,7 @@ impl Node {
                 .filter(|g| g.partition == *id)
             {
                 match mark {
-                    Mark::From(from) => match g.degraded_from.as_ref().map(Pos::from) {
+                    Mark::From(from, _) => match g.degraded_from.as_ref().map(Pos::from) {
                         Some(e) if e == *from => echoed += 1,
                         Some(e) if e < *from => lower = Some(lower.map_or(e, |l| l.min(e))),
                         _ => {}
@@ -1242,6 +1248,10 @@ impl Node {
         self.grants.release(&req);
         #[cfg(test)]
         if drop_releases(&self.dir) {
+            RELEASES_DROPPED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((self.dir.clone(), req.parts[0].partition.clone()));
             return;
         }
         for n in map.nodes.into_iter().filter(|n| n.id != self.id) {
@@ -1504,9 +1514,17 @@ impl Node {
 
 /// A fault seam (tests): a node in a listed cluster directory sends its releases to no
 /// peer (its own grants still drop them), as if every one were lost: a planned move's new
-/// node then waits out the old node's grants.
+/// node then waits until each peer's grant to the old node ends without one. That is the
+/// old node's next lease round while it runs (the round no longer asks for the part, and a
+/// grant holds only what its last round asked for), and the grant's expiry otherwise.
 #[cfg(test)]
 pub(crate) static DROP_RELEASES: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Each release [`DROP_RELEASES`] kept from a node's peers, by the node's cluster directory
+/// and the part it named (#2306): a test that loses a release shows that one was lost.
+#[cfg(test)]
+pub(crate) static RELEASES_DROPPED: Mutex<Vec<(std::path::PathBuf, String)>> =
+    Mutex::new(Vec::new());
 
 /// A fault seam (tests): nodes acting as a build before D326 (1.2), by cluster directory:
 /// their `Cluster.Lease` and `Cluster.Release` answer `Unimplemented`, and their `Status`

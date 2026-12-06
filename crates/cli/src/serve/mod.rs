@@ -740,7 +740,7 @@ fn serve_shared(s: Serving<'_>, stderr: &mut dyn std::io::Write) -> Result<ExitS
         }
         if let Some(r) = &replica {
             let _ = writeln!(stderr, "phdb serve: a replica of {}", r.primary());
-            r.spawn(Arc::clone(&shared));
+            r.spawn(Arc::clone(&shared), Some(Arc::clone(&placement)));
         }
         if let Some(start) = start {
             start();

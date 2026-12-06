@@ -875,7 +875,11 @@ impl Node {
         }
         shrunk.keep();
         Resized::grow(resplit, &format!("replica of {id} opened")).await;
-        follower.spawn_on(service, shared.limits.stream_idle);
+        follower.spawn_on(
+            service,
+            shared.limits.stream_idle,
+            Some(Arc::clone(&server.placement)),
+        );
         Ok(())
     }
 
