@@ -181,6 +181,10 @@ pub trait File: Send + Sync + Debug {
     /// steps with its other length changes; another handle on the same file is not ordered
     /// with it. A write past the end that did not allocate its range first may still be cut
     /// by an allocate running at the same time, so allocate a range before writing into it.
+    ///
+    /// An empty range (`len` 0) reserves nothing. It grows the file to `offset` if it is
+    /// shorter, sparsely, under the same ordering: the way to extend a file that can never
+    /// cut it back, which a [`File::set_len`] after a length check can (#2284).
     fn allocate(&self, offset: u64, len: u64) -> Result<()>;
 
     /// Gives the filesystem back the blocks under `[offset, offset + len)`, keeping the

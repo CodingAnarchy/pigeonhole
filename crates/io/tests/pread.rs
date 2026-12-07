@@ -483,6 +483,32 @@ fn a_punched_range_gives_its_blocks_back() {
     }
 }
 
+/// #2284: an empty allocate grows the file to its offset without reserving the space, so a
+/// caller can extend a file sparsely with a call that never shrinks it. On macOS a non-empty
+/// allocate reserves its range (`F_PREALLOCATE`), which on APFS costs as much as writing it.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn an_empty_allocate_extends_the_file_without_reserving_it() {
+    use std::os::unix::fs::MetadataExt;
+    const MIB: u64 = 1 << 20;
+    let dir = TempDir::new("empty-allocate");
+    let path = dir.0.join(unique("sparse"));
+    let vfs = PreadVfs::new(1);
+    let file = vfs.open(&path, OpenOptions::read_write_create()).unwrap();
+    file.write_at(&[7u8; 4096], 0).unwrap();
+    file.allocate(64 * MIB, 0).unwrap();
+    file.sync_all().unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(meta.len(), 64 * MIB);
+    // A FUSE filesystem reports its own block counts.
+    if file.locality().unwrap() != pigeonhole_io::Locality::Fuse {
+        let held = meta.blocks() * 512;
+        assert!(held <= MIB, "an empty allocate reserved {held} bytes");
+    }
+    file.allocate(MIB, 0).unwrap();
+    assert_eq!(file.len().unwrap(), 64 * MIB, "and never shrinks");
+}
+
 /// #2279 on a real file (audit120): two threads grow one handle at once. One grows it by
 /// `BIG` (the shorter growth), the other by `SMALL` past that and writes a marker at its new
 /// end. Where `allocate` reads the length and then sets it (macOS after `F_PREALLOCATE`,

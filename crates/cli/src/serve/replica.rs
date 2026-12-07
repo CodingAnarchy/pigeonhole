@@ -740,6 +740,13 @@ pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static END_STREAM: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The tests' fault seam (#2358): a replica copy on the node over one of these directories
+/// finds its owner's stream ended at the peek after a message's events joined its run, as
+/// when the owner's connection drops right after it sent them. [`END_STREAM`] ends it only
+/// while the copy waits, when nothing is gathered.
+#[cfg(test)]
+pub(crate) static END_AT_PEEK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// The tests' seam: a replica copy on the node over one of these directories gathers runs
 /// at `replica_acks` 0 with these events and wait in place of [`COALESCE_EVENTS`] and
 /// [`COALESCE_WAIT`].
@@ -1799,11 +1806,11 @@ impl Replica {
                         Err(status) => halt_of(&status),
                         _ => Halt::Failed(format!("{} ended the stream", self.primary())),
                     };
-                    // A run held for more applies before the stream's end returns, as every
-                    // run it heard did before holding: an owner that died or was fenced
-                    // leaves this copy, promoted say, with every write it had received
-                    // (feed1248's S1 on #2313).
-                    if held.take().is_some() {
+                    // What the copy gathered applies before the stream's end returns: an
+                    // owner that died or was fenced leaves this copy, promoted say, with
+                    // every write it had received (feed1248's S1 on #2313). Held for more,
+                    // or not held because the peek after it found this end (#2358).
+                    if !run.events.is_empty() {
                         if let Err(halt) = self.apply_run(&db, &mut run).await {
                             return halt;
                         }
@@ -1869,7 +1876,7 @@ impl Replica {
             // `COALESCE_EVENTS` events or `COALESCE_WAIT` (item 3 on #2267).
             held = None;
             if !run.events.is_empty() {
-                peeked = ready(&mut stream);
+                peeked = self.peek_after_run(&mut stream);
                 if peeked.is_none() {
                     match self.hold_until(&run) {
                         Some(until) => {
@@ -2066,6 +2073,28 @@ impl Replica {
         }
         #[cfg(not(test))]
         stream.message().await
+    }
+
+    /// The peek at the latency bound, with a run gathered: the owner's next message if one is
+    /// ready now. In tests, the stream's end once the copy's node is listed in
+    /// [`END_AT_PEEK`].
+    fn peek_after_run(
+        &self,
+        stream: &mut tonic::Streaming<proto::ReplicationBatch>,
+    ) -> Option<Result<Option<proto::ReplicationBatch>, tonic::Status>> {
+        #[cfg(test)]
+        if let Upstream::Owner { node, .. } = &self.upstream
+            && node.upgrade().is_some_and(|n| {
+                END_AT_PEEK
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .any(|d| n.dir() == d)
+            })
+        {
+            return Some(Ok(None));
+        }
+        ready(stream)
     }
 
     /// Records into [`WATCHED`]'s entry for this copy's node, if a test listed it.

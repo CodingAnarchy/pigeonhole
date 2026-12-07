@@ -196,7 +196,8 @@ pub(crate) fn allocate(
 /// Preallocates `[offset, offset + len)` (`F_PREALLOCATE`, which reserves space past the
 /// physical end but leaves the length alone), then grows the length to cover it. All of it
 /// runs under the handle's length lock ([`super::hold_len`]): the reservation is sized from
-/// the length read first, and the growth sets the length from it (#2279).
+/// the length read first, and the growth sets the length from it (#2279). An empty range
+/// reserves nothing: it only grows the length to `offset` (#2284).
 #[cfg(target_vendor = "apple")]
 pub(crate) fn allocate(
     file: &fs::File,
@@ -211,6 +212,9 @@ pub(crate) fn allocate(
     let cur = file.metadata().map_err(|e| Error::os("stat", e))?.len();
     if end <= cur {
         return Ok(());
+    }
+    if len == 0 {
+        return extend(file, offset, 0);
     }
     let mut store = libc::fstore_t {
         fst_flags: libc::F_ALLOCATECONTIG,
