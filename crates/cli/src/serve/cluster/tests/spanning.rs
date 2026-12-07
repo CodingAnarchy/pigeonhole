@@ -1858,7 +1858,13 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
                     .iter()
                     .any(|f| f == crate::serve::cluster::REPLICATED_PREPARES_FEATURE);
                 let settled = m.partitions.iter().any(|p| {
-                    p.id == "p2" && p.replica_acks == k && p.replica_acks_failover.is_none()
+                    // Settled through its second step too (replicas_leaving cleared), so no
+                    // map of the writer's own lands during the promote below (#2387's Windows
+                    // CI, #2399).
+                    p.id == "p2"
+                        && p.replica_acks == k
+                        && p.replica_acks_failover.is_none()
+                        && p.replicas_leaving.is_empty()
                 });
                 let mut why = Vec::new();
                 for &port in &copies {
