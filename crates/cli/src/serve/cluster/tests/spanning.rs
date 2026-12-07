@@ -1559,7 +1559,20 @@ fn promoted_copy_completes(raise: bool) {
         )
         .await;
         settled(k).await;
-        let id = begin_spanning(a, "alice").await.unwrap();
+        // Retried while p1's lease is still being granted after the start (Windows CI on
+        // #2375 began before it).
+        let mut id = String::new();
+        eventually_why(
+            Duration::from_secs(30),
+            "a spanning transaction to begin",
+            async || {
+                id = begin_spanning(a, "alice")
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(())
+            },
+        )
+        .await;
         txn_write(
             a,
             &id,
