@@ -492,20 +492,27 @@ async fn promote_pass(
         ],
         Value::Null,
     );
-    // #2390: finished by the writer's map first: the coverage its event records, which is
-    // what this promote recorded in it unless it resumed another's.
-    let coverage = done.finished_by_another.unwrap_or(coverage);
+    // #2390: found finished (the writer's map at step 3's read, or a re-read after this
+    // run's own set errored): the coverage its event records, which is what this promote
+    // recorded in it unless it resumed another's.
+    let coverage = done.found_finished.map_or(coverage, |(_, c)| c);
     if coverage != Coverage::Unspecified {
         r.document
             .insert("coverage".into(), json!(coverage.describe()));
     }
-    if done.finished_by_another.is_some() {
+    if let Some((found, _)) = done.found_finished {
         r.document.insert(
             "finished_by".into(),
-            json!(
-                "the map's writer: it finished this pending promote first, as its duties do, \
-                 so this run's last map wasn't needed"
-            ),
+            json!(match found {
+                Found::AtRead => {
+                    "the map's writer: it finished this pending promote first, as its duties \
+                     do, so this run's last map wasn't needed"
+                }
+                Found::AfterSet => {
+                    "the map's writer, or this run's last map: its set reported an error, and \
+                     the map read after it shows the promote finished"
+                }
+            }),
         );
     }
     if !done.warnings.is_empty() {
@@ -801,9 +808,19 @@ pub(crate) struct Promoted {
     /// What the promote couldn't check, for the caller to report (#2152: no node reported
     /// its lease, so the time between the surveys of the old owner's grants went unbounded).
     pub(crate) warnings: Vec<String>,
-    /// #2390: another map finished this promote first (the writer finishing a pending
-    /// promote, as its duties do), with the coverage its event records.
-    pub(crate) finished_by_another: Option<Coverage>,
+    /// #2390: the map this run found finished, rather than the one it set: where, and the
+    /// coverage the promote's event records.
+    pub(crate) found_finished: Option<(Found, Coverage)>,
+}
+
+/// Where a promote found the map that finished it (#2390).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// At step 3's read: another map (the writer's duties finish a pending promote too).
+    AtRead,
+    /// On a re-read after step 3's set failed: another's map, or this run's own set that
+    /// reached the node and then errored (a timeout, a lost reply), cli692's nit on #2393.
+    AfterSet,
 }
 
 /// A planned map change: its version, and how many of its nodes hold it, the writer
@@ -1467,7 +1484,7 @@ pub(crate) async fn run(
             replica,
             map_version,
             warnings,
-            finished_by_another: Some(coverage),
+            found_finished: Some((Found::AtRead, coverage)),
         });
     }
     let Some(now) = m2.partitions.iter().find(|q| q.id == partition) else {
@@ -1580,7 +1597,7 @@ pub(crate) async fn run(
         }
         r => r,
     };
-    let mut finished_by_another = None;
+    let mut found_finished = None;
     let map_version = match set {
         Ok(set) => set.version,
         // #2390: the writer finishes a pending promote too, and may have set its finishing
@@ -1595,7 +1612,7 @@ pub(crate) async fn run(
             .and_then(|m| finished_in(&m, partition, to, target))
         {
             Some((version, coverage)) => {
-                finished_by_another = Some(coverage);
+                found_finished = Some((Found::AfterSet, coverage));
                 version
             }
             None => return Err(f),
@@ -1611,7 +1628,7 @@ pub(crate) async fn run(
         replica,
         map_version,
         warnings,
-        finished_by_another,
+        found_finished,
     })
 }
 
@@ -2269,7 +2286,10 @@ mod tests {
             }
         }));
         let done = block_on(run(&f, &three(), "p3", "b", &how)).unwrap();
-        assert_eq!(done.finished_by_another, Some(Coverage::Covered));
+        assert_eq!(
+            done.found_finished,
+            Some((Found::AfterSet, Coverage::Covered))
+        );
         let m = f.map.borrow();
         assert_eq!(done.map_version, m.map_version);
         assert_eq!((done.epoch, m.partitions[0].node.as_str()), (4, "b"));
@@ -2283,7 +2303,10 @@ mod tests {
         );
         f.finished_before_read.set(true);
         let done = block_on(run(&f, &three(), "p3", "b", &how)).unwrap();
-        assert_eq!(done.finished_by_another, Some(Coverage::Covered));
+        assert_eq!(
+            done.found_finished,
+            Some((Found::AtRead, Coverage::Covered))
+        );
         assert_eq!(done.map_version, f.map.borrow().map_version);
         // A promote that set its own last map says nothing of another's.
         let f = fake(
@@ -2292,7 +2315,7 @@ mod tests {
             Duration::from_millis(10),
         );
         let done = block_on(run(&f, &three(), "p3", "b", &how)).unwrap();
-        assert_eq!(done.finished_by_another, None);
+        assert_eq!(done.found_finished, None);
     }
 
     /// #2390: any other map in first still fails the promote with its conflict: one that
