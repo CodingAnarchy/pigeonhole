@@ -29,9 +29,9 @@
 //! The table lives in the serve layer, never in the engine: a partition at k = 0 with no
 //! `FollowAcked` stream pays two relaxed loads per write.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, oneshot};
@@ -215,6 +215,84 @@ pub(crate) struct ReplicaAcks {
     /// The node's lease rounds' kick (PR 2b): entering the fallback asks for a round now
     /// rather than at the next third of a lease. Set once at open.
     kick: std::sync::OnceLock<Arc<Notify>>,
+    /// The partition's one sweeper ([`sweep`], C3): it answers the waiting writes whose
+    /// timeout passed, or all of them at the lease's end, so a write arms no timer of its
+    /// own. Started by the first write that waits.
+    sweeping: AtomicBool,
+    /// Wakes the sweeper: a waiter with an earlier deadline than it sleeps for, the close,
+    /// and the drop. Its own `Arc`, so the sleeping sweeper holds no [`ReplicaAcks`].
+    sweep_kick: Arc<Notify>,
+}
+
+impl Drop for ReplicaAcks {
+    fn drop(&mut self) {
+        // The sweeper holds only a `Weak`: woken, it finds nothing to sweep and ends.
+        self.sweep_kick.notify_one();
+    }
+}
+
+/// What a waiting write is answered with ([`ReplicaAcks::wait`]): its acknowledgement
+/// count, or why it ended without k. A closed partition drops the sender instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Acked(u32),
+    Timeout,
+    Lease,
+}
+
+/// A write waiting for the frontier ([`Inner::waiters`]).
+#[derive(Debug)]
+struct Waiter {
+    pos: Pos,
+    /// When the timeout answers it, on the runtime's clock.
+    deadline: tokio::time::Instant,
+    tx: oneshot::Sender<Answer>,
+}
+
+/// [`Inner::uncovered`]: one entry per position, sorted, with when the first write at it
+/// began to wait. Writes arrive almost in position order, so an insert lands at or near
+/// the back, and the frontier removes a prefix.
+#[derive(Debug, Default)]
+struct Uncovered(VecDeque<(Pos, Instant)>);
+
+impl Uncovered {
+    /// Notes a write at `pos` that began at `now` (the earliest at a position is kept), up
+    /// to [`PENDING_CAP`] positions: past it a write isn't added, which only keeps the
+    /// lowest positions, the ones health reads.
+    fn note(&mut self, pos: Pos, now: Instant) {
+        if self.0.len() >= PENDING_CAP {
+            return;
+        }
+        let at = self.0.partition_point(|&(p, _)| p < pos);
+        if self.0.get(at).is_none_or(|&(p, _)| p != pos) {
+            self.0.insert(at, (pos, now));
+        }
+    }
+
+    /// The lowest uncovered position, and when its first write began.
+    fn first(&self) -> Option<(Pos, Instant)> {
+        self.0.front().copied()
+    }
+
+    /// The frontier reached `f`: every position at or below it is covered.
+    fn covered_to(&mut self, f: Pos) {
+        let n = self.0.partition_point(|&(p, _)| p <= f);
+        self.0.drain(..n);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    fn positions(&self) -> Vec<Pos> {
+        self.0.iter().map(|&(p, _)| p).collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -232,15 +310,21 @@ struct Inner {
     /// The k-th highest position the counted replicas acknowledged (the highest at
     /// k = 0, for the metrics): every write at or below it is covered.
     frontier: Option<Pos>,
-    /// Writes waiting for the frontier, by their position, each with when it began.
-    waiters: BTreeMap<Pos, Vec<(oneshot::Sender<u32>, Instant)>>,
+    /// Writes waiting for the frontier, sorted by position (in arrival order at one
+    /// position). Each holds only its answer's sender and its deadline: the one sweeper
+    /// times them out (C3), and the frontier answers a prefix.
+    waiters: VecDeque<Waiter>,
+    /// The earliest deadline the sweeper must wake for: at most every waiter's (a waiter
+    /// answered since may have set it, which costs the sweeper one look). `None` with none
+    /// waiting.
+    next_deadline: Option<tokio::time::Instant>,
     /// Every write that waited and isn't covered yet, by position, with when it began to
     /// wait (the earliest at a position). One that timed out or was answered otherwise
     /// stays here until the frontier passes it, so a replica that stopped acknowledging
     /// reads as unhealthy (§7) though no write waits on it any more (simp724's N1 on
     /// #2238). At most [`PENDING_CAP`]: past it a write isn't added, which only keeps the
     /// lowest positions, the ones health reads.
-    uncovered: BTreeMap<Pos, Instant>,
+    uncovered: Uncovered,
     /// The partition closed here: no write waits any more.
     closed: bool,
     /// The partition's visible seqno when it opened here ([`ReplicaAcks::opened_at`]): an
@@ -475,7 +559,11 @@ impl ReplicaAcks {
     /// when it woke; 0 at once at k = 0. `OutcomeUnknown` when the timeout passes first,
     /// when `gate`'s lease ends first, or when the partition closes: the commit is durable
     /// and visible here, but a failover may lose it until replicas hold it.
-    pub(crate) async fn wait(&self, pos: Pos, gate: &WriteGate) -> Result<u32, ApiError> {
+    pub(crate) async fn wait(
+        self: &Arc<Self>,
+        pos: Pos,
+        gate: &Arc<WriteGate>,
+    ) -> Result<u32, ApiError> {
         // D335 PR 3b: pairs with `configure`'s fence (feed1248's S2 on #2312). The commit is
         // visible by now, so a configure that stores a new k after this read of the old one
         // reads a visible seqno that includes it.
@@ -485,7 +573,7 @@ impl ReplicaAcks {
             return Ok(0);
         }
         let partition = gate.partition();
-        let (mut rx, timeout) = {
+        let (rx, timeout, kick) = {
             let mut inner = self.lock();
             let timeout = inner.config.timeout;
             if inner.closed {
@@ -499,59 +587,44 @@ impl ReplicaAcks {
             if inner.fallback_now(pos, now) {
                 return Ok(inner.answer_uncovered(pos, now));
             }
-            let (tx, rx) = oneshot::channel();
-            inner.waiters.entry(pos).or_default().push((tx, now));
-            if inner.uncovered.len() < PENDING_CAP {
-                inner.uncovered.entry(pos).or_insert(now);
-            }
-            (rx, timeout)
-        };
-        let deadline = tokio::time::Instant::now() + timeout;
-        let lost = loop {
-            let ended = gate.ended();
-            tokio::pin!(ended);
-            ended.as_mut().enable();
+            inner.uncovered.note(pos, now);
+            // Its lease already over: answered as the sweeper answers a lease's end.
             if !gate.leased() {
-                break Lost::Lease;
-            }
-            let left = gate.lease_remaining();
-            tokio::select! {
-                woke = &mut rx => {
-                    return woke.map_err(|_| closed(partition));
-                }
-                () = tokio::time::sleep_until(deadline) => break Lost::Timeout,
-                // The lease's end on the clock: checked again, as a renewal may have moved it.
-                () = tokio::time::sleep(left) => {}
-                () = &mut ended => {}
-            }
-        };
-        drop(rx);
-        let mut inner = self.lock();
-        if let Some(ws) = inner.waiters.get_mut(&pos) {
-            ws.retain(|(tx, _)| !tx.is_closed());
-            if ws.is_empty() {
-                inner.waiters.remove(&pos);
-            }
-        }
-        Err(match lost {
-            Lost::Timeout => {
-                inner.timeouts += 1;
-                ApiError::outcome_unknown(format!(
-                    "partition {partition:?}: the write committed on its owner, but {k} of its \
-                     replicas didn't acknowledge it within {timeout:?} \
-                     (--cluster-replica-ack-timeout-ms): it may be lost to a failover until \
-                     they do. Read it back before you retry"
-                ))
-            }
-            Lost::Lease => {
                 inner.lease_lost += 1;
-                ApiError::outcome_unknown(format!(
-                    "partition {partition:?}'s lease on this node ended while the write \
-                     waited for {k} replicas to acknowledge it: it may or may not be kept \
-                     after a failover. Read it back from the partition's node before you retry"
-                ))
+                return Err(lease_lost(partition, k));
             }
-        })
+            let deadline = tokio::time::Instant::now() + timeout;
+            let (tx, rx) = oneshot::channel();
+            let kick = inner.register(Waiter { pos, deadline, tx });
+            (rx, timeout, kick)
+        };
+        self.start_sweeper(gate);
+        if kick {
+            self.sweep_kick.notify_one();
+        }
+        match rx.await {
+            Ok(Answer::Acked(n)) => Ok(n),
+            Ok(Answer::Timeout) => Err(ApiError::outcome_unknown(format!(
+                "partition {partition:?}: the write committed on its owner, but {k} of its \
+                 replicas didn't acknowledge it within {timeout:?} \
+                 (--cluster-replica-ack-timeout-ms): it may be lost to a failover until \
+                 they do. Read it back before you retry"
+            ))),
+            Ok(Answer::Lease) => Err(lease_lost(partition, k)),
+            Err(_) => Err(closed(partition)),
+        }
+    }
+
+    /// Starts the partition's sweeper ([`sweep`]) once, on the first write that waits,
+    /// with that write's gate: the partition's own, which lives as long as this table.
+    fn start_sweeper(self: &Arc<Self>, gate: &Arc<WriteGate>) {
+        if self.sweeping.load(Ordering::Relaxed) || self.sweeping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let acks = Arc::downgrade(self);
+        let kick = Arc::clone(&self.sweep_kick);
+        let gate = Arc::clone(gate);
+        tokio::spawn(sweep(acks, kick, gate));
     }
 
     /// The partition closes here: every waiting write answers `OutcomeUnknown`, and no
@@ -560,6 +633,10 @@ impl ReplicaAcks {
         let mut inner = self.lock();
         inner.closed = true;
         inner.waiters.clear();
+        inner.next_deadline = None;
+        drop(inner);
+        // The sweeper sees the close and ends.
+        self.sweep_kick.notify_one();
     }
 
     /// `Cluster.Status`'s `acked_position` (the frontier) and `healthy_replicas` (§7),
@@ -844,10 +921,55 @@ pub(crate) struct Rendered {
     degraded_total: String,
 }
 
-/// Why a write's wait ended without its acknowledgements.
-enum Lost {
-    Timeout,
-    Lease,
+/// The answer of a write whose partition's lease ended while it waited, or before.
+fn lease_lost(partition: &str, k: u32) -> ApiError {
+    ApiError::outcome_unknown(format!(
+        "partition {partition:?}'s lease on this node ended while the write \
+         waited for {k} replicas to acknowledge it: it may or may not be kept \
+         after a failover. Read it back from the partition's node before you retry"
+    ))
+}
+
+/// The partition's sweeper (C3): one task per partition in place of two timers per waiting
+/// write. It sleeps until the earliest deadline among the waiters, the lease's end on the
+/// clock, the gate's end, or a kick; then, under the table's lock, it answers every waiter
+/// whose timeout passed, or every waiter if the lease is over. The frontier answers
+/// waiters under the same lock, so a write gets exactly one answer, as with a `select!`
+/// per write. It holds the table only while it looks, and ends once the table is closed or
+/// dropped.
+async fn sweep(acks: Weak<ReplicaAcks>, kick: Arc<Notify>, gate: Arc<WriteGate>) {
+    loop {
+        let ended = gate.ended();
+        tokio::pin!(ended);
+        ended.as_mut().enable();
+        let (deadline, waiting) = {
+            let Some(acks) = acks.upgrade() else { return };
+            let mut inner = acks.lock();
+            if inner.closed {
+                return;
+            }
+            inner.look(tokio::time::Instant::now(), gate.leased())
+        };
+        if !waiting {
+            // Nothing to time out, and a lease's end answers nothing: only a new waiter
+            // (or the close, or the drop) wakes it.
+            kick.notified().await;
+            continue;
+        }
+        let left = gate.lease_remaining();
+        tokio::select! {
+            () = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+            // The lease's end on the clock: looked at again, as a renewal may have moved it.
+            () = tokio::time::sleep(left) => {}
+            () = &mut ended => {}
+            () = kick.notified() => {}
+        }
+    }
 }
 
 fn closed(partition: &str) -> ApiError {
@@ -909,10 +1031,80 @@ impl Inner {
         if let Some(d) = self.degraded.as_mut() {
             d.last_uncovered = Some(d.last_uncovered.map_or(pos, |l| l.max(pos)));
         }
-        if self.uncovered.len() < PENDING_CAP {
-            self.uncovered.entry(pos).or_insert(now);
-        }
+        self.uncovered.note(pos, now);
         self.acked_at(pos)
+    }
+
+    /// Adds a waiting write, kept in position order (arrival order at one position;
+    /// positions arrive almost in order, so this lands at or near the back). Whether the
+    /// sweeper must be kicked: it sleeps for the earliest deadline it knows, so only one
+    /// earlier than that (the first waiter's, or a timeout an install lowered) wakes it.
+    fn register(&mut self, w: Waiter) -> bool {
+        let deadline = w.deadline;
+        let at = self.waiters.partition_point(|x| x.pos <= w.pos);
+        self.waiters.insert(at, w);
+        let kick = self.next_deadline.is_none_or(|d| deadline < d);
+        if kick {
+            self.next_deadline = Some(deadline);
+        }
+        kick
+    }
+
+    /// The sweeper's look at `now`, under the lock: the waiters past their deadline answer
+    /// the timeout, or all of them the lease's end (`leased` false). Then what it sleeps
+    /// for: the earliest deadline left, and whether anything waits. With nothing waiting it
+    /// forgets the deadline it knew, so the next waiter's, however late, kicks it: a stale
+    /// one kept would leave that waiter unswept.
+    fn look(
+        &mut self,
+        now: tokio::time::Instant,
+        leased: bool,
+    ) -> (Option<tokio::time::Instant>, bool) {
+        if leased {
+            self.expire(now);
+        } else {
+            self.lease_ended();
+        }
+        if self.waiters.is_empty() {
+            self.next_deadline = None;
+        }
+        (self.next_deadline, !self.waiters.is_empty())
+    }
+
+    /// The sweeper's look at `now`: every waiter whose deadline passed answers the timeout,
+    /// counted unless its write stopped waiting (its call ended first, as a dropped
+    /// `select!` never counted it); then the earliest deadline left.
+    fn expire(&mut self, now: tokio::time::Instant) {
+        if self.next_deadline.is_none_or(|d| d > now) {
+            return;
+        }
+        let mut next: Option<tokio::time::Instant> = None;
+        let mut i = 0;
+        while i < self.waiters.len() {
+            if self.waiters[i].deadline <= now {
+                let w = self.waiters.remove(i).expect("in range");
+                if !w.tx.is_closed() {
+                    self.timeouts += 1;
+                }
+                let _ = w.tx.send(Answer::Timeout);
+            } else {
+                let d = self.waiters[i].deadline;
+                next = Some(next.map_or(d, |n| n.min(d)));
+                i += 1;
+            }
+        }
+        self.next_deadline = next;
+    }
+
+    /// The lease ended: every waiter answers so, counted as [`expire`](Self::expire) counts.
+    fn lease_ended(&mut self) {
+        for w in std::mem::take(&mut self.waiters) {
+            if !w.tx.is_closed() {
+                self.lease_lost += 1;
+            }
+            let _ = w.tx.send(Answer::Lease);
+        }
+        self.next_deadline = None;
     }
 
     /// The start just recorded: every write waiting at or past it is answered uncovered,
@@ -924,12 +1116,11 @@ impl Inner {
         if !self.fallback_now(from, now) {
             return;
         }
-        let waiting: Vec<Pos> = self.waiters.range(from..).map(|(p, _)| *p).collect();
-        for pos in waiting {
-            let n = self.answer_uncovered(pos, now);
-            for (tx, _) in self.waiters.remove(&pos).unwrap_or_default() {
-                let _ = tx.send(n);
-            }
+        let at = self.waiters.partition_point(|w| w.pos < from);
+        let waiting = self.waiters.split_off(at);
+        for w in waiting {
+            let n = self.answer_uncovered(w.pos, now);
+            let _ = w.tx.send(Answer::Acked(n));
         }
     }
 
@@ -970,20 +1161,18 @@ impl Inner {
         if let Some(f) = self.frontier
             && self.config.k > 0
         {
-            while let Some(first) = self.waiters.first_entry()
-                && *first.key() <= f
-            {
-                let (pos, ws) = first.remove_entry();
-                let n = self.acked_at(pos);
-                for (tx, _) in ws {
-                    let _ = tx.send(n);
-                }
+            // One count per position: the writes at one position wait in a row.
+            let mut last: Option<(Pos, u32)> = None;
+            while self.waiters.front().is_some_and(|w| w.pos <= f) {
+                let w = self.waiters.pop_front().expect("just checked");
+                let n = match last {
+                    Some((p, n)) if p == w.pos => n,
+                    _ => self.acked_at(w.pos),
+                };
+                last = Some((w.pos, n));
+                let _ = w.tx.send(Answer::Acked(n));
             }
-            while let Some(first) = self.uncovered.first_entry()
-                && *first.key() <= f
-            {
-                first.remove();
-            }
+            self.uncovered.covered_to(f);
         }
         if self.config.k == 0 {
             self.uncovered.clear();
@@ -1005,7 +1194,7 @@ impl Inner {
     /// [`STALL`] ago for a position past its last acknowledgement, and it acknowledged
     /// nothing new in that time.
     fn is_healthy(&self, e: &Entry, now: Instant) -> bool {
-        let Some((&pos, &since)) = self.uncovered.first_key_value() else {
+        let Some((pos, since)) = self.uncovered.first() else {
             return true;
         };
         let stalled = now.saturating_duration_since(since) >= STALL
@@ -1418,6 +1607,240 @@ mod tests {
         assert_eq!(out.lease_lost, "{partition=\"p1\"} 1\n");
     }
 
+    /// C3: the partition's one sweeper answers every waiter whose timeout passed, each
+    /// counted once, and leaves none behind; a write at a position the frontier reaches
+    /// before its deadline is answered by the frontier, not the sweeper.
+    #[tokio::test]
+    async fn one_sweeper_times_out_every_waiter_and_counts_each_once() {
+        let acks = configured(1, &["a"]);
+        let gate = leased_gate();
+        let a = acks.attach("a");
+        acks.configure(
+            AckConfig {
+                timeout: Duration::from_millis(30),
+                ..config(1, &["a"], 2)
+            },
+            || Pos::commit(0),
+        );
+        let spawn = |seqno: u64| {
+            let acks = Arc::clone(&acks);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { acks.wait(Pos::commit(seqno), &gate).await })
+        };
+        let waiting: Vec<_> = [3, 1, 2, 4].into_iter().map(spawn).collect();
+        tokio::task::yield_now().await;
+        // 1 is covered before its deadline: answered by the frontier.
+        a.ack(Pos::commit(1));
+        let mut answers = Vec::new();
+        for w in waiting {
+            answers.push(w.await.unwrap().map_err(|e| e.code));
+        }
+        assert_eq!(
+            answers,
+            [
+                Err("OutcomeUnknown".to_owned()),
+                Ok(1),
+                Err("OutcomeUnknown".to_owned()),
+                Err("OutcomeUnknown".to_owned()),
+            ]
+        );
+        assert!(acks.lock().waiters.is_empty());
+        let mut out = Rendered::default();
+        acks.render("p1", &mut out);
+        assert_eq!(out.timeouts, "{partition=\"p1\"} 3\n");
+    }
+
+    /// C3: a timeout an install lowers applies to the writes that wait from then on, and
+    /// the sweeper, sleeping for an earlier waiter's longer deadline, is woken for it; the
+    /// earlier waiter keeps its own deadline and is still answered by the frontier.
+    #[tokio::test]
+    async fn a_lowered_timeout_wakes_the_sweeper_for_the_earlier_deadline() {
+        let acks = configured(1, &["a"]);
+        let gate = leased_gate();
+        let a = acks.attach("a");
+        let long = {
+            let acks = Arc::clone(&acks);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { acks.wait(Pos::commit(1), &gate).await })
+        };
+        tokio::task::yield_now().await;
+        acks.configure(
+            AckConfig {
+                timeout: Duration::from_millis(20),
+                ..config(1, &["a"], 2)
+            },
+            || Pos::commit(0),
+        );
+        let started = tokio::time::Instant::now();
+        let e = tokio::time::timeout(Duration::from_secs(5), acks.wait(Pos::commit(2), &gate))
+            .await
+            .expect("the sweeper woke for the lowered timeout")
+            .unwrap_err();
+        assert_eq!(e.code, "OutcomeUnknown", "{e:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            !long.is_finished(),
+            "the first write keeps its own deadline"
+        );
+        a.ack(Pos::commit(1));
+        assert_eq!(long.await.unwrap().unwrap(), 1);
+    }
+
+    /// C3: writes answered by the frontier, a lowered timeout's earlier deadline among them,
+    /// leave the sweeper ready for the next write, which is still swept at its timeout. (The
+    /// idle look's own rule is pinned without the scheduler by
+    /// `an_idle_look_forgets_its_deadline_so_the_next_waiter_kicks`.)
+    #[tokio::test]
+    async fn a_write_after_the_sweeper_went_idle_still_times_out() {
+        let acks = configured(1, &["a"]);
+        let gate = leased_gate();
+        let a = acks.attach("a");
+        let spawn = |seqno: u64| {
+            let acks = Arc::clone(&acks);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { acks.wait(Pos::commit(seqno), &gate).await })
+        };
+        // A first write at the 30 s timeout: the sweeper starts and sleeps for its deadline.
+        let first = spawn(1);
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        a.ack(Pos::commit(1));
+        assert_eq!(first.await.unwrap().unwrap(), 1);
+        // A shorter timeout: the next write's earlier deadline kicks the sweeper, and the
+        // frontier answers it before the sweeper runs.
+        acks.configure(
+            AckConfig {
+                timeout: Duration::from_millis(30),
+                ..config(1, &["a"], 2)
+            },
+            || Pos::commit(0),
+        );
+        let kicked = spawn(2);
+        tokio::task::yield_now().await;
+        a.ack(Pos::commit(2));
+        assert_eq!(kicked.await.unwrap().unwrap(), 1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Its deadline is later than the kicked write's.
+        let e = tokio::time::timeout(Duration::from_secs(2), acks.wait(Pos::commit(3), &gate))
+            .await
+            .expect("swept, not left waiting")
+            .unwrap_err();
+        assert_eq!(e.code, "OutcomeUnknown", "{e:?}");
+    }
+
+    /// C3: a write whose call ended before its timeout (the caller went away) isn't counted
+    /// as timed out, as a dropped `select!` never counted it; nor at the lease's end.
+    #[tokio::test]
+    async fn a_wait_its_caller_dropped_isnt_counted() {
+        let acks = configured(1, &["a"]);
+        let gate = leased_gate();
+        let _a = acks.attach("a");
+        acks.configure(
+            AckConfig {
+                timeout: Duration::from_millis(20),
+                ..config(1, &["a"], 2)
+            },
+            || Pos::commit(0),
+        );
+        let dropped = {
+            let acks = Arc::clone(&acks);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { acks.wait(Pos::commit(1), &gate).await })
+        };
+        tokio::task::yield_now().await;
+        dropped.abort();
+        let _ = dropped.await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // A second, still waiting, at the lease's end: counted; the first never is.
+        let waiting = {
+            let acks = Arc::clone(&acks);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { acks.wait(Pos::commit(2), &gate).await })
+        };
+        tokio::task::yield_now().await;
+        gate.lapse();
+        let e = waiting.await.unwrap().unwrap_err();
+        assert!(e.message.contains("lease"), "{e:?}");
+        assert!(acks.lock().waiters.is_empty());
+        let mut out = Rendered::default();
+        acks.render("p1", &mut out);
+        assert_eq!(out.timeouts, "{partition=\"p1\"} 0\n");
+        assert_eq!(out.lease_lost, "{partition=\"p1\"} 1\n");
+    }
+
+    /// C3: the lease's end answers every waiting write at once, through the one sweeper;
+    /// a write that comes after it is answered so at once, without waiting.
+    #[tokio::test]
+    async fn the_leases_end_answers_every_waiter() {
+        let acks = configured(1, &["a"]);
+        let gate = leased_gate();
+        let _a = acks.attach("a");
+        let waiting: Vec<_> = (1..=3)
+            .map(|seqno| {
+                let acks = Arc::clone(&acks);
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move { acks.wait(Pos::commit(seqno), &gate).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        gate.lapse();
+        for w in waiting {
+            let e = w.await.unwrap().unwrap_err();
+            assert!(e.message.contains("lease"), "{e:?}");
+        }
+        let e = acks.wait(Pos::commit(4), &gate).await.unwrap_err();
+        assert!(e.message.contains("lease"), "{e:?}");
+        let mut out = Rendered::default();
+        acks.render("p1", &mut out);
+        assert_eq!(out.lease_lost, "{partition=\"p1\"} 4\n");
+        // Each waiting write was uncovered for health as it began, as before.
+        assert_eq!(
+            acks.lock().uncovered.positions(),
+            (1..=4).map(Pos::commit).collect::<Vec<_>>()
+        );
+    }
+
+    /// C3: a look that finds nothing waiting forgets the deadline the sweeper knew, so the
+    /// next waiter kicks it even with a later deadline. Kept, that stale deadline (still
+    /// ahead) would let the waiter go unkicked, and the idle sweeper, waiting only for a
+    /// kick, would never time it out.
+    #[test]
+    fn an_idle_look_forgets_its_deadline_so_the_next_waiter_kicks() {
+        let mut inner = Inner::default();
+        let t0 = tokio::time::Instant::now();
+        let waiter = |seqno: u64, after: u64| {
+            let (tx, rx) = oneshot::channel();
+            (
+                Waiter {
+                    pos: Pos::commit(seqno),
+                    deadline: t0 + Duration::from_millis(after),
+                    tx,
+                },
+                rx,
+            )
+        };
+        let (w, _rx1) = waiter(1, 1000);
+        assert!(inner.register(w), "the first waiter kicks");
+        let (w, _rx2) = waiter(2, 2000);
+        assert!(!inner.register(w), "a later deadline doesn't");
+        // The frontier answered both before the sweeper looked.
+        inner.waiters.clear();
+        assert_eq!(inner.look(t0, true), (None, false));
+        let (w, _rx3) = waiter(3, 3000);
+        assert!(
+            inner.register(w),
+            "after an idle look, the next waiter kicks"
+        );
+        assert_eq!(
+            inner.look(t0, true),
+            (Some(t0 + Duration::from_millis(3000)), true)
+        );
+    }
+
     #[tokio::test]
     async fn a_close_answers_every_waiter() {
         let acks = configured(1, &["a"]);
@@ -1463,7 +1886,7 @@ mod tests {
             "idle: healthy on its stream"
         );
         // A write that waited past STALL, and timed out: still uncovered.
-        inner.uncovered.insert(Pos::commit(2), long_ago);
+        inner.uncovered.note(Pos::commit(2), long_ago);
         assert_eq!(
             inner.healthy(Instant::now()),
             0,
@@ -1492,17 +1915,14 @@ mod tests {
             for e in inner.nodes.values_mut() {
                 e.moved = long_ago;
             }
-            inner.uncovered.insert(Pos::commit(2), long_ago);
-            inner.uncovered.insert(Pos::commit(3), long_ago);
+            inner.uncovered.note(Pos::commit(2), long_ago);
+            inner.uncovered.note(Pos::commit(3), long_ago);
             assert_eq!(inner.healthy(Instant::now()), 0);
         }
         // a covers 2 (the frontier at k = 1): a moved, b didn't, and 3 is still uncovered.
         a.ack(Pos::commit(2));
         let inner = acks.lock();
-        assert_eq!(
-            inner.uncovered.keys().copied().collect::<Vec<_>>(),
-            [Pos::commit(3)]
-        );
+        assert_eq!(inner.uncovered.positions(), [Pos::commit(3)]);
         assert_eq!(inner.healthy(Instant::now()), 1, "a alone: b still stalled");
         drop(inner);
         drop(b);
@@ -1601,7 +2021,7 @@ mod tests {
             let long_ago = Instant::now() - STALL - Duration::from_millis(1);
             let mut inner = acks.lock();
             inner.nodes.get_mut("a").unwrap().moved = long_ago;
-            inner.uncovered.insert(Pos::commit(4), long_ago);
+            inner.uncovered.note(Pos::commit(4), long_ago);
         }
         acks.admit("p1").unwrap();
         let from = Pos { seqno: 3, n: 1 };
