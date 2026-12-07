@@ -541,6 +541,9 @@ pub(super) struct Start<'a> {
     pub with: Option<WithRecord<'a>>,
     /// Called once the record has landed, with its id: the move has started.
     pub on_started: Option<&'a (dyn Fn(&str) + Sync)>,
+    /// D335 PR 3c, a range move's: go ahead into a partition that covers its writes on fewer
+    /// replicas (`--allow-uncovered`; never the balancer's).
+    pub allow_uncovered: bool,
 }
 
 /// [`run`], started as `start` says.

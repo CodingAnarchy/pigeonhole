@@ -17778,6 +17778,9 @@ impl serde::Serialize for MoveStatus {
         if self.source_head_seqno != 0 {
             len += 1;
         }
+        if self.acks_target.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.MoveStatus", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -17834,6 +17837,9 @@ impl serde::Serialize for MoveStatus {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("source_head_seqno", ToString::to_string(&self.source_head_seqno).as_str())?;
         }
+        if let Some(v) = self.acks_target.as_ref() {
+            struct_ser.serialize_field("acks_target", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -17867,6 +17873,8 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
             "followerWaiting",
             "source_head_seqno",
             "sourceHeadSeqno",
+            "acks_target",
+            "acksTarget",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -17886,6 +17894,7 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
             Dropped,
             FollowerWaiting,
             SourceHeadSeqno,
+            AcksTarget,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -17922,6 +17931,7 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
                             "dropped" => Ok(GeneratedField::Dropped),
                             "followerWaiting" | "follower_waiting" => Ok(GeneratedField::FollowerWaiting),
                             "sourceHeadSeqno" | "source_head_seqno" => Ok(GeneratedField::SourceHeadSeqno),
+                            "acksTarget" | "acks_target" => Ok(GeneratedField::AcksTarget),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -17956,6 +17966,7 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
                 let mut dropped__ = None;
                 let mut follower_waiting__ = None;
                 let mut source_head_seqno__ = None;
+                let mut acks_target__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -18056,6 +18067,12 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::AcksTarget => {
+                            if acks_target__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("acksTarget"));
+                            }
+                            acks_target__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(MoveStatus {
@@ -18074,6 +18091,7 @@ impl<'de> serde::Deserialize<'de> for MoveStatus {
                     dropped: dropped__.unwrap_or_default(),
                     follower_waiting: follower_waiting__.unwrap_or_default(),
                     source_head_seqno: source_head_seqno__.unwrap_or_default(),
+                    acks_target: acks_target__,
                 })
             }
         }

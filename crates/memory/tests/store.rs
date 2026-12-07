@@ -540,3 +540,65 @@ fn link_types_and_weights_are_checked() {
     check(&store, "weights");
     db.close().unwrap();
 }
+
+#[test]
+fn a_given_creation_time_is_the_memorys_on_every_path() {
+    // ICR 0151: `Memory::created_us` sets the id's time and the source's, in `remember`,
+    // `remember_in` and `prepare_remember`; a merge keeps the existing memory's time.
+    let dir = pigeonhole::doc_support::temp_dir();
+    let db = open(&dir);
+    let store = pinned(&db);
+    let ns = "agent:alice";
+    let (t1, t2, t3, t4) = (
+        1_600_000_000_000_000,
+        1_600_000_001_000_000,
+        1_600_000_002_000_000,
+        1_600_000_003_000_000,
+    );
+    let one = Memory::new("one").embedding(emb(0.1)).source("import-1");
+    let a = store.remember(ns, one.created_us(t1)).unwrap();
+    let Remembered::New(a) = a else {
+        panic!("{a:?}")
+    };
+    assert_eq!(a.created_us(), t1);
+    let m = store.get(&a).unwrap().unwrap();
+    assert_eq!(m.sources[0].at_us, t1);
+
+    let mut txn = db.transaction().unwrap();
+    let b = store
+        .remember_in(
+            &mut txn,
+            ns,
+            Memory::new("two").embedding(emb(0.2)).created_us(t2),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(b.id().created_us(), t2);
+
+    let p = store
+        .prepare_remember(ns, Memory::new("three").embedding(emb(0.3)).created_us(t3))
+        .unwrap();
+    let mut txn = db.transaction().unwrap();
+    let c = store.remember_prepared_in(&mut txn, &p).unwrap();
+    txn.commit().unwrap();
+    store.settle();
+    assert_eq!(c.id().created_us(), t3);
+
+    // The same text again, dated later: merged into `a`, which keeps t1; the new source
+    // has t4.
+    let again = Memory::new("one").embedding(emb(0.1)).source("import-2");
+    let r = store.remember(ns, again.created_us(t4)).unwrap();
+    assert_eq!(r, Remembered::Merged(a.clone()));
+    let m = store.get(&a).unwrap().unwrap();
+    let at: Vec<_> = m
+        .sources
+        .iter()
+        .map(|s| (s.name.as_str(), s.at_us))
+        .collect();
+    assert!(
+        at.contains(&("import-1", t1)) && at.contains(&("import-2", t4)),
+        "{at:?}"
+    );
+    check(&store, "given creation times");
+    db.close().unwrap();
+}
