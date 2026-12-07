@@ -253,6 +253,9 @@ pub(crate) struct FollowBatches {
     /// A cluster partition's: delivered only while it holds its lease (D328's M1, D326), so
     /// a deposed owner, cut off from the cluster but not from its replica, stops feeding it.
     lease: Option<super::lease::DeliveryLease>,
+    /// D335 PR 4b: a `FollowAcked` stream's prepares, which its entry in the partition's
+    /// acknowledgements takes ([`ReplicaAcks::attach`](super::acks::ReplicaAcks::attach)).
+    prepares: Option<Arc<super::acks::PrepareStream>>,
 }
 
 impl std::fmt::Debug for FollowBatches {
@@ -272,6 +275,11 @@ impl FollowBatches {
     pub(crate) fn leased(mut self, gate: Arc<super::gate::WriteGate>) -> Result<Self, ApiError> {
         self.lease = Some(super::lease::DeliveryLease::new(gate)?);
         Ok(self)
+    }
+
+    /// D335 PR 4b: the stream's prepares, if its feed delivers them.
+    pub(crate) fn prepares(&self) -> Option<&super::acks::PrepareStream> {
+        self.prepares.as_deref()
     }
 }
 
@@ -312,6 +320,13 @@ impl Stream for FollowBatches {
 /// Nothing joins the thread. At shutdown it may still hold its feed and a database handle
 /// when the server closes the database: that's safe, since the feed then fails (`Closed`)
 /// and the thread ends, its send failing or its error unsent (cli692's F1 on #1583).
+///
+/// D335 PR 4b: with `prepares` (a `FollowAcked` stream, once the cluster adopted
+/// `replicated_prepares`), the feed delivers external prepares and aborts too (ICR 0149), and
+/// each batch numbers its events (`event_n`). A `FollowAcked` stream opened before that
+/// (`adopting`, its partition's table) ends once the cluster adopts it: its copy follows
+/// again, with prepares, or no vote could count it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn follow(
     db: &Pigeonhole,
     token: Vec<u8>,
@@ -319,6 +334,8 @@ pub(crate) fn follow(
     idle: Duration,
     metrics: Arc<Metrics>,
     placement: Option<Arc<super::placement::Placement>>,
+    prepares: Option<Arc<super::acks::PrepareStream>>,
+    adopting: Option<Arc<super::acks::ReplicaAcks>>,
 ) -> Result<FollowBatches, ApiError> {
     if token.is_empty() {
         return Err(ApiError::invalid(
@@ -335,8 +352,13 @@ pub(crate) fn follow(
     // version 2 event, which a replica built before D331 refuses (its halt is the backstop
     // behind the writer's `range_moves` gate, never something an operator should meet).
     feed.include_silent();
+    if prepares.is_some() {
+        feed.include_prepares()
+            .map_err(|e| ApiError::from_engine(&e).for_read())?;
+    }
     let (tx, rx) = mpsc::channel(2);
     let db = db.clone();
+    let pumped = prepares.clone();
     std::thread::Builder::new()
         .name("phdb-serve-follow".into())
         .spawn(move || {
@@ -346,7 +368,7 @@ pub(crate) fn follow(
                 p.enter();
             }
             let started = Instant::now();
-            let outcome = pump(&db, feed, &tx, idle);
+            let outcome = pump(&db, feed, &tx, idle, pumped.as_deref(), adopting.as_deref());
             metrics.count(
                 FOLLOW,
                 outcome.as_ref().err().map(|e| e.code.as_str()),
@@ -358,7 +380,48 @@ pub(crate) fn follow(
             drop(slot);
         })
         .map_err(|e| ApiError::internal(format!("starting a follower's thread: {e}")))?;
-    Ok(FollowBatches { rx, lease: None })
+    Ok(FollowBatches {
+        rx,
+        lease: None,
+        prepares,
+    })
+}
+
+/// D335 PR 4b: a prepares stream's numbering (ICR 0149's amendment): the position of each
+/// event it delivers, `(s, n)`, with `s` the feed's position after the event and `n` the
+/// prepares delivered since `s` was reached. Only a prepare moves `n`; any other event keeps
+/// it, or resets it once its `s` moved, so positions only rise and no two prepares share one.
+#[derive(Debug, Default)]
+struct Numbering {
+    s: u64,
+    n: u32,
+}
+
+impl Numbering {
+    /// The `n` of `event`, recording a prepare's position on `stream` and forgetting a
+    /// decided or aborted share.
+    fn next(&mut self, event: &ReplicatedEvent, stream: &super::acks::PrepareStream) -> u32 {
+        let s = event.primary_seqno();
+        if s != self.s {
+            self.s = s;
+            self.n = 0;
+        }
+        if let Some(p) = event.prepared() {
+            self.n += 1;
+            stream.assigned(
+                p.xid(),
+                super::acks::Pos {
+                    seqno: s,
+                    n: self.n,
+                },
+            );
+        } else if let Some(x) = event.xid() {
+            stream.resolved(x);
+        } else if let Some(a) = event.aborted() {
+            stream.resolved(a.xid());
+        }
+        self.n
+    }
 }
 
 /// The follower's loop: a message per batch of events, or per [`QUIET`] with none.
@@ -367,18 +430,34 @@ fn pump(
     mut feed: pigeonhole::Feed,
     tx: &mpsc::Sender<Result<proto::ReplicationBatch, ApiError>>,
     idle: Duration,
+    prepares: Option<&super::acks::PrepareStream>,
+    adopting: Option<&super::acks::ReplicaAcks>,
 ) -> Result<(), ApiError> {
     let engine = |e: pigeonhole::Error| ApiError::from_engine(&e).for_read();
+    // From the stream's start: the token's position, with no prepare delivered yet.
+    let mut numbering = Numbering {
+        s: feed.position().seqno(),
+        n: 0,
+    };
     loop {
+        if adopting.is_some_and(super::acks::ReplicaAcks::prepares) {
+            return Err(ApiError::unavailable(
+                "the cluster adopted replicated_prepares: follow again, to be sent prepares",
+            ));
+        }
         let mut events = Vec::new();
+        let mut event_n = Vec::new();
         let mut bytes = 0;
         let mut caught_up = false;
         if feed.next_event(QUIET).map_err(engine)?.is_some() {
             loop {
-                let event = feed
-                    .replicated()
-                    .ok_or_else(|| ApiError::internal("a delivered event has no replicated form"))?
-                    .encode();
+                let replicated = feed.replicated().ok_or_else(|| {
+                    ApiError::internal("a delivered event has no replicated form")
+                })?;
+                if let Some(stream) = prepares {
+                    event_n.push(numbering.next(&replicated, stream));
+                }
+                let event = replicated.encode();
                 bytes += event.len();
                 events.push(event.into());
                 if events.len() >= FOLLOW_EVENTS || bytes >= FOLLOW_BYTES {
@@ -400,6 +479,7 @@ fn pump(
             caught_up,
             // The catalog at the feed's position, after these events (#1853 part C2).
             catalog_digest: feed.catalog_digest(),
+            event_n,
         };
         if !send_within(tx, batch, idle)? {
             // The replica went away.
@@ -528,6 +608,10 @@ impl State {
 struct Status {
     state: State,
     applied: u64,
+    /// D335 PR 4b: the `n` of the last event applied, in the current stream's numbering
+    /// (`ReplicationBatch.event_n`): what an acknowledgement's position carries beside
+    /// `applied`. 0 at each stream's start, whose numbering is its own.
+    applied_n: u32,
     primary_seqno: u64,
     caught_up: bool,
     /// Since when the replica hasn't been caught up (when not).
@@ -740,6 +824,17 @@ pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static END_STREAM: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The tests' hold seam (#2379): a replica copy on the node over one of these directories
+/// opens no follow while it's listed, each try failing as an unreachable owner's would, so
+/// it hears nothing more from its owner (no commit, no durable seqno) until the test lets
+/// go. With [`END_STREAM`], a test knows the copy's last-heard position stays put.
+#[cfg(test)]
+pub(crate) static HOLD_FOLLOWS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// What a held follow's try fails with ([`HOLD_FOLLOWS`]), for a test to wait on.
+#[cfg(test)]
+pub(crate) const HELD_FOLLOW: &str = "the test's hold on follows";
+
 /// The tests' fault seam (#2358): a replica copy on the node over one of these directories
 /// finds its owner's stream ended at the peek after a message's events joined its run, as
 /// when the owner's connection drops right after it sent them. [`END_STREAM`] ends it only
@@ -873,6 +968,7 @@ impl Replica {
             status: Mutex::new(Status {
                 state: State::Starting,
                 applied: 0,
+                applied_n: 0,
                 primary_seqno: 0,
                 caught_up: false,
                 behind_since: Instant::now(),
@@ -1740,6 +1836,9 @@ impl Replica {
         };
         self.listener_served();
         self.set_state(State::Following);
+        // D335 PR 4b: this stream numbers its events from its start (ICR 0149's amendment):
+        // what the copy holds is acknowledged at the token's position, `n` 0.
+        self.status().applied_n = 0;
         // D335 PR 2b: what the copy already holds, at once (its stored token's position,
         // durable), so an owner that reopened, with nothing new to apply here, still learns
         // this replica covers it and can end a fallback without waiting for a write
@@ -1831,7 +1930,9 @@ impl Replica {
                 s.heard(batch.primary_seqno, at);
             }
             let quiet = batch.events.is_empty();
-            for bytes in &batch.events {
+            for (i, bytes) in batch.events.iter().enumerate() {
+                // D335 PR 4b: its `n`, 0 on a stream without prepares.
+                let n = batch.event_n.get(i).copied().unwrap_or(0);
                 let event = match ReplicatedEvent::decode(bytes) {
                     Ok(e) => e,
                     Err(e) => return Halt::Failed(format!("a replicated event: {e}")),
@@ -1844,6 +1945,7 @@ impl Replica {
                     if let Err(halt) = self.apply_catalog(on, event).await {
                         return halt;
                     }
+                    self.status().applied_n = n;
                     self.ack(&mut acker, &db);
                     continue;
                 }
@@ -1856,6 +1958,7 @@ impl Replica {
                     if let Err(halt) = self.apply_range_drop(on, event).await {
                         return halt;
                     }
+                    self.status().applied_n = n;
                     self.ack(&mut acker, &db);
                     continue;
                 }
@@ -1864,6 +1967,7 @@ impl Replica {
                     run.since = Some(at);
                 }
                 run.events.push(event);
+                run.last_n = n;
                 if run.events.len() >= self.config.run_events.max(1) || run.bytes >= RUN_BYTES {
                     if let Err(halt) = self.apply_run(&db, &mut run).await {
                         return halt;
@@ -1979,6 +2083,15 @@ impl Replica {
         client: &mut proto::replication_client::ReplicationClient<tonic::transport::Channel>,
         request: proto::FollowRequest,
     ) -> Result<(tonic::Streaming<proto::ReplicationBatch>, Option<Acker>), Halt> {
+        #[cfg(test)]
+        if let Some(dir) = self.node_dir()
+            && HOLD_FOLLOWS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&dir)
+        {
+            return Err(Halt::Failed(HELD_FOLLOW.to_owned()));
+        }
         if let Upstream::Owner { node, partition } = &self.upstream
             && let Some(node) = node.upgrade()
         {
@@ -2028,7 +2141,8 @@ impl Replica {
                     let stored = db.replicated_seqno().ok().flatten().unwrap_or(0);
                     self.watched(|w| w.acks.push((applied, stored)));
                 }
-                a.note(super::acks::Pos::commit(applied));
+                let n = self.status().applied_n;
+                a.note(super::acks::Pos { seqno: applied, n });
             }
         }
     }
@@ -2175,6 +2289,7 @@ impl Replica {
                 .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
         };
         applied_run.map_err(|e| applying("applying a run", &e))?;
+        self.status().applied_n = run.last_n;
         self.set_applied(applied);
         #[cfg(test)]
         self.watched(|w| {
@@ -2468,6 +2583,8 @@ impl super::download::Sink for SideFile {
 #[derive(Default)]
 struct Run {
     events: Vec<ReplicatedEvent>,
+    /// D335 PR 4b: the last event's `n` in its stream's numbering.
+    last_n: u32,
     bytes: usize,
     /// When its first event arrived.
     since: Option<Instant>,
@@ -2598,6 +2715,112 @@ fn side_path(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// D335 PR 4b (cli692's should-fix on #2375): a stream's numbering, over a real feed of
+    /// prepares. Two prepares at one position are (s, 1) and (s, 2); a commit that moves the
+    /// position resets n; a share passed over by a later commit is numbered at that commit's
+    /// position, never at its own reserved seqno below it; positions only rise; and a
+    /// decided commit or an abort forgets the share's position.
+    #[test]
+    fn a_streams_numbering_counts_prepares_per_position_and_forgets_resolved_shares() {
+        use pigeonhole::{Durability, Family, FeedRetention, Options};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Pigeonhole::open(
+            dir.path().join("p.phdb"),
+            Options::default()
+                .memtable_budget(8 << 20)
+                .change_feed(FeedRetention::bytes(1 << 20)),
+        )
+        .unwrap();
+        db.table("t")
+            .unwrap()
+            .family("f", Family::default())
+            .create()
+            .unwrap();
+        let mut feed = db.feed().open().unwrap();
+        feed.include_prepares().unwrap();
+        let t = db.table("t").unwrap().open().unwrap();
+        let put = |row: &[u8]| {
+            let mut txn = db.transaction().unwrap();
+            txn.put(&t, row, "f", b"q", b"v");
+            txn.commit().unwrap()
+        };
+        let prepare = |xid: &[u8], row: &[u8]| {
+            let mut txn = db.transaction().unwrap();
+            txn.put(&t, row, "f", b"q", xid);
+            txn.prepare(xid, Durability::GroupSync).unwrap()
+        };
+        let acks = Arc::new(super::super::acks::ReplicaAcks::default());
+        acks.configure(
+            super::super::acks::AckConfig {
+                k: 1,
+                replicas: vec!["r".into()],
+                history: 1,
+                version: 1,
+                timeout: Duration::from_secs(1),
+                fallback: false,
+                nodes: Vec::new(),
+                prepares: true,
+            },
+            super::super::acks::Head::default,
+        );
+        let stream = acks.prepare_stream().unwrap();
+        let mut numbering = Numbering {
+            s: feed.position().seqno(),
+            n: 0,
+        };
+        let mut last = super::super::acks::Pos::default();
+        let mut seen = Vec::new();
+        // Everything the feed has now, numbered: positions only rise in delivery order, so a
+        // copy never acks a position before one the stream gives a prepare it sent later.
+        let mut drain = |feed: &mut pigeonhole::Feed| {
+            while feed
+                .next_event(Duration::from_millis(200))
+                .unwrap()
+                .is_some()
+            {
+                let event = feed.replicated().unwrap();
+                let n = numbering.next(&event, &stream);
+                let pos = super::super::acks::Pos {
+                    seqno: event.primary_seqno(),
+                    n,
+                };
+                assert!(pos >= last, "positions only rise: {pos:?} after {last:?}");
+                last = pos;
+                if let Some(p) = event.prepared() {
+                    assert_eq!(stream.position_of(p.xid()), Some(pos));
+                    seen.push((p.xid().to_vec(), pos));
+                }
+            }
+        };
+        let c1 = put(b"a");
+        drain(&mut feed);
+        prepare(b"x1", b"b");
+        prepare(b"x2", b"c");
+        drain(&mut feed);
+        // x3's reserved seqno is passed over by c2's commit.
+        prepare(b"x3", b"d");
+        let c2 = put(b"e");
+        drain(&mut feed);
+        db.decide(b"x1", true).unwrap().unwrap();
+        db.decide(b"x2", false).unwrap().unwrap();
+        drain(&mut feed);
+        let at = |x: &[u8]| seen.iter().find(|(y, _)| y == x).map(|(_, p)| *p);
+        let (p1, p2, p3) = (at(b"x1").unwrap(), at(b"x2").unwrap(), at(b"x3").unwrap());
+        // x1 and x2 after c1, at its position, numbered 1 and 2 (each a first send).
+        assert_eq!(
+            (p1.seqno, p1.n, p2.seqno, p2.n),
+            (c1.seqno, 1, c1.seqno, 2),
+            "{seen:?}"
+        );
+        // x3 after them, at c1's position or c2's, whichever went out first.
+        assert!(p3 > p2, "{seen:?}");
+        assert!(p3.seqno <= c2.seqno, "{seen:?}");
+        // x1's decided commit and x2's abort forgot them; x3 is still held.
+        assert_eq!(stream.position_of(b"x1"), None);
+        assert_eq!(stream.position_of(b"x2"), None);
+        assert_eq!(stream.position_of(b"x3"), Some(p3));
+    }
+
     /// D335 (feed1248 and simp724 on #2352): a replication listener that fails a copy is put
     /// aside for [`LISTENER_RETRY`], whether its dial failed or it accepted the connection
     /// and served nothing (a listener at its cap, a port another server took). Logged once
@@ -2711,6 +2934,7 @@ mod tests {
         Status {
             state: State::Following,
             applied: 0,
+            applied_n: 0,
             primary_seqno: 0,
             caught_up: false,
             behind_since: Instant::now(),

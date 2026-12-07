@@ -2621,6 +2621,64 @@ impl Engine {
         push_prepared_row(batch, xid, shares)
     }
 
+    /// Appends to a replicated run's `batch` the record that the replica applied `xid`'s
+    /// decided commit or abort, at applied position `applied_at`, `micros` since the epoch
+    /// (D335 PR 4b, #2375), or with `micros` `None` its sweep. It rides the part that deletes
+    /// the inert row, as [`push_replicated_share`](Self::push_replicated_share) does. Not
+    /// part of the stable API.
+    #[doc(hidden)]
+    pub fn push_replicated_resolved(
+        &self,
+        batch: &mut WriteBatch,
+        xid: &[u8],
+        applied_at: Seqno,
+        micros: Option<u64>,
+    ) -> Result<()> {
+        let mut row = Vec::with_capacity(REPLICA_RESOLVED_PREFIX.len() + 8 + xid.len());
+        row.extend_from_slice(REPLICA_RESOLVED_PREFIX);
+        row.extend_from_slice(&applied_at.to_be_bytes());
+        row.extend_from_slice(xid);
+        let (kind, stored) = match micros {
+            Some(m) => {
+                let mut stored = vec![pigeonhole_format::value::ValueTag::Bytes as u8];
+                stored.extend_from_slice(&m.to_le_bytes());
+                (Kind::Put, stored)
+            }
+            None => (Kind::CellDelete, Vec::new()),
+        };
+        batch.push_logged(
+            pigeonhole_format::manifest::REPLICA_TABLE,
+            pigeonhole_format::manifest::REPLICA_FAMILY,
+            kind,
+            &row,
+            REPLICA_RESOLVED_QUALIFIER,
+            REPLICA_STATE_TS,
+            &stored,
+        )
+    }
+
+    /// Appends to a replicated run's `batch` the resolved rows' completeness floor (D335 PR
+    /// 4b, #2375): one past the highest `applied_at` a sweep removed. Not part of the stable
+    /// API.
+    #[doc(hidden)]
+    pub fn push_replicated_resolved_floor(
+        &self,
+        batch: &mut WriteBatch,
+        floor: Seqno,
+    ) -> Result<()> {
+        let mut stored = vec![pigeonhole_format::value::ValueTag::Bytes as u8];
+        stored.extend_from_slice(&floor.to_le_bytes());
+        batch.push_logged(
+            pigeonhole_format::manifest::REPLICA_TABLE,
+            pigeonhole_format::manifest::REPLICA_FAMILY,
+            Kind::Put,
+            REPLICA_RESOLVED_FLOOR_ROW,
+            REPLICA_STATE_QUALIFIER,
+            REPLICA_STATE_TS,
+            &stored,
+        )
+    }
+
     /// Commits `batch`, every mutation [`push_logged`](WriteBatch::push_logged), on a
     /// primary (D331 PR 4, ICR 0141): a range move's target writes the source's changes
     /// exactly as the source logged them, with the source's kinds, timestamps and stored
@@ -2730,7 +2788,30 @@ impl Engine {
     /// stores `state` in it. `own_tables`: whether the database may already hold tables, as a
     /// bootstrap copy of the primary does; the from-nothing first apply passes `false`, and a
     /// table of the database's own then refuses it. Refused on a replica, and after `promote`.
+    ///
+    /// It stores no resolved-rows floor (0), as before D335 PR 4b: for a caller whose replica
+    /// doesn't replicate prepares. [`begin_replication_with`](Self::begin_replication_with) is
+    /// the form that sets one, which `pigeonhole`'s replication uses.
+    /// Don't use this one for a replica that applies replicated prepares: with floor 0, the
+    /// copy would claim a resolved list complete below its bootstrap snapshot, which it
+    /// isn't (ICR 0149's bootstrap floor).
     pub fn begin_replication(&self, state: &[u8], own_tables: bool) -> Result<CommitInfo> {
+        self.begin_replication_with(state, own_tables, 0)
+    }
+
+    /// [`begin_replication`](Self::begin_replication), with `resolved_floor` (D335 PR 4b,
+    /// simp724's and cli692's finding on #2375): the replica's resolved rows
+    /// ([`push_replicated_resolved`](Self::push_replicated_resolved)) are complete only from
+    /// here up, stored in the same commit. A bootstrap at T passes T + 1: every outcome at or
+    /// below T came in its copy, with no row, so a failover reads a share reserved there as
+    /// unknown, never as one the replica never got. 0 stores none. Not part of the stable API.
+    #[doc(hidden)]
+    pub fn begin_replication_with(
+        &self,
+        state: &[u8],
+        own_tables: bool,
+        resolved_floor: Seqno,
+    ) -> Result<CommitInfo> {
         self.inner.refuse_promoted()?;
         if self
             .inner
@@ -2743,7 +2824,13 @@ impl Engine {
             ));
         }
         self.inner.ensure_replica_table(own_tables)?;
-        self.store_replication_state(state)
+        let _gate = self.inner.apply_gate();
+        let mut batch = WriteBatch::new();
+        self.push_replication_state(&mut batch, state)?;
+        if resolved_floor > 0 {
+            self.push_replicated_resolved_floor(&mut batch, resolved_floor)?;
+        }
+        self.commit(batch, Some(Durability::GroupSync))
     }
 
     /// Turns a replica into a primary (#1436, ICR 0125) at what it applied last: drops the
@@ -2816,7 +2903,7 @@ impl Engine {
         }
         #[cfg(feature = "test-hooks")]
         promote_stop(PromoteStop::AfterMark)?;
-        let rows = self.prepared_rows()?;
+        let rows = self.replicated_prepares()?;
         for (xid, shares) in &rows {
             match self.inner.shared.external.lookup(xid) {
                 // Reinstalled at open: converted before the crash.
@@ -2839,20 +2926,129 @@ impl Engine {
         Ok(())
     }
 
-    /// Every `prepared/<xid>` row of the replica state table, with its encoded shares (D338).
-    fn prepared_rows(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
-        use std::ops::Bound;
-        let mut end = REPLICA_PREPARED_PREFIX.to_vec();
-        *end.last_mut().expect("non-empty") += 1;
+    /// Every `prepared/<xid>` row of the replica state table, with its encoded shares (D338;
+    /// [`prepare_replicated`](Self::prepare_replicated)'s input): the prepares a replica holds
+    /// inert, which a promote converts. Empty on a database that never replicated. Not part
+    /// of the stable API.
+    #[doc(hidden)]
+    pub fn replicated_prepares(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self
+            .inner
+            .catalog()
+            .table(pigeonhole_format::manifest::REPLICA_TABLE)
+            .is_none()
+        {
+            return Ok(Vec::new());
+        }
         let snapshot = self.inner.snapshot()?;
-        let mut cursor = self.scan(
+        Ok(self
+            .held_rows_at(&snapshot)?
+            .into_iter()
+            .map(|h| (h.xid, h.shares))
+            .collect())
+    }
+
+    /// What a replica holds, read from one snapshot (D335 PR 4b, simp724's and cli692's
+    /// findings on #2375): its state cell, its inert prepares, the shares whose outcome it
+    /// applied, and from where that list is complete. An apply writes all of them in one
+    /// commit, so they always agree: a cluster replica copy reports them in one `Status`
+    /// answer, which a covered failover reads. `None` on a database that isn't a replica (no
+    /// state table, or no state yet). Not part of the stable API.
+    #[doc(hidden)]
+    pub fn replica_holdings(&self) -> Result<Option<ReplicaHoldings>> {
+        use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
+        if self.inner.catalog().table(REPLICA_TABLE).is_none() {
+            return Ok(None);
+        }
+        let snapshot = self.inner.snapshot()?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(hook) = HOLDINGS_HOOK.with(std::cell::Cell::take) {
+            hook();
+        }
+        let Some(state) = self.get(
             &snapshot,
             REPLICA_TABLE,
-            crate::read::ScanSpec::new(
-                Bound::Included(REPLICA_PREPARED_PREFIX.to_vec()),
-                Bound::Excluded(end),
+            REPLICA_FAMILY,
+            REPLICA_STATE_ROW,
+            REPLICA_STATE_QUALIFIER,
+        )?
+        else {
+            return Ok(None);
+        };
+        let state = state.stored().get(1..).unwrap_or_default().to_vec();
+        let held = self.held_rows_at(&snapshot)?;
+        let bad = || Error::Corruption("a replica's resolved row".to_owned());
+        let mut resolved = Vec::new();
+        for (row, value) in self.rows_at(
+            &snapshot,
+            REPLICA_RESOLVED_PREFIX,
+            REPLICA_RESOLVED_QUALIFIER,
+        )? {
+            let (at, xid) = row.split_first_chunk::<8>().ok_or_else(bad)?;
+            let micros = value.first_chunk::<8>().ok_or_else(bad)?;
+            resolved.push(ResolvedRow {
+                xid: xid.to_vec(),
+                applied_at: u64::from_be_bytes(*at),
+                micros: u64::from_le_bytes(*micros),
+            });
+        }
+        let complete_above = match self.get(
+            &snapshot,
+            REPLICA_TABLE,
+            REPLICA_FAMILY,
+            REPLICA_RESOLVED_FLOOR_ROW,
+            REPLICA_STATE_QUALIFIER,
+        )? {
+            Some(c) => u64::from_le_bytes(
+                *c.stored()
+                    .get(1..)
+                    .and_then(<[u8]>::first_chunk::<8>)
+                    .ok_or_else(bad)?,
             ),
+            None => 0,
+        };
+        Ok(Some(ReplicaHoldings {
+            state,
+            held,
+            resolved,
+            complete_above,
+        }))
+    }
+
+    /// The `prepared/<xid>` rows `snapshot` sees (D338).
+    fn held_rows_at(&self, snapshot: &Snapshot) -> Result<Vec<HeldRow>> {
+        let mut held = Vec::new();
+        for (xid, value) in self.rows_at(
+            snapshot,
+            REPLICA_PREPARED_PREFIX,
+            REPLICA_PREPARED_QUALIFIER,
+        )? {
+            let (id, shares) = split_prepared_row(&value)?;
+            held.push(HeldRow {
+                xid,
+                id,
+                shares: shares.to_vec(),
+            });
+        }
+        Ok(held)
+    }
+
+    /// The replica state table's rows under `prefix` that `snapshot` sees, each as the rest
+    /// of its key and its `qualifier` cell's value (its tag byte dropped).
+    fn rows_at(
+        &self,
+        snapshot: &Snapshot,
+        prefix: &[u8],
+        qualifier: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
+        use std::ops::Bound;
+        let mut end = prefix.to_vec();
+        *end.last_mut().expect("non-empty") += 1;
+        let mut cursor = self.scan(
+            snapshot,
+            REPLICA_TABLE,
+            crate::read::ScanSpec::new(Bound::Included(prefix.to_vec()), Bound::Excluded(end)),
         )?;
         let mut keys = Vec::new();
         while cursor.next_row()? {
@@ -2860,17 +3056,14 @@ impl Engine {
         }
         let mut rows = Vec::new();
         for row in keys {
-            let Some(cell) = self.get_latest(
-                REPLICA_TABLE,
-                REPLICA_FAMILY,
-                &row,
-                REPLICA_PREPARED_QUALIFIER,
-            )?
+            let Some(cell) = self.get(snapshot, REPLICA_TABLE, REPLICA_FAMILY, &row, qualifier)?
             else {
                 continue;
             };
-            let xid = row[REPLICA_PREPARED_PREFIX.len()..].to_vec();
-            rows.push((xid, cell.stored().get(1..).unwrap_or_default().to_vec()));
+            rows.push((
+                row[prefix.len()..].to_vec(),
+                cell.stored().get(1..).unwrap_or_default().to_vec(),
+            ));
         }
         Ok(rows)
     }
@@ -3159,6 +3352,20 @@ impl Engine {
     /// ago it was prepared, in nanoseconds.
     pub fn in_doubt(&self) -> Vec<(Vec<u8>, u64)> {
         self.inner.in_doubt()
+    }
+
+    /// The externally prepared transactions in doubt here, each with its commit's seqno,
+    /// which its prepare reserved (D335 PR 4b): the change feed delivers nothing at it until
+    /// it's decided, though later commits pass over it. Not part of the stable API.
+    #[doc(hidden)]
+    pub fn in_doubt_seqnos(&self) -> Vec<(Vec<u8>, Seqno)> {
+        self.inner
+            .shared
+            .external
+            .in_doubt()
+            .into_iter()
+            .map(|(xid, e)| (xid, e.id))
+            .collect()
     }
 
     /// [`in_doubt`](Self::in_doubt), with each share's batch bytes (what it keeps in the
@@ -8408,6 +8615,15 @@ const REPLICA_STATE_TS: Timestamp = 1;
 const REPLICA_PREPARED_PREFIX: &[u8] = b"prepared/";
 /// See [`REPLICA_PREPARED_PREFIX`].
 const REPLICA_PREPARED_QUALIFIER: &[u8] = b"shares";
+/// D335 PR 4b (#2375): a share whose decided commit or abort the replica applied, as the row
+/// `resolved/<applied_at, u64 BE><xid>`, with the time it was applied (micros since the
+/// epoch, u64 LE) under qualifier `at`. Written in the commit that deletes its inert row.
+const REPLICA_RESOLVED_PREFIX: &[u8] = b"resolved/";
+/// See [`REPLICA_RESOLVED_PREFIX`].
+const REPLICA_RESOLVED_QUALIFIER: &[u8] = b"at";
+/// D335 PR 4b: the resolved rows are complete from this applied position up (u64 LE, under
+/// the state qualifier): one past the highest swept.
+const REPLICA_RESOLVED_FLOOR_ROW: &[u8] = b"resolved_complete_above";
 /// D338: the replica state table's row a promote writes before it converts the inert
 /// prepares (its cell at [`REPLICA_STATE_TS`], qualifier [`REPLICA_STATE_QUALIFIER`]): from
 /// it, applies and decides are refused, and a writable open finishes the promote.
@@ -8450,12 +8666,68 @@ fn promote_stop(here: PromoteStop) -> Result<()> {
     Ok(())
 }
 
-/// Encodes a replicated prepare's participant shares as its inert row's value (D338, ICR
-/// 0149): a u32 count, then each share as a u32 length and its bytes, little-endian. Not
+/// What a replica holds ([`Engine::replica_holdings`], D335 PR 4b), from one snapshot. Not
 /// part of the stable API.
 #[doc(hidden)]
-pub fn encode_prepared_shares(shares: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + shares.iter().map(|s| 4 + s.len()).sum::<usize>());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaHoldings {
+    /// The replica's state cell.
+    pub state: Vec<u8>,
+    /// Its inert prepares.
+    pub held: Vec<HeldRow>,
+    /// The shares whose decided commit or abort it applied, oldest `applied_at` first.
+    pub resolved: Vec<ResolvedRow>,
+    /// `resolved` is complete from this applied position up (0 before any sweep).
+    pub complete_above: Seqno,
+}
+
+/// An inert prepare a replica holds (D338). Not part of the stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldRow {
+    /// The share's xid.
+    pub xid: Vec<u8>,
+    /// The seqno its prepare reserved for its commit.
+    pub id: Seqno,
+    /// Its encoded shares, as [`Engine::prepare_replicated`] takes them.
+    pub shares: Vec<u8>,
+}
+
+/// A share whose decided commit or abort a replica applied (D335 PR 4b). Not part of the
+/// stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRow {
+    /// The share's xid.
+    pub xid: Vec<u8>,
+    /// The replica's applied position after that apply.
+    pub applied_at: Seqno,
+    /// When it was applied, in micros since the epoch.
+    pub micros: u64,
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static HOLDINGS_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` inside the next [`Engine::replica_holdings`] on this thread, once its snapshot is
+/// taken and before it reads (one shot): an apply there must not show in its answer (D335
+/// PR 4b, simp724's I3 finding on #2375). Test hooks only.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn during_next_replica_holdings(f: impl FnOnce() + 'static) {
+    HOLDINGS_HOOK.with(|h| h.set(Some(Box::new(f))));
+}
+
+/// Encodes a replicated prepare's inert row's value (D338, ICR 0149): the seqno its prepare
+/// reserved for its commit (u64, D335 PR 4b, #2375), then a u32 count, then each share as a
+/// u32 length and its bytes, little-endian. Not part of the stable API.
+#[doc(hidden)]
+pub fn encode_prepared_row(id: Seqno, shares: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + shares.iter().map(|s| 4 + s.len()).sum::<usize>());
+    out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&(shares.len() as u32).to_le_bytes());
     for s in shares {
         out.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -8464,7 +8736,16 @@ pub fn encode_prepared_shares(shares: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// [`encode_prepared_shares`]'s shares back.
+/// An inert row's value ([`encode_prepared_row`]) split into its reserved seqno and its
+/// encoded shares ([`decode_prepared_shares`]'s input).
+fn split_prepared_row(value: &[u8]) -> Result<(Seqno, &[u8])> {
+    let (id, rest) = value
+        .split_first_chunk::<8>()
+        .ok_or_else(|| Error::Corruption("a replicated prepare's inert row".to_owned()))?;
+    Ok((u64::from_le_bytes(*id), rest))
+}
+
+/// [`encode_prepared_row`]'s shares back, from the part after its seqno.
 fn decode_prepared_shares(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let bad = || Error::Corruption("a replicated prepare's inert row".to_owned());
     let u32_of = |b: &mut &[u8]| -> Result<usize> {

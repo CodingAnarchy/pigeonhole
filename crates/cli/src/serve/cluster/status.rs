@@ -86,10 +86,50 @@ impl Node {
                 lp.set_replica_state(c.state);
                 lp.replica_of = c.owner;
                 lp.replica_applied_seqno = c.applied;
-                // D335: what it acknowledges, its stored token's position (commits only
-                // until replicated prepares arrive, so `n` is 0).
+                // D335: what it acknowledges, its stored token's position. Its `n` stays 0:
+                // a prepare's position is its own stream's (ICR 0149's amendment), never
+                // compared across copies, so a failover ranks copies by commits and checks
+                // their prepares by `held_prepares` (I3).
                 lp.replica_applied_position =
                     (c.applied > 0).then(|| crate::serve::acks::Pos::commit(c.applied).into());
+                // D335 PR 4b (I3): for a copy a failover counts (following or behind), the
+                // position, the prepares it holds inert and those whose outcome it applied
+                // come from one snapshot of its state table, which an apply writes in one
+                // commit (simp724's finding on #2375): read apart, an apply between them
+                // could drop a share whose decided commit the position doesn't show yet, and
+                // the union would miss it. One it can't read isn't counted (state unknown).
+                let counted = matches!(
+                    c.state,
+                    proto::ReplicaState::Following | proto::ReplicaState::Behind
+                );
+                let held = match copy.service.part() {
+                    Ok(part) if counted => part.db.replica_holdings().map_err(|e| e.to_string()),
+                    _ => Ok(None),
+                };
+                if let Ok(Some(h)) = &held {
+                    let text = |x: &[u8]| String::from_utf8_lossy(x).into_owned();
+                    lp.replica_applied_position =
+                        (h.applied > 0).then(|| crate::serve::acks::Pos::commit(h.applied).into());
+                    lp.held_prepares = h
+                        .held
+                        .iter()
+                        .map(|(x, s)| proto::PrepareRef {
+                            xid: text(x),
+                            seqno: *s,
+                        })
+                        .collect();
+                    // #2375: the shares whose outcome it applied, so a failover tells "M
+                    // resolved X" from "M never got X".
+                    lp.resolved_prepares = h
+                        .resolved
+                        .iter()
+                        .map(|(x, at)| proto::PrepareRef {
+                            xid: text(x),
+                            seqno: *at,
+                        })
+                        .collect();
+                    lp.resolved_complete_above = h.complete_above;
+                }
                 lp.replica_primary_seqno = c.primary_seqno;
                 lp.replica_lag_ms = c.lag_ms;
                 // The copy's identity epoch: its owner's at the bootstrap (`e_b`), which a
@@ -116,6 +156,11 @@ impl Node {
                 lp.ok = c.state != proto::ReplicaState::Behind
                     && c.state != proto::ReplicaState::OwnerFeedOff;
                 lp.error = if lp.ok { String::new() } else { c.last_error };
+                if let Err(e) = held {
+                    lp.set_replica_state(proto::ReplicaState::Unspecified);
+                    lp.ok = false;
+                    lp.error = format!("its held prepares couldn't be read: {e}");
+                }
                 partitions.push(lp);
                 continue;
             }
@@ -318,15 +363,20 @@ impl Node {
                         .and_then(|m| m.partitions.iter().find(|p| p.id == id))
                         .filter(|p| p.node == self.id)
                     {
-                        // #2333: what a planned promote's copy must reach.
-                        lp.feed_head = Some(crate::serve::acks::feed_head(&part.db).into());
+                        // #2333: what a planned promote's copy must reach. D335 PR 4b: below
+                        // the seqnos its shares in doubt took, which its feed can't deliver
+                        // until they're decided; the promote checks those by
+                        // `held_prepares`.
+                        lp.feed_head = Some(crate::serve::acks::settle_head(&part.db).pos.into());
                         let (acked, healthy) = part.acks.status(&p.replicas);
                         lp.acked_position = acked.map(Into::into);
                         lp.healthy_replicas = healthy;
                         // PR 2b: its fallback, while in it.
                         lp.degraded_from = part.acks.degraded_from().map(Into::into);
                         // PR 3b: the newest map version its acknowledgements settled under.
-                        lp.acks_settled_version = part.acks.settled_version();
+                        lp.acks_settled_version = part
+                            .acks
+                            .settled_version(|| crate::serve::acks::settle_head(&part.db));
                     }
                     // D331 PR 6: an owner's partition the map places nothing on (a merge
                     // emptied it): what still keeps it listed.

@@ -656,12 +656,13 @@ pub(crate) async fn serve_branch(
             // D335 PR 2b: by this owner's own map too, which may set replica_acks a map push
             // before the driver's does (simp724's note 1 on #2238). Before the prepare is
             // written, so the transaction stays open.
-            if !b.read_only && b.replication != proto::ReplicationMode::Async as i32 {
+            let covered = !b.read_only && b.replication != proto::ReplicationMode::Async as i32;
+            if covered {
                 refuse_uncovered(node, std::slice::from_ref(&partition.to_owned()))?;
             }
             Reply::BranchPrepare(
                 service
-                    .prepare_branch(&b.xid, b.read_only, spanning, partition)
+                    .prepare_branch(&b.xid, b.read_only, covered, spanning, partition)
                     .await?,
             )
         }
@@ -1185,18 +1186,29 @@ pub(crate) async fn check_feature(
     Ok(())
 }
 
-/// Whether `op` is a spanning transaction's call (D329): a `Begin` that opts in, or a
-/// transaction call on a spanning id. Its home's owner serves it with [`serve_home`].
 /// D335 PR 2a (the coordinator, after simp724's P1 on #2238): a spanning transaction that
 /// writes and touches a partition whose map sets `replica_acks` is refused at its commit,
-/// before any prepare, so nothing is written and the transaction stays open: its writes
-/// can't be covered until D335 PR 4 replicates prepares, and an uncovered answer would
-/// break REFUSE's promise for a client that doesn't read `replica_acks`. One that opted
-/// down (`REPLICATION_MODE_ASYNC`, or the header) commits, answered with `replica_acks` 0.
+/// before any prepare, so nothing is written and the transaction stays open, while its
+/// writes can't be covered: an uncovered answer would break REFUSE's promise for a client
+/// that doesn't read `replica_acks`. One that opted down (`REPLICATION_MODE_ASYNC`, or the
+/// header) commits, answered with `replica_acks` 0.
+///
+/// D335 PR 4b: covered once the cluster adopted `replicated_prepares` (every node's copy
+/// then holds a prepare): each covered branch's vote waits for k of its replicas to hold
+/// its share ([`ReplicaAcks::wait_prepared`](crate::serve::acks::ReplicaAcks::wait_prepared)),
+/// and the home's decision row for its own, before any decide. Until then, refused as
+/// before.
 fn refuse_uncovered(node: &Node, touched: &[String]) -> Result<(), ApiError> {
     let Ok(map) = node.get_map() else {
         return Ok(());
     };
+    if map
+        .adopted_features
+        .iter()
+        .any(|f| f == super::REPLICATED_PREPARES_FEATURE)
+    {
+        return Ok(());
+    }
     let covered: Vec<&str> = map
         .partitions
         .iter()
@@ -1208,13 +1220,16 @@ fn refuse_uncovered(node: &Node, touched: &[String]) -> Result<(), ApiError> {
     }
     Err(ApiError::failed_precondition(format!(
         "this spanning transaction writes across partitions, and {covered:?} wait for replica \
-         acknowledgements (replica_acks), which spanning transactions can't get yet (D335 PR \
-         4): nothing was committed, and the transaction is still open. Commit it with \
-         replication REPLICATION_MODE_ASYNC (or x-pigeonhole-replication: async) to commit it \
-         uncovered, or abort it"
+         acknowledgements (replica_acks), which spanning transactions get only once every \
+         node runs a build that replicates prepares (map feature replicated_prepares, not yet \
+         adopted): nothing was committed, and the transaction is still open. Finish the \
+         upgrade, commit it with replication REPLICATION_MODE_ASYNC (or \
+         x-pigeonhole-replication: async) to commit it uncovered, or abort it"
     )))
 }
 
+/// Whether `op` is a spanning transaction's call (D329): a `Begin` that opts in, or a
+/// transaction call on a spanning id. Its home's owner serves it with [`serve_home`].
 pub(crate) fn spanning_call(op: &ServiceOp) -> bool {
     let spanning = |id: &str| super::super::sessions::spanning_parts(id).is_some();
     match op {
@@ -1833,13 +1848,49 @@ pub(crate) fn start_resolver(
                 let home_of = |xid: &str| {
                     super::super::sessions::spanning_parts(xid).map(|(h, _, _)| h.to_owned())
                 };
+                // D335 PR 4b (MUST 4, option A): a partition with an old owner's tail still
+                // PENDING may hold a replicated prepare the tail commits. The replay decides
+                // those itself, with its mark in the same commit (ICR 0147's (b) path), so
+                // the resolver leaves the shares the promote converted until the tail is DONE
+                // or DISCARDED, and `Status` shows them deferred. A share prepared here after
+                // the promote can't be in the tail, so it's resolved as any other (cli692 on
+                // #2375).
+                let map = cluster.node.get_map().ok();
+                let tail_pending = |p: &str| {
+                    map.as_ref().is_some_and(|m| {
+                        m.failovers.iter().any(|e| {
+                            e.kind() == proto::FailoverKind::Partition
+                                && e.partition == p
+                                && e.tail_state() == proto::TailState::Pending
+                        })
+                    })
+                };
                 for (partition, service) in parts.iter() {
                     let Ok(part) = service.part() else {
                         continue;
                     };
+                    // `None`: the list can't be read, so every share waits (fails closed).
+                    let converted = if tail_pending(partition) {
+                        super::stamp::read_converted(&cluster.node.dir, partition)
+                    } else {
+                        Some(Vec::new())
+                    };
                     for (xid, age, _) in part.db.in_doubt_shares() {
                         let key = (partition.clone(), xid.clone());
                         seen.insert(key.clone());
+                        if converted.as_ref().is_none_or(|c| c.contains(&xid)) {
+                            cluster.spanning.note(
+                                partition,
+                                &xid,
+                                Some(
+                                    "deferred: its partition's old owner's tail is still to \
+                                     be replayed, which may commit it (phdb cluster \
+                                     replay-tail)"
+                                        .into(),
+                                ),
+                            );
+                            continue;
+                        }
                         if age < delay || next.get(&key).is_some_and(|(at, _)| Instant::now() < *at)
                         {
                             continue;

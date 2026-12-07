@@ -1021,6 +1021,7 @@ impl Feed {
                 self.out.event = Some(FeedEvent::Prepared(crate::replication::PreparedShare {
                     xid: _p.xid,
                     shares: _p.shares,
+                    seqno: _p.id,
                 }));
                 // At the stream's position after the last delivery: before == after.
                 self.span = (self.span.1, self.span.1);

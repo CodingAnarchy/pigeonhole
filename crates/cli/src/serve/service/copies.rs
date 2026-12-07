@@ -151,6 +151,20 @@ impl Service {
         let part = self.part()?;
         Self::feed_on_for_replicas(self.gate.as_ref().map(|g| g.partition()), &part.db)?;
         let slot = self.stream_slot()?;
+        // D335 PR 4b: a map replica's `FollowAcked` (it names the partition) gets the owner's
+        // prepares once the cluster adopted `replicated_prepares`: every node's copy then
+        // applies them. A plain `Follow` never does.
+        let acked = super::super::router::FOLLOW_PARTITION
+            .try_with(|p| p.is_some())
+            .unwrap_or(false);
+        let prepares = if acked && self.gate.is_some() {
+            part.acks.prepare_stream()
+        } else {
+            None
+        };
+        // Opened before the cluster adopted it: ends once it does.
+        let adopting =
+            (acked && self.gate.is_some() && prepares.is_none()).then(|| Arc::clone(&part.acks));
         let batches = super::super::replica::follow(
             &part.db,
             r.token.to_vec(),
@@ -158,6 +172,8 @@ impl Service {
             self.limits.stream_idle,
             Arc::clone(&self.metrics),
             self.placement.clone(),
+            prepares,
+            adopting,
         )?;
         // A cluster partition's, under its lease (D328's M1).
         match &self.gate {

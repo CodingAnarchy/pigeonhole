@@ -52,6 +52,13 @@ impl Pair {
     /// Everything the feed has now, through the wire encoding, applied in one run between
     /// catalog changes.
     fn sync(&mut self) -> Vec<ReplicatedEvent> {
+        let events = self.delivered();
+        apply(&self.replica, &events);
+        events
+    }
+
+    /// Everything the feed has now, through the wire encoding, not applied.
+    fn delivered(&mut self) -> Vec<ReplicatedEvent> {
         let mut events = Vec::new();
         while self
             .feed
@@ -64,7 +71,6 @@ impl Pair {
             assert_eq!(decoded, event);
             events.push(decoded);
         }
-        apply(&self.replica, &events);
         events
     }
 
@@ -137,6 +143,145 @@ fn a_prepared_share_reaches_a_replica_and_is_in_doubt_once_promoted() {
     assert!(p.replica.decide(b"x1", true).unwrap().is_some());
     assert_eq!(get(&p.replica, b"a").as_deref(), Some(&b"x1"[..]));
     assert_eq!(get(&p.replica, b"z").as_deref(), Some(&b"x1"[..]));
+}
+
+/// The xids and seqnos of what `db` holds and resolved, and its applied seqno.
+fn holdings(db: &Pigeonhole) -> pigeonhole::replication::ReplicaHoldings {
+    db.replica_holdings().unwrap().expect("a replica")
+}
+
+/// D335 PR 4b (simp724's I3 finding on #2375): a replica's position, its held prepares and
+/// its resolved ones come from one snapshot, so an apply between the reads shows in none.
+/// Read apart, the decided commit's apply could drop the share from the held list while
+/// the position still read below its commit, and a failover's union would miss it.
+#[test]
+fn a_replicas_position_and_held_prepares_agree_across_an_apply() {
+    let (mut p, _rv) = pair(53);
+    p.prepare(b"x9");
+    p.sync();
+    let before = holdings(&p.replica);
+    assert_eq!(before.held.len(), 1);
+    assert_eq!(before.held[0].0, b"x9");
+    assert!(before.resolved.is_empty());
+    p.primary.decide(b"x9", true).unwrap().unwrap();
+    let decided = p.delivered();
+    assert!(!decided.is_empty());
+    let replica = p.replica.clone();
+    pigeonhole_engine::during_next_replica_holdings(move || apply(&replica, &decided));
+    assert_eq!(
+        holdings(&p.replica),
+        before,
+        "the apply inside the read shows in none of it"
+    );
+    let after = holdings(&p.replica);
+    assert!(after.applied > before.applied, "{after:?} {before:?}");
+    assert!(after.held.is_empty(), "{after:?}");
+    assert_eq!(after.resolved, [(b"x9".to_vec(), after.applied)]);
+    assert_eq!(get(&p.replica, b"a").as_deref(), Some(&b"x9"[..]));
+}
+
+/// D335 PR 4b (#2375): a held prepare carries the seqno its prepare reserved, which is where
+/// its decided commit lands; the resolved row's position is at or past it, for a commit and
+/// for an abort (delivered later, at its own seqno). The failover's rule rests on that:
+/// `applied_at >= s_X`, and a stream's position never goes backwards.
+#[test]
+fn a_resolved_shares_position_is_at_or_past_its_reserved_seqno() {
+    let (mut p, _rv) = pair(59);
+    for (xid, commit) in [(&b"c1"[..], true), (b"a1", false)] {
+        p.prepare(xid);
+        let reserved = p
+            .primary
+            .in_doubt_seqnos()
+            .into_iter()
+            .find(|(x, _)| x == xid)
+            .expect("in doubt")
+            .1;
+        // A commit after it passes over its seqno while it's in doubt.
+        p.put(b"later");
+        let events = p.sync();
+        let prepared = events
+            .iter()
+            .filter_map(ReplicatedEvent::prepared)
+            .find(|s| s.xid() == xid)
+            .expect("delivered");
+        assert_eq!(prepared.seqno(), reserved, "{xid:?}");
+        let held = holdings(&p.replica);
+        assert!(held.held.contains(&(xid.to_vec(), reserved)), "{held:?}");
+        assert!(
+            held.applied > reserved,
+            "the feed passed over {reserved}: {held:?}"
+        );
+        let before = held.applied;
+        p.primary.decide(xid, commit).unwrap().unwrap();
+        p.sync();
+        let after = holdings(&p.replica);
+        let at = after
+            .resolved
+            .iter()
+            .find(|(x, _)| x == xid)
+            .expect("resolved")
+            .1;
+        assert!(at >= reserved, "{xid:?}: {at} < {reserved}");
+        assert!(
+            at >= before,
+            "{xid:?}: the position went backwards: {at} < {before}"
+        );
+        assert!(after.held.iter().all(|(x, _)| x != xid), "{after:?}");
+    }
+}
+
+/// D335 PR 4b (#2375): the oldest resolved rows go past the cap, in applied-position order,
+/// and the completeness floor rises to one past the highest swept, in the same commit.
+#[test]
+fn resolved_rows_past_the_cap_are_swept_oldest_first_and_raise_the_floor() {
+    let (mut p, _rv) = pair(61);
+    // Room for two rows of a 2-byte xid (50 bytes each).
+    p.replica
+        .keep_resolved_prepares(Duration::from_secs(3600), 100);
+    let mut at = Vec::new();
+    for xid in [&b"r1"[..], b"r2", b"r3"] {
+        p.prepare(xid);
+        p.sync();
+        p.primary.decide(xid, true).unwrap().unwrap();
+        p.sync();
+        let h = holdings(&p.replica);
+        at.push(h.resolved.iter().find(|(x, _)| x == xid).unwrap().1);
+    }
+    let h = holdings(&p.replica);
+    let kept: Vec<_> = h.resolved.iter().map(|(x, _)| x.clone()).collect();
+    assert_eq!(kept, [b"r2".to_vec(), b"r3".to_vec()], "{h:?}");
+    assert_eq!(h.complete_above, at[0] + 1, "{h:?}");
+    assert!(at[0] < at[1] && at[1] < at[2], "{at:?}");
+}
+
+/// D335 PR 4b (simp724's and cli692's finding on #2375): a copy bootstrapped at T got every
+/// outcome at or below T in its copy, with no resolved row, so its resolved list is complete
+/// only above T. A share reserved below T that another copy still holds is then unknown to a
+/// failover (it blocks), never one this copy provably lacks (which 4b-2 would transfer, and
+/// commit twice).
+#[test]
+fn a_bootstrapped_copys_resolved_list_is_complete_only_above_its_snapshot() {
+    let (mut p, _rv) = pair(67);
+    p.prepare(b"xb");
+    p.sync();
+    let reserved = holdings(&p.replica).held[0].1;
+    p.primary.decide(b"xb", true).unwrap().unwrap();
+    p.sync();
+    // A second copy, bootstrapped from the primary's position now, past the decide.
+    let token = p.feed.token();
+    let at = pigeonhole_engine::all_tables_token_position(token.as_bytes())
+        .unwrap()
+        .1;
+    let bv = SimVfs::new(68);
+    let b = Pigeonhole::open("/b/data.phdb", options(&bv)).unwrap();
+    b.begin_replication(&token).unwrap();
+    let h = holdings(&b);
+    assert_eq!(h.complete_above, at + 1, "{h:?}");
+    assert!(h.held.is_empty() && h.resolved.is_empty(), "{h:?}");
+    assert!(
+        reserved < h.complete_above,
+        "the share's reserved seqno {reserved} is below the floor: unknown, not lacking"
+    );
 }
 
 /// A share decided on the primary: its commit deletes the inert row in the same commit, so
@@ -420,4 +565,39 @@ fn an_application_owned_open_of_a_file_left_mid_promote_refuses_until_promote() 
     for t in threads {
         t.join().unwrap().unwrap();
     }
+}
+
+/// #2375 (simp724's and cli692's question): a promote by an open that doesn't mention the
+/// feed, as `phdb promote` and a stamp on a node without `--change-feed` open, inherits the
+/// feed the copy's file records (D310's amendment). So the promoted file's feed delivers
+/// the converted share's decided commit, with no gap that would expire it.
+#[test]
+fn a_promote_by_an_open_that_doesnt_mention_the_feed_keeps_the_files_feed() {
+    let (mut p, rv) = pair(95);
+    p.prepare(b"x");
+    p.sync();
+    drop(p.replica);
+    let unmentioned = Options::default()
+        .vfs(Arc::clone(&rv) as _)
+        .shards(2)
+        .memtable_budget(4 << 20);
+    let r = Pigeonhole::open("/r/data.phdb", unmentioned).unwrap();
+    assert!(
+        r.info().unwrap().feed.is_some(),
+        "the recorded feed is inherited"
+    );
+    r.promote().unwrap();
+    r.close().unwrap();
+    let r = Pigeonhole::open("/r/data.phdb", options(&rv)).unwrap();
+    let mut feed = r.feed().open().unwrap();
+    r.decide(b"x", true).unwrap().unwrap();
+    let mut commits = 0;
+    while feed
+        .next_event(Duration::from_millis(300))
+        .unwrap()
+        .is_some()
+    {
+        commits += 1;
+    }
+    assert_eq!(commits, 1, "the converted share's decided commit");
 }

@@ -204,6 +204,19 @@ No library call, and two wire fields plus a reserved one activated, all in `clus
 
 **A fix to 3a:** a dry run reported the mark it read up to, so a finished dry run met C4's test, and a hand-made DONE at its end passed `check_tails`. A dry run now reports its durable mark, and only a real replay can look finished.
 
+## Amendment (coordinator, 2026-11-30; #2336, with D335 PR 4b): the old file's in-doubt shares aren't named in 1.4.0
+
+D336's design (§7 R3, Amendment 1's S-d) said the replay refuses a branch share left in doubt in the old file by naming it: the report would list each such xid with its home's current answer, and a share whose home answers COMMITTED would be reported as known lost. **That report is dropped from 1.4.0.** It's filed Post-1.0 as #2338.
+- **Why it can't be in the tail:** such a share was prepared and never decided on the old owner, so it isn't in its feed, and the tail doesn't carry it. Its prepared batch is only in the old file's WAL.
+- **What an operator sees instead:**
+  - The failover event's `in_doubt_xids` lists the old owner's in-doubt shares as of its last lease renewal (D330), as before.
+  - The replay's report names none of them. A tail goes DONE with nothing said about them, and with `failover_rejoin` the old file that holds the prepares is moved aside (`.phdb-dropped`), not deleted.
+  - Check each listed xid's home (`phdb cluster status`'s in-doubt lists). A share whose home committed has lost its writes with the old history, as the guide's "What can be lost" says.
+- **Where it applies:** with D335 PR 4, a covered failover's promoted copy holds every share the old owner voted yes on, as a replicated prepare, and its resolver decides it by asking the home. So the list matters for partitions at `replica_acks` 0, and for a promote with `--allow-loss` or in a degraded `ASYNC` fallback.
+- **No behaviour changes:** no data is lost that the design kept. The design only promised a report.
+
+**A correction to D336 §8, with no effect** (audit120): the design said a range move's catch-up (`RawCommits`, D331) carries a commit's raw tag, so a move after a replay keeps the mark on the moved commits. `RawCommit` has no tag field, and none is added. Nothing reads one there: the catch-up's commits are feed-silent on the target, so no subscriber or later replay sees their tag, and no move of a partition starts while its tail is PENDING (D336 PR 2).
+
 ## Not in this ICR
 
 - **`promoted_from`** (D336 §3) is dropped (Amendment 4). The fork token lives in the promote intent's sibling file, in a `__phdb_cluster` row written with the identity, and in the map. It's cli-only, with no format change.

@@ -90,6 +90,63 @@ fn write_fork(dir: &Path, partition: &str, token: &[u8]) -> Result<(), ApiError>
     write().map_err(|e| ApiError::internal(format!("write {}: {e}", path.display())))
 }
 
+/// D335 PR 4b (cli692 on #2375): the xids of the inert prepares `partition`'s promote converts
+/// to shares in doubt, one hex line each, written and synced before the promote. While P's
+/// old owner's tail is PENDING, the resolver defers these alone (MUST 4, option A): the tail
+/// may commit them, while a share prepared here after the promote is left to its home. A
+/// crash between the write and the promote leaves a superset, which defers nothing the tail
+/// couldn't commit. The next promote here replaces it; a drop of the partition removes it.
+pub(crate) fn promote_converted(dir: &Path, partition: &str) -> PathBuf {
+    dir.join(format!("{partition}.phdb.converted"))
+}
+
+/// Writes and syncs [`promote_converted`]'s list.
+fn write_converted(dir: &Path, partition: &str, xids: &[Vec<u8>]) -> Result<(), ApiError> {
+    let mut text = String::new();
+    for x in xids {
+        text.push_str(&hex(x));
+        text.push('\n');
+    }
+    let path = promote_converted(dir, partition);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    super::write_synced(dir, &name, text.as_bytes())
+        .map_err(|e| ApiError::internal(format!("write {}: {e}", path.display())))
+}
+
+/// [`promote_converted`]'s list: empty when there's none. `None` when it can't be read, or a
+/// line isn't hex: the caller then defers every share in doubt, failing closed (cli692 on
+/// #2375), as deferring too few would let the resolver and the tail race.
+pub(crate) fn read_converted(dir: &Path, partition: &str) -> Option<Vec<Vec<u8>>> {
+    let path = promote_converted(dir, partition);
+    match std::fs::read_to_string(&path) {
+        Ok(s) => {
+            let list: Option<Vec<Vec<u8>>> = s
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| unhex(l.trim()))
+                .collect();
+            if list.is_none() {
+                eprintln!(
+                    "phdb serve: {} has a line that isn't hex: every share in doubt is deferred",
+                    path.display()
+                );
+            }
+            list
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(e) => {
+            eprintln!(
+                "phdb serve: read {}: {e}: every share in doubt is deferred",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 /// The promote fork token beside `partition`'s intent: empty when there's none (a 1.3
 /// build's intent) or it can't be read (cli692's (3): never an error).
 fn read_fork(dir: &Path, partition: &str) -> Vec<u8> {
@@ -342,8 +399,9 @@ impl Node {
         }
         let dir = self.dir.clone();
         let restore = req.restore;
+        let feed = self.server.get().is_some_and(|s| s.change_feed.is_some());
         let (installed, fork) =
-            tokio::task::spawn_blocking(move || stamp_files(&dir, &req)).await??;
+            tokio::task::spawn_blocking(move || stamp_files(&dir, &req, feed)).await??;
         // An operator's fence here was on the copy this node held before (a move away
         // fences it): a set installed now is another copy, at another epoch. It opens
         // fenced, and serves once the map gives it here. A stamp that installs nothing
@@ -675,8 +733,14 @@ pub(super) fn staged_any(dir: &Path, p: &str) -> bool {
 
 /// [`Node::stamp`]'s work on the files, on a blocking thread.
 /// The set it installed, and a promote's fork token (D336; empty when unknown or not a
-/// promote).
-fn stamp_files(dir: &Path, req: &StampRequest) -> Result<(Vec<PartitionFile>, Vec<u8>), ApiError> {
+/// promote). `feed`: the node serves with a change feed, so a promote's open keeps it on
+/// (#2375): the conversion of the copy's inert prepares logs them in a session that feeds
+/// the tables, or a feed of the new owner would find their decided commits' shares missing.
+fn stamp_files(
+    dir: &Path,
+    req: &StampRequest,
+    feed: bool,
+) -> Result<(Vec<PartitionFile>, Vec<u8>), ApiError> {
     let p = &req.partition;
     if req.promote && (req.restore || upload::ready_set(dir, p).is_some()) {
         return Err(ApiError::invalid(
@@ -731,12 +795,20 @@ fn stamp_files(dir: &Path, req: &StampRequest) -> Result<(Vec<PartitionFile>, Ve
     // The file, opened alone and not served, for its identity row: one shard by default
     // (a feed's recorded count is kept), small memory and no pinned threads, since it only
     // writes that row (feed1248's S3).
-    let options = pigeonhole::Options::default()
+    let mut options = pigeonhole::Options::default()
         .default_shards(1)
         .pin_threads(false)
         .memtable_budget(1 << 20)
         .block_cache(1 << 20)
         .row_cache(0);
+    // D335 PR 4b (#2375): a promote converts the copy's inert prepares into prepared shares,
+    // which the new owner's feed must hold to deliver their decided commits. The history
+    // the copy kept stays (`keep_last`); the served open sizes it as usual after.
+    if feed && req.promote {
+        options = options
+            .change_feed(pigeonhole::FeedRetention::bytes(1 << 20))
+            .change_feed_keep_last(true);
+    }
     // A Status read of the file at this moment holds its lock briefly: retried (#1770).
     let db = super::open_retrying(&main, &options)
         .map_err(|e| ApiError::internal(format!("open {}: {e}", main.display())))?;
@@ -827,6 +899,14 @@ fn stamp_files(dir: &Path, req: &StampRequest) -> Result<(Vec<PartitionFile>, Ve
                     .map(|t| t.as_bytes().to_vec())
                     .unwrap_or_default();
                 write_fork(dir, p, &token)?;
+                // D335 PR 4b: the inert prepares the promote converts, for the resolver's
+                // deferral while the old owner's tail is PENDING.
+                let converted: Vec<Vec<u8>> = db
+                    .replica_holdings()
+                    .map_err(|e| ApiError::internal(format!("read the copy's state: {e}")))?
+                    .map(|h| h.held.into_iter().map(|(x, _)| x).collect())
+                    .unwrap_or_default();
+                write_converted(dir, p, &converted)?;
                 write_intent(dir, req)?;
                 db.promote()
                     .map_err(|e| ApiError::internal(format!("promote {}: {e}", main.display())))?;
@@ -1059,7 +1139,7 @@ mod tests {
     fn a_promotes_stamp_answers_its_fork_token_and_keeps_it_with_the_identity() {
         let d = dir();
         let token = replica_copy(&d);
-        let (installed, fork) = stamp_files(&d, &promote(1, 3)).unwrap();
+        let (installed, fork) = stamp_files(&d, &promote(1, 3), false).unwrap();
         assert!(installed.is_empty());
         assert_eq!(fork, token);
         assert_eq!(epoch(&d), ("c1".into(), 3));
@@ -1075,9 +1155,9 @@ mod tests {
     fn a_promotes_rerun_after_a_lost_reply_still_answers_its_fork_token() {
         let d = dir();
         let token = replica_copy(&d);
-        drop(stamp_files(&d, &promote(1, 3)).unwrap());
+        drop(stamp_files(&d, &promote(1, 3), false).unwrap());
         assert!(!promote_intent(&d, "p1").exists(), "the intent is gone");
-        let (_, fork) = stamp_files(&d, &promote(1, 3)).unwrap();
+        let (_, fork) = stamp_files(&d, &promote(1, 3), false).unwrap();
         assert_eq!(fork, token);
     }
 
@@ -1088,13 +1168,29 @@ mod tests {
         let d = dir();
         let token = replica_copy(&d);
         STOP_AFTER_PROMOTE.lock().unwrap().push(d.clone());
-        stamp_files(&d, &promote(1, 3)).unwrap_err();
+        stamp_files(&d, &promote(1, 3), false).unwrap_err();
         assert!(promote_intent(&d, "p1").exists());
         assert!(promote_fork(&d, "p1").exists());
-        let (_, fork) = stamp_files(&d, &promote(1, 3)).unwrap();
+        let (_, fork) = stamp_files(&d, &promote(1, 3), false).unwrap();
         assert_eq!(fork, token);
         assert_eq!(fork_row(&d, 3), Some(token));
         assert!(!promote_fork(&d, "p1").exists());
+    }
+
+    /// D335 PR 4b (#2375): a promote of a replica copy lists the inert prepares it converts
+    /// beside the file, and the resolver reads the list back. None means none; a list it
+    /// can't read is `None`, so every share waits (cli692: fail closed).
+    #[test]
+    fn a_promote_lists_the_prepares_it_converts_and_an_unreadable_list_defers_all() {
+        let d = dir();
+        assert_eq!(read_converted(&d, "p1"), Some(Vec::new()));
+        write_converted(&d, "p1", &[b"x1".to_vec(), b"x2".to_vec()]).unwrap();
+        assert_eq!(
+            read_converted(&d, "p1"),
+            Some(vec![b"x1".to_vec(), b"x2".to_vec()])
+        );
+        std::fs::write(promote_converted(&d, "p1"), "not hex\n").unwrap();
+        assert_eq!(read_converted(&d, "p1"), None);
     }
 
     /// cli692's (3) on D336 Amendment 4: no fork token is never an error. A file at the
@@ -1104,13 +1200,98 @@ mod tests {
     fn a_promote_without_a_fork_token_answers_an_empty_one() {
         let d = dir();
         partition(&d, "p1", "c1", 3);
-        let (_, fork) = stamp_files(&d, &promote(1, 3)).unwrap();
+        let (_, fork) = stamp_files(&d, &promote(1, 3), false).unwrap();
         assert!(fork.is_empty());
         std::fs::write(promote_fork(&d, "p1"), "not hex").unwrap();
         assert!(read_fork(&d, "p1").is_empty());
         // Every other stamp's rerun answers none.
-        let (_, fork) = stamp_files(&d, &req(2)).unwrap();
+        let (_, fork) = stamp_files(&d, &req(2), false).unwrap();
         assert!(fork.is_empty());
+    }
+
+    /// #2375 (simp724's question): a promote's stamp on a node without `--change-feed`
+    /// (`feed` false) opens without mentioning the feed, so it inherits the feed the copy's
+    /// file records (D310's amendment). The promoted file keeps it, and it delivers the
+    /// converted share's decided commit.
+    #[test]
+    fn a_promotes_stamp_without_the_flag_keeps_the_copys_recorded_feed() {
+        use std::time::Duration;
+
+        let d = dir();
+        let src = crate::test_dir::fresh("phdb-stamp-primary-");
+        let fed = || {
+            pigeonhole::Options::default()
+                .create_if_missing(true)
+                .shards(1)
+                .pin_threads(false)
+                .change_feed(pigeonhole::FeedRetention::bytes(16 << 20))
+        };
+        let primary = pigeonhole::Pigeonhole::open(main_file(&src, "p1"), fed()).unwrap();
+        identity::write(
+            &primary,
+            &identity::Identity {
+                cluster_id: "c1".into(),
+                partition_id: "p1".into(),
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        let t = primary
+            .table("t")
+            .unwrap()
+            .family("f", pigeonhole::Family::default())
+            .create()
+            .unwrap();
+        let snap = primary.snapshot().unwrap();
+        let mut feed = primary.feed().from_snapshot(&snap).open().unwrap();
+        feed.include_prepares().unwrap();
+        let token = feed.token();
+        primary.backup_at(&snap, main_file(&d, "p1")).unwrap();
+        drop(snap);
+        // The copy's file records a feed, as one that served as an owner with it does.
+        let copy = pigeonhole::Pigeonhole::open(main_file(&d, "p1"), fed()).unwrap();
+        copy.begin_replication(&token).unwrap();
+        let mut txn = primary.transaction().unwrap();
+        txn.put(&t, b"a", "f", b"q", b"x");
+        txn.prepare(b"x", pigeonhole::Durability::GroupSync)
+            .unwrap();
+        let mut events = Vec::new();
+        while feed
+            .next_event(Duration::from_millis(200))
+            .unwrap()
+            .is_some()
+        {
+            events.push(feed.replicated().expect("an event was delivered"));
+        }
+        assert!(events.iter().all(|e| !e.is_catalog()), "{events:?}");
+        copy.apply_replicated(&events, events.last().unwrap().token())
+            .unwrap();
+        copy.close().unwrap();
+        drop((t, feed));
+        primary.close().unwrap();
+
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        assert_eq!(read_converted(&d, "p1"), Some(vec![b"x".to_vec()]));
+        let db = pigeonhole::Pigeonhole::open(
+            main_file(&d, "p1"),
+            pigeonhole::Options::default().shards(1).pin_threads(false),
+        )
+        .unwrap();
+        assert!(
+            db.info().unwrap().feed.is_some(),
+            "the recorded feed is kept"
+        );
+        let mut feed = db.feed().open().unwrap();
+        db.decide(b"x", true).unwrap().unwrap();
+        let mut commits = 0;
+        while feed
+            .next_event(Duration::from_millis(300))
+            .unwrap()
+            .is_some()
+        {
+            commits += 1;
+        }
+        assert_eq!(commits, 1, "the converted share's decided commit");
     }
 
     #[test]
@@ -1145,7 +1326,7 @@ mod tests {
         let mut bytes = std::fs::read(&ready).unwrap();
         bytes.push(0);
         std::fs::write(&ready, &bytes).unwrap();
-        let e = stamp_files(&d, &req(1)).unwrap_err();
+        let e = stamp_files(&d, &req(1), false).unwrap_err();
         assert_eq!(e.code, "FailedPrecondition", "{}", e.message);
         assert!(e.message.contains("doesn't match"), "{}", e.message);
         assert!(ready.exists());
@@ -1163,7 +1344,7 @@ mod tests {
         std::fs::write(d.join("p1.phdb-wal-7"), b"old").unwrap();
         let main = partition(&src, "p1", "c1", 1);
         let manifest = stage(&d, "p1", &main, "c1", 1);
-        assert_eq!(stamp_files(&d, &req(1)).unwrap().0, manifest);
+        assert_eq!(stamp_files(&d, &req(1), false).unwrap().0, manifest);
         assert_eq!(epoch(&d), ("c1".into(), 2));
         assert!(!d.join("p1.phdb-wal-7").exists());
         let first = replaced(&d);
@@ -1174,7 +1355,7 @@ mod tests {
         // Again, from a new copy at epoch 2.
         let main = partition(&src, "p1", "c1", 2);
         stage(&d, "p1", &main, "c1", 2);
-        stamp_files(&d, &req(2)).unwrap();
+        stamp_files(&d, &req(2), false).unwrap();
         assert_eq!(epoch(&d), ("c1".into(), 3));
         assert!(
             replaced(&d) > first,
@@ -1192,7 +1373,7 @@ mod tests {
         let mut r = req(5);
         r.restore = true;
         r.restore_from_cluster_id = "old".into();
-        stamp_files(&d, &r).unwrap();
+        stamp_files(&d, &r, false).unwrap();
         assert_eq!(epoch(&d), ("c1".into(), 6));
     }
 
@@ -1202,7 +1383,7 @@ mod tests {
         let (src, d) = (dir(), dir());
         let main = partition(&src, "p1", "other", 1);
         stage(&d, "p1", &main, "other", 1);
-        let e = stamp_files(&d, &req(1)).unwrap_err();
+        let e = stamp_files(&d, &req(1), false).unwrap_err();
         assert_eq!(e.code, "FailedPrecondition", "{}", e.message);
         assert!(
             e.message.contains("not what this stamp installs"),

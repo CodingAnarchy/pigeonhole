@@ -154,6 +154,9 @@ pub struct PreparedEvent {
     pub xid: Arc<[u8]>,
     /// Each participant's share body, by participant stream.
     pub shares: Vec<Vec<u8>>,
+    /// The seqno its prepare reserved for its commit (D335 PR 4b, #2375): its decided commit
+    /// lands there, and its abort later. A replica keeps it with the share's inert row.
+    pub id: Seqno,
 }
 
 /// One participant record of an external share (ICR 0149): its xid, how many participants
@@ -1746,6 +1749,7 @@ impl FeedReader {
             PreparedEvent {
                 xid: parts.xid,
                 shares: parts.got.into_values().collect(),
+                id,
             },
         ));
     }

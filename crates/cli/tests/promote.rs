@@ -154,3 +154,73 @@ fn a_replica_s_memory_store_pinned_to_another_model_fails_the_start() {
         "{out:?}"
     );
 }
+
+/// #2375 (cli692's question): `phdb promote` opens without mentioning the feed, so it
+/// inherits the feed the replica's file records (D310's amendment). A promote of a copy
+/// holding a replicated prepare keeps that feed, and the feed delivers the converted share's
+/// decided commit.
+#[test]
+fn promote_of_a_fed_copy_holding_a_prepare_keeps_its_feed() {
+    use std::time::Duration;
+
+    use pigeonhole::Durability;
+    use pigeonhole::replication::ReplicatedEvent;
+
+    let dir = TempDir::new("promote-fed");
+    let fed = || options().change_feed(FeedRetention::bytes(16 << 20));
+    let primary = Pigeonhole::open(dir.path().join("primary.phdb"), fed()).unwrap();
+    let mut feed = primary.feed().open().unwrap();
+    feed.include_prepares().unwrap();
+    let copy = dir.path().join("replica.phdb");
+    let r = Pigeonhole::open(&copy, fed()).unwrap();
+    let t = primary
+        .table("t")
+        .unwrap()
+        .family("f", Family::default())
+        .create()
+        .unwrap();
+    let mut txn = primary.transaction().unwrap();
+    txn.put(&t, b"a", "f", b"q", b"x");
+    txn.prepare(b"x", Durability::GroupSync).unwrap();
+    let mut events = Vec::new();
+    while feed
+        .next_event(Duration::from_millis(200))
+        .unwrap()
+        .is_some()
+    {
+        events.push(feed.replicated().expect("an event was delivered"));
+    }
+    for chunk in events.chunk_by(|a: &ReplicatedEvent, b| !a.is_catalog() && !b.is_catalog()) {
+        if chunk[0].is_catalog() {
+            for c in chunk {
+                r.apply_catalog(c, c.token()).unwrap();
+            }
+        } else {
+            r.apply_replicated(chunk, chunk.last().unwrap().token())
+                .unwrap();
+        }
+    }
+    r.close().unwrap();
+    drop(t);
+    drop(feed);
+    drop(primary);
+
+    let out = phdb(&["promote", copy.to_str().unwrap()]);
+    assert_eq!(out.status, 0, "{out:?}");
+    let r = Pigeonhole::open(&copy, options()).unwrap();
+    assert!(
+        r.info().unwrap().feed.is_some(),
+        "the recorded feed is kept"
+    );
+    let mut feed = r.feed().open().unwrap();
+    r.decide(b"x", true).unwrap().unwrap();
+    let mut commits = 0;
+    while feed
+        .next_event(Duration::from_millis(300))
+        .unwrap()
+        .is_some()
+    {
+        commits += 1;
+    }
+    assert_eq!(commits, 1, "the converted share's decided commit");
+}
