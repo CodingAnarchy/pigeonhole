@@ -638,6 +638,11 @@ message FailoverEvent {
   // acknowledged writes the copy may not hold (the owner's `degraded_from` in an ASYNC
   // fallback, or just past what the copy applied), when known.
   Position lost_from = 21;
+  // D335 PR 4b-2 (#2387): the prepared shares this promote's stamp transfers to `to`, by
+  // count, recorded while PENDING. A resumer finishes a PENDING promote with transfers only
+  // once its copy is stamped: it can't carry the shares to an unstamped copy, and promoting
+  // that copy without them would drop them.
+  uint32 transfers = 22;
 }
 
 // D336 (#2148): what became of a failed-over partition's old owner's tail.

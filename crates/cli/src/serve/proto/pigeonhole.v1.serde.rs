@@ -7495,6 +7495,9 @@ impl serde::Serialize for FailoverEvent {
         if self.lost_from.is_some() {
             len += 1;
         }
+        if self.transfers != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.FailoverEvent", len)?;
         if self.kind != 0 {
             let v = FailoverKind::try_from(self.kind)
@@ -7587,6 +7590,9 @@ impl serde::Serialize for FailoverEvent {
         if let Some(v) = self.lost_from.as_ref() {
             struct_ser.serialize_field("lost_from", v)?;
         }
+        if self.transfers != 0 {
+            struct_ser.serialize_field("transfers", &self.transfers)?;
+        }
         struct_ser.end()
     }
 }
@@ -7632,6 +7638,7 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
             "coverage",
             "lost_from",
             "lostFrom",
+            "transfers",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -7657,6 +7664,7 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
             ReplicaAcks,
             Coverage,
             LostFrom,
+            Transfers,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -7699,6 +7707,7 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
                             "replicaAcks" | "replica_acks" => Ok(GeneratedField::ReplicaAcks),
                             "coverage" => Ok(GeneratedField::Coverage),
                             "lostFrom" | "lost_from" => Ok(GeneratedField::LostFrom),
+                            "transfers" => Ok(GeneratedField::Transfers),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -7739,6 +7748,7 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
                 let mut replica_acks__ = None;
                 let mut coverage__ = None;
                 let mut lost_from__ = None;
+                let mut transfers__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Kind => {
@@ -7889,6 +7899,14 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
                             }
                             lost_from__ = map_.next_value()?;
                         }
+                        GeneratedField::Transfers => {
+                            if transfers__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("transfers"));
+                            }
+                            transfers__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(FailoverEvent {
@@ -7913,6 +7931,7 @@ impl<'de> serde::Deserialize<'de> for FailoverEvent {
                     replica_acks: replica_acks__.unwrap_or_default(),
                     coverage: coverage__.unwrap_or_default(),
                     lost_from: lost_from__,
+                    transfers: transfers__.unwrap_or_default(),
                 })
             }
         }

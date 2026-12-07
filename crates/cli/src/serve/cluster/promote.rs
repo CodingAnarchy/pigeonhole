@@ -31,6 +31,13 @@ use crate::serve::proto::{self, GetMapRequest, StatusRequest};
 pub(crate) static STOP_AFTER_STAMP: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
+/// A test's fault seam (#2387): the next promote through each of these `--node` URLs stops
+/// before its stamp, after its first map recorded it pending, as a crash there would leave
+/// it. Keyed by the URL, as [`STOP_AFTER_STAMP`].
+#[cfg(test)]
+pub(crate) static STOP_BEFORE_STAMP: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// How long the CLI's survey of a node's `Status` waits (#2152).
 const SURVEY_WAIT: Duration = Duration::from_secs(3);
 
@@ -449,7 +456,9 @@ async fn covered(
     // A copy that isn't a following replica, closed or stamped by an earlier run of this
     // promote, was checked then, and that run's pending event keeps what it claimed. Without
     // one, it's checked as any copy (feed1248's S2 on #2305): the rule below finds it isn't a
-    // replica at M.
+    // replica at M. One whose event transfers shares and whose copy isn't stamped yet is
+    // checked again (#2387, u2): this run's stamp must carry them, so the candidate rule
+    // counts the closed copy as the replica it was and finds them again.
     if !copy
         .as_ref()
         .is_some_and(|lp| lp.role() == proto::PartitionRole::Replica)
@@ -458,6 +467,7 @@ async fn covered(
                 && e.partition == p.id
                 && e.state() == proto::FailoverState::Pending
                 && e.to == to
+                && (e.transfers == 0 || copy.as_ref().is_some_and(|lp| lp.epoch == e.to_epoch))
         })
     {
         return ok(Coverage::Unspecified);
@@ -1245,6 +1255,8 @@ pub(crate) async fn run(
                 to_epoch: target,
                 replica_acks: super::map::failover_acks(&p),
                 lost_from: how.coverage().lost_from().map(Into::into),
+                // #2387: a resumer finishes it only once stamped (option (b)).
+                transfers: u32::try_from(how.transfers().len()).unwrap_or(u32::MAX),
                 ..proto::FailoverEvent::default()
             };
             e.set_kind(K::Partition);
@@ -1612,6 +1624,18 @@ impl Promoter for CliOps<'_> {
     }
 
     async fn stamp(&self, id: &str, req: proto::StampRequest) -> Result<Vec<u8>, Failure> {
+        #[cfg(test)]
+        {
+            let mut armed = STOP_BEFORE_STAMP
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(i) = armed.iter().position(|n| *n == self.args.node) {
+                armed.swap_remove(i);
+                return Err(Failure::usage(
+                    "the test's fault before the promote's stamp",
+                ));
+            }
+        }
         let url = url_of(self.args, &self.address(id)?);
         let (mut c, token) = connect(self.args, &url).await?;
         let lp = c

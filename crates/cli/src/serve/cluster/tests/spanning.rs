@@ -1688,14 +1688,14 @@ fn promoted_copy_completes(raise: bool) {
 /// which makes it a share in doubt there. Decided either way, its rows follow.
 #[test]
 fn a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_commits_it() {
-    transfer_case(1, true);
+    transfer_case(1, true, false);
 }
 
 /// [`a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_commits_it`], the
 /// share aborted: its home never reached its commit point, and it's decided abort there.
 #[test]
 fn a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_aborts_it() {
-    transfer_case(1, false);
+    transfer_case(1, false, false);
 }
 
 /// The coordinator's k2/R3 case: a fourth node, d, joins; p2's replicas are a, c and d at
@@ -1703,18 +1703,28 @@ fn a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_aborts_
 /// promoted with it, and it commits.
 #[test]
 fn at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_commits_it() {
-    transfer_case(2, true);
+    transfer_case(2, true, false);
 }
 
 /// [`at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_commits_it`], aborted.
 #[test]
 fn at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_aborts_it() {
-    transfer_case(2, false);
+    transfer_case(2, false, false);
 }
 
 /// `k` 1: replicas a and c, and c never gets the share. `k` 2: a fourth node d joins, replicas
 /// a, c and d, and d never gets it. The copy that never got it is promoted.
-fn transfer_case(k: u32, commit: bool) {
+/// #2387 (u2): the promote's starter stops after its first map recorded it pending with a
+/// transfer, before its stamp. The writer doesn't finish it (it can't carry the share), so
+/// p2 stays down; the operator's rerun counts c's closed copy as the replica it was, takes
+/// the share from a's answer again, and finishes it.
+#[test]
+fn a_promote_with_a_transfer_whose_starter_stopped_before_its_stamp_is_rerun() {
+    transfer_case(1, true, true);
+}
+
+/// `starter_stops`: the first promote stops before its stamp (#2387, u2), and is run again.
+fn transfer_case(k: u32, commit: bool, starter_stops: bool) {
     use crate::serve::cluster::spanning::seams::Step;
     use crate::serve::proto::{GetMapRequest, SetMapRequest};
     struct Restore(PathBuf);
@@ -1957,6 +1967,50 @@ fn transfer_case(k: u32, commit: bool) {
         // writer's duties finish a pending promote too, so on a slow runner the writer can
         // set that map first, and the promote's own finds its version taken (#2387's Windows
         // CI). Either way the map then records the promote done, covered, to M.
+        if starter_stops {
+            let args = super::replicas::args_at(a);
+            super::super::promote::STOP_BEFORE_STAMP
+                .lock()
+                .unwrap()
+                .push(args.node.clone());
+            let e = super::super::promote::promote(
+                &args,
+                "p2",
+                m_id,
+                true,
+                false,
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .err()
+            .expect("the starter stopped");
+            assert!(e.message().contains("before the promote's stamp"), "{e:?}");
+            let m = map().await.unwrap();
+            let e = m
+                .failovers
+                .iter()
+                .rev()
+                .find(|e| e.partition == "p2" && e.to == m_id)
+                .expect("the pending promote");
+            assert_eq!(
+                (e.state(), e.transfers),
+                (super::super::proto::FailoverState::Pending, 1),
+                "{e:?}"
+            );
+            // Nothing finishes it meanwhile: not the writer, which can't carry the share. (Its
+            // closed copy still answers, with the position its node reads from the file.)
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let m = map().await.unwrap();
+            let p2 = m.partitions.iter().find(|q| q.id == "p2").unwrap();
+            assert_eq!(p2.node, "b", "the pending promote was finished: {m:?}");
+            assert!(
+                m.failovers.iter().any(|e| e.partition == "p2"
+                    && e.to == m_id
+                    && e.state() == super::super::proto::FailoverState::Pending),
+                "{:?}",
+                m.failovers
+            );
+        }
         let promoted = super::super::promote::promote(
             &super::replicas::args_at(a),
             "p2",

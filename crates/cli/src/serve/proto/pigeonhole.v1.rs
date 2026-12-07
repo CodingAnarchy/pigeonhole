@@ -7759,6 +7759,12 @@ pub struct FailoverEvent {
     /// fallback, or just past what the copy applied), when known.
     #[prost(message, optional, tag = "21")]
     pub lost_from: ::core::option::Option<Position>,
+    /// D335 PR 4b-2 (#2387): the prepared shares this promote's stamp transfers to `to`, by
+    /// count, recorded while PENDING. A resumer finishes a PENDING promote with transfers only
+    /// once its copy is stamped: it can't carry the shares to an unstamped copy, and promoting
+    /// that copy without them would drop them.
+    #[prost(uint32, tag = "22")]
+    pub transfers: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Node {

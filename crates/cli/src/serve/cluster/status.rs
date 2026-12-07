@@ -125,49 +125,8 @@ impl Node {
                     _ => Ok(None),
                 };
                 if let Ok(Some(h)) = &held {
-                    let text = |x: &[u8]| String::from_utf8_lossy(x).into_owned();
-                    lp.replica_applied_position =
-                        (h.applied > 0).then(|| crate::serve::acks::Pos::commit(h.applied).into());
-                    lp.held_prepares = h
-                        .held
-                        .iter()
-                        .map(|(x, s)| proto::PrepareRef {
-                            xid: text(x),
-                            seqno: *s,
-                        })
-                        .collect();
-                    // #2375: the shares whose outcome it applied, so a failover tells "M
-                    // resolved X" from "M never got X".
-                    lp.resolved_prepares = h
-                        .resolved
-                        .iter()
-                        .map(|(x, at)| proto::PrepareRef {
-                            xid: text(x),
-                            seqno: *at,
-                        })
-                        .collect();
-                    lp.resolved_complete_above = h.complete_above;
-                    // D335 PR 4b-2: a covered failover's survey reads the shares too, from the
-                    // same snapshot, up to `--txn-max-in-doubt-wal-bytes`; past it, none, and
-                    // the failover blocks naming the xids.
-                    if req.held_prepare_shares {
-                        let cap = self.server.get().map_or(16 << 20, |s| s.in_doubt_wal_bytes);
-                        let total: u64 = h
-                            .held_shares
-                            .iter()
-                            .map(|s| super::prepare_transfer::bytes(s))
-                            .sum();
-                        if total <= cap {
-                            lp.held_prepare_shares = h
-                                .held
-                                .iter()
-                                .zip(&h.held_shares)
-                                .map(|((x, s), shares)| {
-                                    super::prepare_transfer::held(x, *s, shares.clone())
-                                })
-                                .collect();
-                        }
-                    }
+                    let cap = self.server.get().map_or(16 << 20, |s| s.in_doubt_wal_bytes);
+                    fill_holdings(&mut lp, h, req.held_prepare_shares, cap);
                 }
                 lp.replica_primary_seqno = c.primary_seqno;
                 lp.replica_lag_ms = c.lag_ms;
@@ -285,6 +244,38 @@ impl Node {
                 in_doubt(&mut lp, &part.db, &named, spanning.as_deref());
             }
             partitions.push(lp);
+        }
+        // #2387 (u2): this node's copy closed by a promote of it left pending, unstamped: its
+        // position and holdings, from one snapshot of its file, so a rerun of the promote
+        // counts it as the copy it was (`failover::candidates`) and computes its transfers.
+        if let Some(m) = &map {
+            for lp in partitions.iter_mut().filter(|lp| lp.role == 0) {
+                let Some(p) = m.partitions.iter().find(|p| p.id == lp.id) else {
+                    continue;
+                };
+                if super::failover::pending_target(m, p).is_none_or(|t| *t != self.id)
+                    || !(p.history_epoch <= lp.epoch && lp.epoch <= p.epoch)
+                {
+                    continue;
+                }
+                let path = self.dir.join(&lp.file);
+                let read = pigeonhole::Pigeonhole::open(
+                    &path,
+                    pigeonhole::Options::default().read_only(true),
+                )
+                .and_then(|db| db.replica_holdings());
+                match read {
+                    Ok(Some(h)) => {
+                        let cap = self.server.get().map_or(16 << 20, |s| s.in_doubt_wal_bytes);
+                        fill_holdings(lp, &h, req.held_prepare_shares, cap);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        lp.ok = false;
+                        lp.error = format!("its held prepares couldn't be read: {e}");
+                    }
+                }
+            }
         }
         // D336: a closed file a PENDING tail names as its old owner's is kept for the
         // replay, not misplaced (Amendment 2's M3): its bytes, and its last durable seqno
@@ -660,6 +651,56 @@ fn acks_target(
             Some(*kept.get_or_insert_with(|| crate::serve::acks::feed_head(db)))
         }
         _ => None,
+    }
+}
+
+/// A copy's position and prepares, from one snapshot of its state ([`Pigeonhole::replica_holdings`],
+/// I3): what it holds inert, what it applied the outcome of, from where that list is
+/// complete, and, if `shares`, the held shares' bodies up to `cap` bytes (none past it: a
+/// failover then blocks naming them).
+fn fill_holdings(
+    lp: &mut LocalPartition,
+    h: &pigeonhole::replication::ReplicaHoldings,
+    shares: bool,
+    cap: u64,
+) {
+    let text = |x: &[u8]| String::from_utf8_lossy(x).into_owned();
+    lp.replica_applied_position =
+        (h.applied > 0).then(|| crate::serve::acks::Pos::commit(h.applied).into());
+    lp.replica_applied_seqno = h.applied;
+    lp.held_prepares = h
+        .held
+        .iter()
+        .map(|(x, s)| proto::PrepareRef {
+            xid: text(x),
+            seqno: *s,
+        })
+        .collect();
+    // #2375: the shares whose outcome it applied, so a failover tells "M resolved X" from
+    // "M never got X".
+    lp.resolved_prepares = h
+        .resolved
+        .iter()
+        .map(|(x, at)| proto::PrepareRef {
+            xid: text(x),
+            seqno: *at,
+        })
+        .collect();
+    lp.resolved_complete_above = h.complete_above;
+    if shares {
+        let total: u64 = h
+            .held_shares
+            .iter()
+            .map(|s| super::prepare_transfer::bytes(s))
+            .sum();
+        if total <= cap {
+            lp.held_prepare_shares = h
+                .held
+                .iter()
+                .zip(&h.held_shares)
+                .map(|((x, s), shares)| super::prepare_transfer::held(x, *s, shares.clone()))
+                .collect();
+        }
     }
 }
 

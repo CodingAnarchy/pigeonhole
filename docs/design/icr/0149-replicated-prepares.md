@@ -182,6 +182,25 @@ No position of a prepare is compared with another stream's acknowledgements.
   - The promote's conversion then takes them with the rest, so their locks are held before any write and they appear in the converted list the resolver defers under a PENDING tail.
   - If any check fails, or M already holds that xid, the stamp is refused, nothing is written, and M stays a replica.
 
+**A promote with transfers left pending.** This is cli692's MUST on #2387, and the coordinator ruled option (b) with recovery path u2.
+- **The count.** The starter records `FailoverEvent.transfers = 22`, the share count, in its PENDING event.
+- **The resumer.** The writer resumes a pending promote only in these cases:
+  - its copy is stamped;
+  - or the event transfers nothing and the copy is closed.
+
+  Otherwise, under `replica_acks` or with transfers, P is blocked, and the pending promote and the way out are named. At `replica_acks` 0, where no failover claims coverage, D330's rule may still supersede the pending promote with a promote to another copy (Amendment 1's S2), as before. P never falls through to the candidate rule. The pending map took M out of P's replicas, so that rule would count the others alone and could call one covered that lacks writes only M acknowledged. That fall-through also hit a pending promote whose target is down (#2391), which the same block closes.
+- **The stamp.** On a file that's already a primary, the stamp refuses non-empty transfers and never skips them, unless every transferred xid is already in doubt there (the starter's own rerun).
+- **Recovery (u2).** The operator reruns the promote.
+  - M's node reports its copy, closed by the pending promote, from one snapshot of the file: its position and holdings.
+  - `candidates` counts it as the replica it was.
+  - The CLI's covered check doesn't trust the earlier run's claim while the event transfers shares and the copy is unstamped, so the rerun computes and carries them again.
+- **Tests.**
+  - `a_pending_promote_is_finished_only_when_safe_and_otherwise_blocks`, which includes M down;
+  - `a_pending_promotes_closed_copy_counts_as_its_replica`;
+  - `a_stamp_with_transfers_on_a_copy_promoted_without_them_is_refused` (the bad order);
+  - `a_stamp_rerun_whose_transfers_already_landed_is_accepted`;
+  - the e2e `a_promote_with_a_transfer_whose_starter_stopped_before_its_stamp_is_rerun`.
+
 The transfer is valid because c committed under X's holds on the old owner, so c touches none of X's rows. Tests: the four `spanning` cases (k1/R2 and k2/R3, each committed and aborted), each checking the new owner's feed delivers the decided commit once; `a_promote_refuses_a_transferred_share_that_fails_its_checks`; and the failover unit case `a_copy_at_m_that_never_got_a_share_takes_it_from_a_counted_copys_answer`.
 - Rejected: waiting on a share not yet in doubt instead of passing it over. A feed could then hang on a prepare that never reaches in doubt.
 - Rejected: promoting H after catching it up from M. That needs copy-to-copy following, which D328 doesn't have.
