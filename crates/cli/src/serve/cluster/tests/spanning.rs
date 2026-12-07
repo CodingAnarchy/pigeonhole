@@ -1893,14 +1893,27 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
             },
         )
         .await;
-        txn_write(
-            a,
-            &id,
-            vec![put_row("alice", "1"), put_row("hank", "2")],
-            None,
+        // Retried while p2's lease is still being granted after the start (#2387's macOS
+        // CI: "no lease on this node yet"), as the begin is for p1's.
+        eventually_why(
+            Duration::from_secs(30),
+            "the spanning write",
+            async || match txn_write(
+                a,
+                &id,
+                vec![put_row("alice", "1"), put_row("hank", "2")],
+                None,
+            )
+            .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.message().contains("no lease on this node yet") => {
+                    Err(e.message().to_owned())
+                }
+                Err(e) => panic!("the spanning write: {e:?}"),
+            },
         )
-        .await
-        .unwrap();
+        .await;
         // Committed: stopped before the decides, the home's row written. Aborted: stopped
         // before the commit point, the home never commits.
         let step = if commit {
