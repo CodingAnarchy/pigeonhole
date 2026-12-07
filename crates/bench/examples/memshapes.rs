@@ -15,8 +15,11 @@
 //! BM25 over the text index, and recency.
 //!
 //! A memory's id is its creation time plus 8 random bytes, so ties in the fusion sort may fall
-//! differently between runs. Recall's clock is fixed (`now_us`), so recency doesn't move with
-//! the wall clock. The shards are application-owned (`support/shards.rs`), and their work is
+//! differently between runs. The setup gives each memory a fixed creation time
+//! (`Memory::created_us`, ICR 0151), and recall's clock is fixed (`now_us`), so neither the ids'
+//! time bytes nor recency move with the wall clock. With the clock's time, the count rose about
+//! 2.5% whenever a time byte of every id was 0x00, which a key escapes (71.6 minutes in every
+//! 12.7 days for byte 3). The shards are application-owned (`support/shards.rs`), and their work is
 //! counted with the caller's.
 //!
 //! Only the measured work runs inside functions named `shape_*`, each counting its thread's
@@ -42,6 +45,8 @@ const VOCABULARY: usize = 512;
 /// The recall clock, fixed and later than any setup memory: recency ranks by creation order,
 /// which is the setup's write order, whatever the wall clock says.
 const NOW_US: u64 = 1_900_000_000_000_000;
+/// The first setup memory's creation time. The next ones follow a second apart.
+const FIRST_US: u64 = 1_800_000_000_000_000;
 
 fn main() {
     measure::fix_hash_seeds();
@@ -61,10 +66,13 @@ fn main() {
             let store = Store::create(&db, STORE, StoreOptions::new().embedding(model)).unwrap();
             let mut rng = Rng(0x5eed_1828);
             let words = vocabulary();
+            let mut times = creation_times();
             for _ in 0..MEMORIES {
                 let n = 8 + rng.below(16);
                 let text = sentence(&mut rng, &words, n);
-                let memory = Memory::new(text).embedding(embedding(&mut rng));
+                let memory = Memory::new(text)
+                    .embedding(embedding(&mut rng))
+                    .created_us(times.next().unwrap());
                 store.remember(NS, memory).unwrap();
             }
             let queries: Vec<(String, Vec<f32>)> = (0..PER_ITERATION * iters)
@@ -168,6 +176,14 @@ fn sentence(rng: &mut Rng, words: &[String], n: usize) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The setup's creation times: a second apart from [`FIRST_US`], skipping any whose id
+/// bytes (`u64::MAX − time`, big-endian) hold a 0x00, so no key needs an escape for it.
+fn creation_times() -> impl Iterator<Item = u64> {
+    (0..)
+        .map(|i| FIRST_US + i * 1_000_000)
+        .filter(|t| !(u64::MAX - t).to_be_bytes().contains(&0))
 }
 
 fn embedding(rng: &mut Rng) -> Vec<f32> {

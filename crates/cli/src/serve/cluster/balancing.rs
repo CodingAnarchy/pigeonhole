@@ -296,6 +296,9 @@ pub(crate) fn views(
                 neighbours,
                 ranges,
                 pinned_ranges,
+                cover: super::map::Cover::of(p),
+                degraded: super::map::failover_acks(p) >= 1
+                    && lp.is_some_and(|lp| lp.degraded_from.is_some()),
             }
         })
         .collect();
@@ -928,6 +931,8 @@ impl Node {
                 prefix: "bal",
                 with: Some(&with),
                 on_started: Some(&started),
+                // D335 PR 3c: the balancer never moves a range to a less-covered partition.
+                allow_uncovered: false,
             };
             let out = super::moving::run_as(&args, &p, &to, false, None, &how).await;
             if let Err(f) = &out {
@@ -1024,6 +1029,7 @@ impl Node {
             key: key.clone(),
             node: to_node.clone(),
             id: None,
+            replica_nodes: None,
         };
         let (why, node) = (why.to_owned(), Arc::downgrade(self));
         let task = tokio::spawn(async move {
@@ -1073,6 +1079,8 @@ impl Node {
                 prefix: "bal",
                 with: Some(&with),
                 on_started: Some(&started),
+                // D335 PR 3c: the balancer never moves a range to a less-covered partition.
+                allow_uncovered: false,
             };
             let out = super::range_move::split_as(&args, &spec, None, &how).await;
             if let Err(f) = &out {
@@ -1172,6 +1180,8 @@ impl Node {
                 prefix: "bal",
                 with: Some(&with),
                 on_started: Some(&started),
+                // D335 PR 3c: the balancer never moves a range to a less-covered partition.
+                allow_uncovered: false,
             };
             let out = super::range_merge::run_as(&args, from, into, None, true, &how).await;
             let Some(node) = node.upgrade() else { return };

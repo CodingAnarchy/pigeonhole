@@ -399,6 +399,12 @@ pub(crate) enum ClusterCommand {
         /// nothing reports one range's bytes: a small range in a big partition fits anyway.
         #[arg(long, conflicts_with_all = ["abort", "resume"])]
         skip_fit_check: bool,
+        /// Move the range though `--to` covers its writes on fewer replicas than `--from`
+        /// (a lower `replica_acks`, or as many under the `ASYNC` policy where `--from`
+        /// refuses): the range's acknowledged writes lose that cover (D335). With `--resume`,
+        /// goes on with a move started so.
+        #[arg(long, conflicts_with = "abort")]
+        allow_uncovered: bool,
         #[command(flatten)]
         node: NodeArgs,
         /// Give up waiting for the move after SECS (at least 1): the error names the phase
@@ -429,6 +435,12 @@ pub(crate) enum ClusterCommand {
         /// that records the split. Refused if taken or not a partition id: give one here.
         #[arg(long, value_name = "ID")]
         id: Option<String>,
+        /// The new partition's replica nodes, comma-separated (D335). By default, where
+        /// `--from` has replica acks, its replica nodes (less `--to`), with its
+        /// `replica_acks` and policy, so the moved range keeps its cover; none where it
+        /// hasn't. At least `--from`'s `replica_acks` of them, none of them `--to`.
+        #[arg(long, value_name = "ID,..", value_delimiter = ',')]
+        replica_nodes: Option<Vec<String>>,
         /// Start the split though its plan says the copy would outrun the source's
         /// `--move-retention-cap`, as `move-range`'s.
         #[arg(long)]
@@ -455,6 +467,9 @@ pub(crate) enum ClusterCommand {
         /// `move-range`'s (S's whole file is the merge's exact size).
         #[arg(long)]
         skip_fit_check: bool,
+        /// Merge though `--into` covers its writes on fewer replicas, as `move-range`'s.
+        #[arg(long)]
+        allow_uncovered: bool,
         #[command(flatten)]
         node: NodeArgs,
         /// Give up waiting for a range move after SECS (at least 1), as `move-range`'s.
@@ -609,11 +624,18 @@ pub(crate) fn run(cli: &Cli, cmd: &ClusterCommand) -> Result<Report, Failure> {
         )),
         ClusterCommand::MoveRange {
             resume: Some(id),
+            allow_uncovered,
             node,
             timeout,
             ..
         } => runtime()?.block_on(async {
-            super::range_move::resume(node, id, timeout.map(Duration::from_secs)).await?;
+            super::range_move::resume_with(
+                node,
+                id,
+                timeout.map(Duration::from_secs),
+                *allow_uncovered,
+            )
+            .await?;
             Ok(report(
                 "cluster move-range",
                 vec![("move", id.clone().into())],
@@ -627,6 +649,7 @@ pub(crate) fn run(cli: &Cli, cmd: &ClusterCommand) -> Result<Report, Failure> {
             start,
             end,
             skip_fit_check,
+            allow_uncovered,
             node,
             timeout,
             ..
@@ -641,6 +664,7 @@ pub(crate) fn run(cli: &Cli, cmd: &ClusterCommand) -> Result<Report, Failure> {
             },
             timeout.map(Duration::from_secs),
             !skip_fit_check,
+            *allow_uncovered,
         )),
         ClusterCommand::Split {
             table,
@@ -648,6 +672,7 @@ pub(crate) fn run(cli: &Cli, cmd: &ClusterCommand) -> Result<Report, Failure> {
             key,
             to,
             id,
+            replica_nodes,
             skip_fit_check,
             node,
             timeout,
@@ -659,6 +684,7 @@ pub(crate) fn run(cli: &Cli, cmd: &ClusterCommand) -> Result<Report, Failure> {
                 key: key.as_bytes().to_vec(),
                 node: to.clone(),
                 id: id.clone(),
+                replica_nodes: replica_nodes.clone(),
             },
             timeout.map(Duration::from_secs),
             !skip_fit_check,
@@ -667,6 +693,7 @@ pub(crate) fn run(cli: &Cli, cmd: &ClusterCommand) -> Result<Report, Failure> {
             partition,
             into,
             skip_fit_check,
+            allow_uncovered,
             node,
             timeout,
         } => runtime()?.block_on(super::range_merge::run(
@@ -675,6 +702,7 @@ pub(crate) fn run(cli: &Cli, cmd: &ClusterCommand) -> Result<Report, Failure> {
             into,
             timeout.map(Duration::from_secs),
             !skip_fit_check,
+            *allow_uncovered,
         )),
         ClusterCommand::DropPartition { partition, node } => {
             runtime()?.block_on(partition_call(node, partition, Call::Drop))

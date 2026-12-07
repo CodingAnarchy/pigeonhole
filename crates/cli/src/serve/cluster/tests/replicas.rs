@@ -2742,6 +2742,42 @@ fn a_held_run_applies_when_the_owners_stream_ends() {
     unwatch(&dirs[0]);
 }
 
+/// #2358: a run gathered when the peek after it finds the owner's stream ended (so it
+/// wasn't held) applies before the follow returns, as a held run does. While the seam is
+/// listed, every follow of a's copy gathers the write and finds the end at that peek, so
+/// the copy applies it only if the stream's end applies what was gathered.
+#[test]
+fn a_run_gathered_when_the_peek_finds_the_streams_end_applies() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    crate::serve::replica::END_AT_PEEK
+        .lock()
+        .unwrap()
+        .push(dirs[0].clone());
+    rt.block_on(async {
+        let write = put_in(ports[2], "r", "e1").await;
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to apply the write its owner's stream ended after",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_applied_seqno >= write)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+    });
+    crate::serve::replica::END_AT_PEEK
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[0]);
+}
+
 /// Starts recording what the replica copies of the node over `dir` apply and acknowledge.
 fn watch(dir: &Path) {
     crate::serve::replica::WATCHED
@@ -3219,6 +3255,374 @@ fn a_forced_removal_of_a_live_replica_closes_its_copy_only_once_the_owner_settle
             (q.replicas.as_slice(), q.replica_acks),
             (&["b".to_owned()][..], 1)
         );
+    });
+}
+
+/// Node `port`'s map.
+async fn the_map_at(port: u16) -> ClusterMap {
+    client(port)
+        .await
+        .get_map(GetMapRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+use crate::serve::proto::MovePhase;
+
+/// D335 PR 3c: node `port`'s status of move `id` on partition `p`, if it lists one.
+async fn move_on(port: u16, p: &str, id: &str) -> Option<crate::serve::proto::MoveStatus> {
+    client(port)
+        .await
+        .status(StatusRequest::default())
+        .await
+        .ok()?
+        .into_inner()
+        .partitions
+        .into_iter()
+        .find(|lp| lp.id == p && lp.role() != PartitionRole::Replica)?
+        .moves
+        .into_iter()
+        .find(|m| m.id == id)
+}
+
+/// D335 PR 3c: [`following`], with c's copy of p2 (b's) following and p2 at `replica_acks`
+/// 1: a range move from p3 into p2 is a move into a partition with replica acks.
+async fn p2_acked_by_c(ports: &[u16]) {
+    let (a, c) = (ports[0], ports[2]);
+    set_replicas(a, "p2", &["c"]).await;
+    eventually_within(FOLLOW, "c's replica of p2 to follow b", async || {
+        copy_of(c, "p2")
+            .await
+            .is_some_and(|lp| lp.replica_state() == ReplicaState::Following)
+    })
+    .await;
+    set_acks(a, "p2", 1).await.unwrap();
+}
+
+/// The `phdb cluster move-range` of `r` from "m" on, p3 to p2, in a task of its own.
+fn move_r_to_p2(
+    a: u16,
+    allow_uncovered: bool,
+) -> tokio::task::JoinHandle<Result<crate::output::Report, crate::exit::Failure>> {
+    let spec = super::super::range_move::Spec {
+        table: "r".into(),
+        from: "p3".into(),
+        to: "p2".into(),
+        start: Some(b"m".to_vec()),
+        end: None,
+    };
+    let args = args_at(a);
+    tokio::spawn(async move {
+        super::super::range_move::run(
+            &args,
+            &spec,
+            Some(Duration::from_secs(120)),
+            true,
+            allow_uncovered,
+        )
+        .await
+    })
+}
+
+/// D335 PR 3c (§8b, simp724's M5): a range move into a partition with replica acks waits
+/// for them. With b holding back its replicas' acknowledgements, the move into p2 stays at
+/// CATCHING_UP, unfenced, and b reports the position its replicas must acknowledge: the
+/// range's copy isn't handed over until a copy of p2 holds it, so a failover of p2 right
+/// after the hand-over can't lose the range's acknowledged writes. Once b counts acks again,
+/// the move finishes.
+#[test]
+fn a_move_into_a_partition_with_replica_acks_waits_for_its_replicas_before_the_fence() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    rt.block_on(async {
+        let a = ports[0];
+        p2_acked_by_c(&ports).await;
+        for row in ["m1", "m2", "n1"] {
+            put_in(ports[1], "r", row).await;
+        }
+        super::super::seams::HOLD_ACKS
+            .lock()
+            .unwrap()
+            .push(dirs[1].clone());
+        let driver = move_r_to_p2(a, false);
+        let catching_up = || async {
+            the_map_at(a)
+                .await
+                .moves
+                .first()
+                .map(super::super::map::phase)
+        };
+        eventually_within(FOLLOW, "the move to reach CATCHING_UP", async || {
+            catching_up().await == Some(MovePhase::CatchingUp)
+        })
+        .await;
+        let id = the_map_at(a).await.moves[0].id.clone();
+        eventually_within(FOLLOW, "b to report its replicas' target", async || {
+            move_on(ports[1], "p2", &id)
+                .await
+                .is_some_and(|s| s.acks_target.is_some())
+        })
+        .await;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                catching_up().await,
+                Some(MovePhase::CatchingUp),
+                "fenced before p2's replicas acknowledged the copy"
+            );
+        }
+        super::super::seams::HOLD_ACKS
+            .lock()
+            .unwrap()
+            .retain(|d| *d != dirs[1]);
+        driver.await.unwrap().unwrap();
+        assert!(the_map_at(a).await.moves.is_empty());
+    });
+}
+
+/// D335 PR 3c: the writer refuses a map that hands a move over into a partition with replica
+/// acks before the target's replicas acknowledged its head (its `acks_target`), whichever
+/// driver sets it, then takes it once they have.
+#[test]
+fn the_writer_refuses_a_hand_over_into_a_partition_whose_replicas_havent_acknowledged_it() {
+    use crate::serve::proto::{MoveKind, RangeMove, SplitKey, split_key};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    rt.block_on(async {
+        let (a, b, c) = (ports[0], ports[1], ports[2]);
+        p2_acked_by_c(&ports).await;
+        put_in(b, "r", "m1").await;
+        super::super::seams::HOLD_ACKS
+            .lock()
+            .unwrap()
+            .push(dirs[1].clone());
+        step(a, &|m, _| {
+            m.moves.push(RangeMove {
+                id: "mv1".into(),
+                kind: MoveKind::Range as i32,
+                table: "r".into(),
+                start: Some(SplitKey {
+                    key: Some(split_key::Key::Text("m".into())),
+                }),
+                end: None,
+                from: "p3".into(),
+                to: "p2".into(),
+                phase: MovePhase::Copying as i32,
+                ..Default::default()
+            });
+        })
+        .await;
+        eventually_within(FOLLOW, "b to copy the range", async || {
+            move_on(b, "p2", "mv1").await.is_some_and(|s| s.copy_done)
+        })
+        .await;
+        for phase in [MovePhase::CatchingUp, MovePhase::HandingOver] {
+            step(a, &|m, _| m.moves[0].phase = phase as i32).await;
+        }
+        let mut fence = 0;
+        eventually_within(FOLLOW, "c's fence to report its seqno", async || {
+            fence = move_on(c, "p3", "mv1").await.map_or(0, |s| s.fence_seqno);
+            fence != 0
+        })
+        .await;
+        step(a, &|m, _| m.moves[0].final_seqno = fence).await;
+        eventually_within(FOLLOW, "b to apply through the fence", async || {
+            move_on(b, "p2", "mv1")
+                .await
+                .is_some_and(|s| s.acks_target.is_some())
+        })
+        .await;
+        let hand_over = |m: &mut ClusterMap, version: u64| {
+            let t = m.tables.iter_mut().find(|t| t.name == "r").unwrap();
+            *t = super::super::map::handed_over(t, b"m", None, "p2");
+            let p3 = m.partitions.iter_mut().find(|p| p.id == "p3").unwrap();
+            p3.epoch += 1;
+            m.moves[0].phase = MovePhase::HandedOver as i32;
+            m.moves[0].handed_over_term = m.writer_term;
+            m.moves[0].handed_over_version = version;
+        };
+        let try_hand_over = || async {
+            let mut m = the_map_at(a).await;
+            let expected = m.map_version;
+            m.map_version += 1;
+            hand_over(&mut m, expected + 1);
+            client(a)
+                .await
+                .set_map(SetMapRequest {
+                    force: false,
+                    expected_map_version: expected,
+                    map: Some(m),
+                    copies: Vec::new(),
+                })
+                .await
+        };
+        let refused = try_hand_over().await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "{refused:?}"
+        );
+        assert!(
+            refused.message().contains("can't be handed over yet"),
+            "{refused:?}"
+        );
+        super::super::seams::HOLD_ACKS
+            .lock()
+            .unwrap()
+            .retain(|d| *d != dirs[1]);
+        eventually_within(FOLLOW, "the hand-over to land", async || {
+            try_hand_over().await.is_ok()
+        })
+        .await;
+    });
+}
+
+/// D335 PR 3c (§8b): a range of a partition with replica acks moves into one covering fewer
+/// replicas only with `--allow-uncovered`.
+#[test]
+fn a_move_into_a_partition_covering_fewer_replicas_needs_allow_uncovered() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Leased nodes, so the writer takes the raise's second step: until then p3 counts at
+    // its old k, 0, and has nothing to lose.
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    let (_stops, ports) = three_leased(&rt, &dirs);
+    rt.block_on(async {
+        let a = ports[0];
+        table_on_p3(&ports).await;
+        set_replicas(a, "p3", &["a"]).await;
+        eventually_within(FOLLOW, "a's copy of p3 to follow c", async || {
+            copy_of(a, "p3")
+                .await
+                .is_some_and(|lp| lp.replica_state() == ReplicaState::Following)
+        })
+        .await;
+        // p3 (c's) at k 1; p2 at k 0.
+        set_acks(a, "p3", 1).await.unwrap();
+        eventually_within(FOLLOW, "the raise's second step", async || {
+            the_map_at(a)
+                .await
+                .partitions
+                .iter()
+                .any(|p| p.id == "p3" && p.replica_acks == 1 && p.replica_acks_failover.is_none())
+        })
+        .await;
+        // p3 takes writes once its lease is granted at the raised map's epoch.
+        eventually_within(FOLLOW, "p3 to take a write", async || {
+            let mut w = put_row("m1", "v");
+            w.row.as_mut().unwrap().table = "r".into();
+            data(ports[1])
+                .await
+                .mutate(crate::serve::proto::MutateRequest {
+                    replication: 0,
+                    writes: Some(w),
+                    durability: 0,
+                })
+                .await
+                .is_ok()
+        })
+        .await;
+        // Refused at the start, before any record: not a move started and then aborted.
+        let Err(refused) = move_r_to_p2(a, false).await.unwrap() else {
+            panic!("the move into a less-covered p2 went ahead");
+        };
+        assert!(
+            !refused.message().contains("aborted"),
+            "{}",
+            refused.message()
+        );
+        assert!(
+            refused.message().contains("--allow-uncovered")
+                && refused.message().contains("fewer than"),
+            "{}",
+            refused.message()
+        );
+        assert!(the_map_at(a).await.moves.is_empty());
+        // cli692's Q1 and Q2 on #2353: a forced move stopped at CATCHING_UP, resumed without
+        // --allow-uncovered, is refused there and keeps its record; with it, it goes on.
+        use crate::serve::proto::MovePhase;
+        let args = args_at(a);
+        super::super::range_move::STOP
+            .lock()
+            .unwrap()
+            .push((args.node.clone(), MovePhase::CatchingUp));
+        let Err(stopped) = move_r_to_p2(a, true).await.unwrap() else {
+            panic!("the forced move ran past CATCHING_UP");
+        };
+        assert!(stopped.message().contains("stopped at"), "{stopped:?}");
+        let id = the_map_at(a).await.moves[0].id.clone();
+        let timeout = Some(Duration::from_secs(120));
+        let Err(refused) = super::super::range_move::resume_with(&args, &id, timeout, false).await
+        else {
+            panic!("the forced move resumed without --allow-uncovered");
+        };
+        assert!(
+            refused.message().contains("stays at CATCHING_UP")
+                && !refused.message().contains("aborted"),
+            "{}",
+            refused.message()
+        );
+        let m = the_map_at(a).await;
+        assert_eq!(m.moves.len(), 1, "{:?}", m.moves);
+        assert_eq!(super::super::map::phase(&m.moves[0]), MovePhase::CatchingUp);
+        super::super::range_move::resume_with(&args, &id, timeout, true)
+            .await
+            .unwrap();
+        assert!(the_map_at(a).await.moves.is_empty());
+    });
+}
+
+/// D335 PR 3c (§8b): a split of a partition with replica acks creates its new partition with
+/// the source's replica nodes, `replica_acks` and policy, in the change that records it, and
+/// its copy follows; an abort drops the copy with the partition.
+#[test]
+fn a_split_of_a_partition_with_replica_acks_keeps_its_cover_and_its_abort_drops_the_copies() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    rt.block_on(async {
+        let a = ports[0];
+        // p3 (c's) at k 1, its copy on a.
+        set_acks(a, "p3", 1).await.unwrap();
+        put_in(ports[1], "r", "m1").await;
+        let args = args_at(a);
+        let spec = super::super::range_move::SplitSpec {
+            table: "r".into(),
+            from: "p3".into(),
+            key: b"m".to_vec(),
+            node: "b".into(),
+            id: None,
+            replica_nodes: None,
+        };
+        let (id, new) = super::super::range_move::begin_split(
+            &args,
+            &spec,
+            &super::super::moving::Start {
+                prefix: "split",
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let m = the_map_at(a).await;
+        let p = m.partitions.iter().find(|p| p.id == new).unwrap();
+        let p3 = m.partitions.iter().find(|p| p.id == "p3").unwrap();
+        assert_eq!(p.replicas, ["a"]);
+        assert_eq!(p.replica_acks, 1);
+        assert_eq!(p.replica_ack_policy, p3.replica_ack_policy);
+        eventually_within(FOLLOW, "a's copy of the new partition", async || {
+            copy_of(a, &new).await.is_some()
+        })
+        .await;
+        super::super::range_move::abort(&args, &id, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        let m = the_map_at(a).await;
+        assert!(!m.partitions.iter().any(|p| p.id == new));
+        eventually_within(FOLLOW, "a to move its copy aside", async || {
+            copy_of(a, &new).await.is_none()
+                && super::range_moves::dropped_files(&dirs[0], &new).len() == 1
+        })
+        .await;
     });
 }
 

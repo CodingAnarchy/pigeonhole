@@ -1287,7 +1287,7 @@ fn a_share_prepared_before_a_move_holds_it_until_the_home_decides() {
                 start: Some(b"c".to_vec()),
                 end: Some(b"f".to_vec()),
             };
-            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true)
+            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true, false)
                 .await
                 .map(drop)
         });

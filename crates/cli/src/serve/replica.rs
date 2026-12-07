@@ -835,6 +835,13 @@ pub(crate) static HOLD_FOLLOWS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) const HELD_FOLLOW: &str = "the test's hold on follows";
 
+/// The tests' fault seam (#2358): a replica copy on the node over one of these directories
+/// finds its owner's stream ended at the peek after a message's events joined its run, as
+/// when the owner's connection drops right after it sent them. [`END_STREAM`] ends it only
+/// while the copy waits, when nothing is gathered.
+#[cfg(test)]
+pub(crate) static END_AT_PEEK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// The tests' seam: a replica copy on the node over one of these directories gathers runs
 /// at `replica_acks` 0 with these events and wait in place of [`COALESCE_EVENTS`] and
 /// [`COALESCE_WAIT`].
@@ -880,6 +887,12 @@ fn watched_at(dir: &Path, record: impl FnOnce(&mut Watched)) {
 /// one that bootstrapped again (D328).
 #[cfg(test)]
 pub(crate) static BOOTSTRAPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The tests' inspection seam (#2368): each break a bootstrap's download went on from, with
+/// its side file's path and the words `last_error` got. Info shows only the latest, and a
+/// later break or the bootstrap's end replaces it between two reads.
+#[cfg(test)]
+pub(crate) static BOOTSTRAP_BREAKS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 /// Each dial of a replica copy's follower (D335): its node's cluster directory and the
 /// address it followed through, so a test can tell the replication listener from the main
@@ -1898,11 +1911,11 @@ impl Replica {
                         Err(status) => halt_of(&status),
                         _ => Halt::Failed(format!("{} ended the stream", self.primary())),
                     };
-                    // A run held for more applies before the stream's end returns, as every
-                    // run it heard did before holding: an owner that died or was fenced
-                    // leaves this copy, promoted say, with every write it had received
-                    // (feed1248's S1 on #2313).
-                    if held.take().is_some() {
+                    // What the copy gathered applies before the stream's end returns: an
+                    // owner that died or was fenced leaves this copy, promoted say, with
+                    // every write it had received (feed1248's S1 on #2313). Held for more,
+                    // or not held because the peek after it found this end (#2358).
+                    if !run.events.is_empty() {
                         if let Err(halt) = self.apply_run(&db, &mut run).await {
                             return halt;
                         }
@@ -1973,7 +1986,7 @@ impl Replica {
             // `COALESCE_EVENTS` events or `COALESCE_WAIT` (item 3 on #2267).
             held = None;
             if !run.events.is_empty() {
-                peeked = ready(&mut stream);
+                peeked = self.peek_after_run(&mut stream);
                 if peeked.is_none() {
                     match self.hold_until(&run) {
                         Some(until) => {
@@ -2180,6 +2193,28 @@ impl Replica {
         }
         #[cfg(not(test))]
         stream.message().await
+    }
+
+    /// The peek at the latency bound, with a run gathered: the owner's next message if one is
+    /// ready now. In tests, the stream's end once the copy's node is listed in
+    /// [`END_AT_PEEK`].
+    fn peek_after_run(
+        &self,
+        stream: &mut tonic::Streaming<proto::ReplicationBatch>,
+    ) -> Option<Result<Option<proto::ReplicationBatch>, tonic::Status>> {
+        #[cfg(test)]
+        if let Upstream::Owner { node, .. } = &self.upstream
+            && node.upgrade().is_some_and(|n| {
+                END_AT_PEEK
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .any(|d| n.dir() == d)
+            })
+        {
+            return Some(Ok(None));
+        }
+        ready(stream)
     }
 
     /// Records into [`WATCHED`]'s entry for this copy's node, if a test listed it.
@@ -2434,6 +2469,16 @@ impl Replica {
             Break::Ended => "the stream ended before the last chunk".to_owned(),
             Break::Status(status) => status.message().to_owned(),
         };
+        // A break the download goes on from: `last_error` says why until the next one, or
+        // until the bootstrap is done.
+        let broke_with = |error: String| {
+            #[cfg(test)]
+            BOOTSTRAP_BREAKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((side.to_path_buf(), error.clone()));
+            self.status().last_error = error;
+        };
         // Info says where the bootstrap is, and why it's resuming (#1595), while the state
         // stays `bootstrapping`.
         let step = |s: Step<'_>| match s {
@@ -2443,12 +2488,11 @@ impl Replica {
                 self.set_bootstrap("downloading", bytes);
             }
             Step::Resuming(broke) => {
-                self.status().last_error = format!("downloading the bootstrap copy: {broke}");
+                broke_with(format!("downloading the bootstrap copy: {broke}"));
             }
-            Step::Fresh(why) => {
-                self.status().last_error =
-                    format!("downloading the bootstrap copy: {why}; starting a fresh copy");
-            }
+            Step::Fresh(why) => broke_with(format!(
+                "downloading the bootstrap copy: {why}; starting a fresh copy"
+            )),
         };
         let copy = download(
             first,

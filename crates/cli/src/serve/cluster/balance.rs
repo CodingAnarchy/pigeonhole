@@ -159,6 +159,11 @@ pub(crate) struct PartView {
     pub(crate) ranges: Vec<KeySpan>,
     /// The tables' pinned ranges that overlap its own (`TablePlacement.pinned_ranges`).
     pub(crate) pinned_ranges: Vec<KeySpan>,
+    /// D335 PR 3c: how it covers its writes: never merged into one that covers fewer.
+    pub(crate) cover: super::map::Cover,
+    /// #2340 (D335 PR 2b): its owner reports it in its `ASYNC` fallback: no move, split or
+    /// merge names it until it's clear (one would only wait), and the pass says so.
+    pub(crate) degraded: bool,
 }
 
 /// A key range of one table, `[start, end)`: `end` `None` to the table's end.
@@ -602,7 +607,8 @@ pub(crate) fn decide(
     let count = stats.len() as f64;
     let mean_load = stats.iter().map(|s| s.1).sum::<f64>() / count;
     let mean_size = stats.iter().map(|s| s.2).sum::<f64>() / count;
-    let eligible = |p: &PartView| !p.pinned && !p.busy && !p.tail_pending && is_fresh(&p.node);
+    let eligible =
+        |p: &PartView| !p.pinned && !p.busy && !p.tail_pending && !p.degraded && is_fresh(&p.node);
     // The coldest fresh node by the measure, other than `not`, holding none of `avoid`.
     let coldest = |counters: &Counters, by_load: bool, not: &str, avoid: &[String]| {
         stats
@@ -891,6 +897,9 @@ pub(crate) fn decide(
                 && !counters.resting(&q.id, now)
                 && ((p.bytes + q.bytes) as f64) < b.partition_max_bytes as f64 / 2.0
                 && p.load + q.load < b.partition_max_load / 2.0
+                // D335 PR 3c (§8b): never into a partition covering its writes on fewer
+                // replicas; the balancer never forces it.
+                && !p.cover.lost_into(q.cover)
         };
         let target = p
             .neighbours
@@ -919,9 +928,20 @@ pub(crate) fn decide(
             )
         })
     };
+    // #2340: a partition in its ASYNC fallback is named the same way, last.
+    let fallback = || {
+        parts.iter().find(|p| p.degraded).map(|p| {
+            format!(
+                "{} is in its ASYNC fallback: no split, move or merge names it until its \
+                 replicas are back and it's clear (phdb cluster status shows degraded_from)",
+                p.id
+            )
+        })
+    };
     Decision::Skip(
         skip.or(incomplete)
             .or_else(tail)
+            .or_else(fallback)
             .unwrap_or_else(|| "within bounds".into()),
     )
 }
@@ -1003,6 +1023,36 @@ mod tests {
         assert!(why.contains("p2 has an old owner's tail pending"), "{why}");
         // Once it isn't pending, the merge goes ahead.
         held.tail_pending = false;
+        let (mut c, mut t) = (Counters::default(), 0);
+        let d = run(&nodes, &[small, held], &b, &mut c, &mut t, 10);
+        assert!(matches!(d, Decision::Act(Action::Merge { .. }, _)), "{d:?}");
+    }
+
+    /// #2340 (D335 PR 2b): a partition in its ASYNC fallback is no merge or move end until it's
+    /// clear, and the pass says so rather than starting a move that would only wait.
+    #[test]
+    fn a_partition_in_its_async_fallback_is_no_merge_or_move_end() {
+        let nodes = [node("a"), node("b")];
+        let b = Bounds::default();
+        let mut small = part("p1", "a", 0.001, 1 << 20);
+        small.neighbours = vec!["p2".into()];
+        let mut held = part("p2", "b", 0.001, 1 << 20);
+        held.neighbours = vec!["p1".into()];
+        held.degraded = true;
+        let (mut c, mut t) = (Counters::default(), 0);
+        let d = run(
+            &nodes,
+            &[small.clone(), held.clone()],
+            &b,
+            &mut c,
+            &mut t,
+            10,
+        );
+        let Decision::Skip(why) = d else {
+            panic!("{d:?}");
+        };
+        assert!(why.contains("p2 is in its ASYNC fallback"), "{why}");
+        held.degraded = false;
         let (mut c, mut t) = (Counters::default(), 0);
         let d = run(&nodes, &[small, held], &b, &mut c, &mut t, 10);
         assert!(matches!(d, Decision::Act(Action::Merge { .. }, _)), "{d:?}");
@@ -1224,6 +1274,41 @@ mod tests {
     }
 
     #[test]
+    fn a_split_never_lands_on_a_node_holding_one_of_its_partitions_replicas() {
+        // cli692's S1 on #2353: the balancer's split passes no --replica-nodes, so its new
+        // partition takes P's replicas less its own node (`split_cover`). P's replica on b,
+        // the coldest node, sends the split to c, so no replica is lost; with c holding one
+        // too, none goes.
+        let nodes = [node("a"), node("b"), node("c")];
+        let tab = |start: &str, load: f64| Tablet {
+            table: "users".into(),
+            start: start.as_bytes().to_vec(),
+            bytes: 1 << 20,
+            load,
+        };
+        let mut p = part("p1", "a", 0.8, 1 << 30);
+        p.tablets = vec![tab("", 0.4), tab("m", 0.4)];
+        p.ranges = vec![span("", None)];
+        p.replicas = vec!["b".into()];
+        let parts = [p.clone(), part("p2", "c", 0.1, 1 << 30)];
+        let b = bounds();
+        let (mut c, mut t) = (Counters::default(), 0);
+        let d = run(&nodes, &parts, &b, &mut c, &mut t, 10);
+        assert!(
+            matches!(&d, Decision::Act(Action::Split { node, .. }, _) if node == "c"),
+            "{d:?}"
+        );
+        p.replicas = vec!["b".into(), "c".into()];
+        let parts = [p, part("p2", "c", 0.1, 1 << 30)];
+        let (mut c, mut t) = (Counters::default(), 0);
+        let d = run(&nodes, &parts, &b, &mut c, &mut t, 10);
+        assert!(
+            !matches!(&d, Decision::Act(Action::Split { .. }, _)),
+            "{d:?}"
+        );
+    }
+
+    #[test]
     fn a_split_never_moves_a_pin_above_its_key_in_the_same_range() {
         // ai1249 on #2103 round 1: P owns users' [m, ), with [p, r) pinned. A split at n
         // would send [n, ) to the new partition, the pin with it: passed over. One at s
@@ -1311,6 +1396,39 @@ mod tests {
             !matches!(&d, Decision::Act(Action::Merge { .. }, _)),
             "{d:?}"
         );
+    }
+
+    #[test]
+    fn a_small_partition_never_merges_into_a_neighbour_covering_its_writes_on_fewer_replicas() {
+        // D335 PR 3c (§8b): p1 (REFUSE) and its neighbour p2, small and cold.
+        use super::super::map::Cover;
+        let cover = |acked, k, refuses| Cover { acked, k, refuses };
+        let nodes = [node("a"), node("b")];
+        let merges = |from: Cover, into: Cover| {
+            let mut p1 = part("p1", "a", 0.001, 1 << 20);
+            p1.cover = from;
+            p1.neighbours = vec!["p2".into()];
+            let mut p2 = part("p2", "a", 0.01, 1 << 20);
+            p2.cover = into;
+            p2.neighbours = vec!["p1".into()];
+            let parts = [p1, p2, part("p3", "b", 0.3, 8 << 30)];
+            let (mut c, mut t) = (Counters::default(), 0);
+            let d = run(&nodes, &parts, &Bounds::default(), &mut c, &mut t, 10);
+            matches!(&d, Decision::Act(Action::Merge { from, into }, _) if from == "p1" && into == "p2")
+        };
+        let k1 = cover(1, 1, true);
+        assert!(!merges(k1, Cover::default()), "k 0");
+        assert!(!merges(k1, cover(1, 1, false)), "k 1 under ASYNC");
+        assert!(merges(k1, cover(1, 1, true)));
+        assert!(merges(k1, cover(2, 2, false)));
+        // A p2 mid-way through a raise to 2 guarantees its old 1; a p1 mid-way through one
+        // acknowledges at its new 2 (simp724 on #2353).
+        assert!(merges(k1, cover(2, 1, true)));
+        assert!(
+            !merges(cover(2, 1, true), cover(1, 1, true)),
+            "p1 raising to 2"
+        );
+        assert!(merges(cover(2, 1, true), cover(2, 2, true)));
     }
 
     fn spread() -> Vec<PartView> {

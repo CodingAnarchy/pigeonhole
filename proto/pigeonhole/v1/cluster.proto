@@ -561,6 +561,12 @@ message MoveStatus {
   // driver's own clock, so no node's clock is compared with another's. 0 on the target, and
   // from an older build (the driver then doesn't wait, as 1.3.0 to 1.3.2 didn't).
   uint64 source_head_seqno = 16;
+  // D335 PR 3c, on the target: the position its acked frontier (`LocalPartition.acked_position`)
+  // must reach before the move goes on, where the target has replica acks. At CATCHING_UP its
+  // feed head now (the driver's wait before the fence). At HANDING_OVER, once it has applied
+  // the source through `final_seqno`, its feed head then, kept from then on (the hand-over's
+  // wait, which the writer checks too). Absent otherwise, and from an older build.
+  Position acks_target = 15;
 }
 
 // D330: one failover of a partition to a replica, or one writer election, as the writer
