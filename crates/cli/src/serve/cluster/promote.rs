@@ -500,14 +500,16 @@ async fn covered(
                 .map(Pos::from)
                 .unwrap_or_default();
             // D335 PR 4b: the owner's shares in doubt the copy doesn't hold, read in the same
-            // answer as its position (a share decided since has its commit applied there).
-            // Its fence keeps the owner from preparing more. Forced, the event names them, as
-            // a failover's does (feed1248's N2 on #2305).
+            // answer as its position. The owner's in-doubt list is from an earlier read, so a
+            // share decided since may show here as lacking though the copy applied its
+            // commit: the promote then refuses, the safe outcome, and its owner (fenced, alive)
+            // still holds it (cli692 on #2375). Its fence keeps the owner from preparing more.
+            // Forced, the event names them, as a failover's does (feed1248's N2 on #2305).
             let held = row.map(|lp| lp.held_prepares).unwrap_or_default();
             let lacks: Vec<String> = lp
                 .in_doubt_shares
                 .iter()
-                .filter(|s| !held.contains(&s.xid))
+                .filter(|s| !held.iter().any(|h| h.xid == s.xid))
                 .map(|s| s.xid.clone())
                 .collect();
             let naming = |c: Checked| Checked {

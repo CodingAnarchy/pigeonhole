@@ -2651,6 +2651,112 @@ fn side_path(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// D335 PR 4b (cli692's should-fix on #2375): a stream's numbering, over a real feed of
+    /// prepares. Two prepares at one position are (s, 1) and (s, 2); a commit that moves the
+    /// position resets n; a share passed over by a later commit is numbered at that commit's
+    /// position, never at its own reserved seqno below it; positions only rise; and a
+    /// decided commit or an abort forgets the share's position.
+    #[test]
+    fn a_streams_numbering_counts_prepares_per_position_and_forgets_resolved_shares() {
+        use pigeonhole::{Durability, Family, FeedRetention, Options};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Pigeonhole::open(
+            dir.path().join("p.phdb"),
+            Options::default()
+                .memtable_budget(8 << 20)
+                .change_feed(FeedRetention::bytes(1 << 20)),
+        )
+        .unwrap();
+        db.table("t")
+            .unwrap()
+            .family("f", Family::default())
+            .create()
+            .unwrap();
+        let mut feed = db.feed().open().unwrap();
+        feed.include_prepares().unwrap();
+        let t = db.table("t").unwrap().open().unwrap();
+        let put = |row: &[u8]| {
+            let mut txn = db.transaction().unwrap();
+            txn.put(&t, row, "f", b"q", b"v");
+            txn.commit().unwrap()
+        };
+        let prepare = |xid: &[u8], row: &[u8]| {
+            let mut txn = db.transaction().unwrap();
+            txn.put(&t, row, "f", b"q", xid);
+            txn.prepare(xid, Durability::GroupSync).unwrap()
+        };
+        let acks = Arc::new(super::super::acks::ReplicaAcks::default());
+        acks.configure(
+            super::super::acks::AckConfig {
+                k: 1,
+                replicas: vec!["r".into()],
+                history: 1,
+                version: 1,
+                timeout: Duration::from_secs(1),
+                fallback: false,
+                nodes: Vec::new(),
+                prepares: true,
+            },
+            super::super::acks::Head::default,
+        );
+        let stream = acks.prepare_stream().unwrap();
+        let mut numbering = Numbering {
+            s: feed.position().seqno(),
+            n: 0,
+        };
+        let mut last = super::super::acks::Pos::default();
+        let mut seen = Vec::new();
+        // Everything the feed has now, numbered: positions only rise in delivery order, so a
+        // copy never acks a position before one the stream gives a prepare it sent later.
+        let mut drain = |feed: &mut pigeonhole::Feed| {
+            while feed
+                .next_event(Duration::from_millis(200))
+                .unwrap()
+                .is_some()
+            {
+                let event = feed.replicated().unwrap();
+                let n = numbering.next(&event, &stream);
+                let pos = super::super::acks::Pos {
+                    seqno: event.primary_seqno(),
+                    n,
+                };
+                assert!(pos >= last, "positions only rise: {pos:?} after {last:?}");
+                last = pos;
+                if let Some(p) = event.prepared() {
+                    assert_eq!(stream.position_of(p.xid()), Some(pos));
+                    seen.push((p.xid().to_vec(), pos));
+                }
+            }
+        };
+        let c1 = put(b"a");
+        drain(&mut feed);
+        prepare(b"x1", b"b");
+        prepare(b"x2", b"c");
+        drain(&mut feed);
+        // x3's reserved seqno is passed over by c2's commit.
+        prepare(b"x3", b"d");
+        let c2 = put(b"e");
+        drain(&mut feed);
+        db.decide(b"x1", true).unwrap().unwrap();
+        db.decide(b"x2", false).unwrap().unwrap();
+        drain(&mut feed);
+        let at = |x: &[u8]| seen.iter().find(|(y, _)| y == x).map(|(_, p)| *p);
+        let (p1, p2, p3) = (at(b"x1").unwrap(), at(b"x2").unwrap(), at(b"x3").unwrap());
+        // x1 and x2 after c1, at its position, numbered 1 and 2 (each a first send).
+        assert_eq!(
+            (p1.seqno, p1.n, p2.seqno, p2.n),
+            (c1.seqno, 1, c1.seqno, 2),
+            "{seen:?}"
+        );
+        // x3 after them, at c1's position or c2's, whichever went out first.
+        assert!(p3 > p2, "{seen:?}");
+        assert!(p3.seqno <= c2.seqno, "{seen:?}");
+        // x1's decided commit and x2's abort forgot them; x3 is still held.
+        assert_eq!(stream.position_of(b"x1"), None);
+        assert_eq!(stream.position_of(b"x2"), None);
+        assert_eq!(stream.position_of(b"x3"), Some(p3));
+    }
+
     /// D335 (feed1248 and simp724 on #2352): a replication listener that fails a copy is put
     /// aside for [`LISTENER_RETRY`], whether its dial failed or it accepted the connection
     /// and served nothing (a listener at its cap, a port another server took). Logged once

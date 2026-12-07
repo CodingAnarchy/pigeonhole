@@ -1582,7 +1582,7 @@ fn promoted_copy_completes(raise: bool) {
                 let copy = copy_of(c).await;
                 if copy
                     .as_ref()
-                    .is_some_and(|lp| lp.held_prepares.contains(&id))
+                    .is_some_and(|lp| lp.held_prepares.iter().any(|h| h.xid == id))
                 {
                     return Ok(());
                 }

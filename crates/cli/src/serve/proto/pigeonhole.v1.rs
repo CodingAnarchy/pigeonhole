@@ -8263,17 +8263,43 @@ pub struct LocalPartition {
     /// of the last event it holds. Fenced, an owner takes no writes, so it can't fall: a planned
     /// promote waits for the target's copy to reach it (`acked_position` falls when the
     /// replica that acknowledged the newest writes detaches). Absent on a build before it.
-    /// D335 PR 4b: below the seqnos its shares in doubt took (a prepare takes its commit's), which
-    /// the feed delivers nothing past until they're decided; a planned promote checks those
-    /// shares by the copy's `held_prepares` instead.
+    /// D335 PR 4b: below any seqnos at its top that its shares in doubt took (a prepare reserves
+    /// its commit's seqno, and nothing is delivered at it until the share is decided, though
+    /// later commits pass over it); a planned promote checks those shares by the copy's
+    /// `held_prepares` instead.
     #[prost(message, optional, tag = "44")]
     pub feed_head: ::core::option::Option<Position>,
-    /// D335 PR 4b (ICR 0149's amendment), on a replica copy: the xids of the external shares
-    /// in doubt on its owner that it holds as inert `prepared/<xid>` rows (each typed as
-    /// `InDoubtShare.xid`), sorted. A promote refuses only on an in-doubt share whose xid its
+    /// D335 PR 4b (ICR 0149's amendment), on a replica copy that a failover counts (following
+    /// or behind): the external shares in doubt on its owner that it holds as inert
+    /// `prepared/<xid>` rows, each with `seqno` its reserved commit seqno (s_X), read from one
+    /// snapshot with `replica_applied_position` and `resolved_prepares`. A covered failover
+    /// promotes only a copy holding, or having resolved, each share the copies it counted hold;
+    /// a promote of an operator-fenced owner refuses only on an in-doubt share whose xid its
     /// target doesn't hold. Empty on an owner, on a copy holding none, and from an older node.
-    #[prost(string, repeated, tag = "45")]
-    pub held_prepares: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, repeated, tag = "45")]
+    pub held_prepares: ::prost::alloc::vec::Vec<PrepareRef>,
+    /// D335 PR 4b, beside `held_prepares` (#2375): the shares whose decided commit or abort the
+    /// copy applied, each with `seqno` the copy's applied position after that apply
+    /// (`applied_at`, which is at or past the share's reserved seqno). Kept for
+    /// `--txn-outcome-retention`, within a 1 MiB cap, oldest `applied_at` swept first.
+    #[prost(message, repeated, tag = "47")]
+    pub resolved_prepares: ::prost::alloc::vec::Vec<PrepareRef>,
+    /// D335 PR 4b: `resolved_prepares` is complete from here up: one past the highest
+    /// `applied_at` swept (0 before any). A share whose reserved seqno is at or past it, which
+    /// the copy neither holds nor lists, never reached it; one below it is unknown, and a
+    /// covered failover blocks naming it.
+    #[prost(uint64, tag = "48")]
+    pub resolved_complete_above: u64,
+}
+/// D335 PR 4b (#2375): an external share named with one seqno: its reserved commit seqno in
+/// `held_prepares`, the copy's applied position at its resolution in `resolved_prepares`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PrepareRef {
+    /// As `InDoubtShare.xid`.
+    #[prost(string, tag = "1")]
+    pub xid: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub seqno: u64,
 }
 /// D336 PR 3: an owner's replay of an old owner's tail, as it stands.
 #[derive(Clone, PartialEq, ::prost::Message)]

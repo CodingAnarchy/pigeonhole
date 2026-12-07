@@ -14755,6 +14755,12 @@ impl serde::Serialize for LocalPartition {
         if !self.held_prepares.is_empty() {
             len += 1;
         }
+        if !self.resolved_prepares.is_empty() {
+            len += 1;
+        }
+        if self.resolved_complete_above != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.LocalPartition", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -14919,6 +14925,14 @@ impl serde::Serialize for LocalPartition {
         if !self.held_prepares.is_empty() {
             struct_ser.serialize_field("held_prepares", &self.held_prepares)?;
         }
+        if !self.resolved_prepares.is_empty() {
+            struct_ser.serialize_field("resolved_prepares", &self.resolved_prepares)?;
+        }
+        if self.resolved_complete_above != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("resolved_complete_above", ToString::to_string(&self.resolved_complete_above).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -15004,6 +15018,10 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
             "feedHead",
             "held_prepares",
             "heldPrepares",
+            "resolved_prepares",
+            "resolvedPrepares",
+            "resolved_complete_above",
+            "resolvedCompleteAbove",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -15051,6 +15069,8 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
             AcksSettledVersion,
             FeedHead,
             HeldPrepares,
+            ResolvedPrepares,
+            ResolvedCompleteAbove,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -15115,6 +15135,8 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
                             "acksSettledVersion" | "acks_settled_version" => Ok(GeneratedField::AcksSettledVersion),
                             "feedHead" | "feed_head" => Ok(GeneratedField::FeedHead),
                             "heldPrepares" | "held_prepares" => Ok(GeneratedField::HeldPrepares),
+                            "resolvedPrepares" | "resolved_prepares" => Ok(GeneratedField::ResolvedPrepares),
+                            "resolvedCompleteAbove" | "resolved_complete_above" => Ok(GeneratedField::ResolvedCompleteAbove),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -15177,6 +15199,8 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
                 let mut acks_settled_version__ = None;
                 let mut feed_head__ = None;
                 let mut held_prepares__ = None;
+                let mut resolved_prepares__ = None;
+                let mut resolved_complete_above__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -15473,6 +15497,20 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
                             }
                             held_prepares__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ResolvedPrepares => {
+                            if resolved_prepares__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("resolvedPrepares"));
+                            }
+                            resolved_prepares__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ResolvedCompleteAbove => {
+                            if resolved_complete_above__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("resolvedCompleteAbove"));
+                            }
+                            resolved_complete_above__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(LocalPartition {
@@ -15519,6 +15557,8 @@ impl<'de> serde::Deserialize<'de> for LocalPartition {
                     acks_settled_version: acks_settled_version__.unwrap_or_default(),
                     feed_head: feed_head__,
                     held_prepares: held_prepares__.unwrap_or_default(),
+                    resolved_prepares: resolved_prepares__.unwrap_or_default(),
+                    resolved_complete_above: resolved_complete_above__.unwrap_or_default(),
                 })
             }
         }
@@ -22781,6 +22821,118 @@ impl<'de> serde::Deserialize<'de> for Position {
             }
         }
         deserializer.deserialize_struct("pigeonhole.v1.Position", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for PrepareRef {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.xid.is_empty() {
+            len += 1;
+        }
+        if self.seqno != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.PrepareRef", len)?;
+        if !self.xid.is_empty() {
+            struct_ser.serialize_field("xid", &self.xid)?;
+        }
+        if self.seqno != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("seqno", ToString::to_string(&self.seqno).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for PrepareRef {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "xid",
+            "seqno",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Xid,
+            Seqno,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "xid" => Ok(GeneratedField::Xid),
+                            "seqno" => Ok(GeneratedField::Seqno),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = PrepareRef;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct pigeonhole.v1.PrepareRef")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<PrepareRef, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut xid__ = None;
+                let mut seqno__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Xid => {
+                            if xid__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("xid"));
+                            }
+                            xid__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Seqno => {
+                            if seqno__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("seqno"));
+                            }
+                            seqno__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(PrepareRef {
+                    xid: xid__.unwrap_or_default(),
+                    seqno: seqno__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("pigeonhole.v1.PrepareRef", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for Priority {

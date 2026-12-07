@@ -830,6 +830,11 @@ impl Node {
             engine_memory: Some(opened.memory),
         };
         let follower = crate::serve::replica::Replica::of_partition(self, id, server.replica_run);
+        // D335 PR 4b (#2375): it keeps the record of each share's applied outcome as long as
+        // the node keeps its decision records, within 1 MiB.
+        opened
+            .db
+            .keep_resolved_prepares(shared.limits.txn_outcome_retention, 1 << 20);
         let service = Arc::new(
             shared
                 .router

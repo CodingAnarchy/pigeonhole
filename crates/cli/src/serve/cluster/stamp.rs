@@ -90,6 +90,49 @@ fn write_fork(dir: &Path, partition: &str, token: &[u8]) -> Result<(), ApiError>
     write().map_err(|e| ApiError::internal(format!("write {}: {e}", path.display())))
 }
 
+/// D335 PR 4b (cli692 on #2375): the xids of the inert prepares `partition`'s promote converts
+/// to shares in doubt, one hex line each, written and synced before the promote. While P's
+/// old owner's tail is PENDING, the resolver defers these alone (MUST 4, option A): the tail
+/// may commit them, while a share prepared here after the promote is left to its home. A
+/// crash between the write and the promote leaves a superset, which defers nothing the tail
+/// couldn't commit. The next promote here replaces it; a drop of the partition removes it.
+pub(crate) fn promote_converted(dir: &Path, partition: &str) -> PathBuf {
+    dir.join(format!("{partition}.phdb.converted"))
+}
+
+/// Writes and syncs [`promote_converted`]'s list.
+fn write_converted(dir: &Path, partition: &str, xids: &[Vec<u8>]) -> Result<(), ApiError> {
+    let mut text = String::new();
+    for x in xids {
+        text.push_str(&hex(x));
+        text.push('\n');
+    }
+    let path = promote_converted(dir, partition);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    super::write_synced(dir, &name, text.as_bytes())
+        .map_err(|e| ApiError::internal(format!("write {}: {e}", path.display())))
+}
+
+/// [`promote_converted`]'s list: empty when there's none. One that can't be read defers
+/// nothing, and says so.
+pub(crate) fn read_converted(dir: &Path, partition: &str) -> Vec<Vec<u8>> {
+    let path = promote_converted(dir, partition);
+    match std::fs::read_to_string(&path) {
+        Ok(s) => s.lines().filter_map(|l| unhex(l.trim())).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            eprintln!(
+                "phdb serve: read {}: {e}: no share is deferred",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// The promote fork token beside `partition`'s intent: empty when there's none (a 1.3
 /// build's intent) or it can't be read (cli692's (3): never an error).
 fn read_fork(dir: &Path, partition: &str) -> Vec<u8> {
@@ -827,6 +870,14 @@ fn stamp_files(dir: &Path, req: &StampRequest) -> Result<(Vec<PartitionFile>, Ve
                     .map(|t| t.as_bytes().to_vec())
                     .unwrap_or_default();
                 write_fork(dir, p, &token)?;
+                // D335 PR 4b: the inert prepares the promote converts, for the resolver's
+                // deferral while the old owner's tail is PENDING.
+                let converted: Vec<Vec<u8>> = db
+                    .replica_holdings()
+                    .map_err(|e| ApiError::internal(format!("read the copy's state: {e}")))?
+                    .map(|h| h.held.into_iter().map(|(x, _)| x).collect())
+                    .unwrap_or_default();
+                write_converted(dir, p, &converted)?;
                 write_intent(dir, req)?;
                 db.promote()
                     .map_err(|e| ApiError::internal(format!("promote {}: {e}", main.display())))?;

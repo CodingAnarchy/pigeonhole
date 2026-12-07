@@ -69,9 +69,10 @@ pub(crate) fn feed_head(db: &pigeonhole::Pigeonhole) -> Pos {
 /// [`feed_head`], read in that order, so a share decided between the two reads has its
 /// decided commit at or below the head.
 ///
-/// A share's prepare takes its commit's seqno, and the feed delivers nothing past a share in
-/// doubt, so no replica reaches a head that is one (D335 PR 4b, found by MUST 3's test): the
-/// head drops below each such seqno at its top. Those shares are among `in_doubt`, held by
+/// A share's prepare reserves its commit's seqno, and nothing is delivered at it while the
+/// share is in doubt, though later commits pass over it (D335 PR 4b, found by MUST 3's test).
+/// So no replica reaches a head that is such a seqno: the head drops below each one at its
+/// top. Those shares are among `in_doubt`, held by
 /// coverage instead, or, once decided, swapped for a head past their commits.
 pub(crate) fn settle_head(db: &pigeonhole::Pigeonhole) -> Head {
     let held = db.in_doubt_seqnos();
@@ -537,6 +538,11 @@ impl ReplicaAcks {
                 () = &mut ended => {}
             }
         };
+        // A wake sent as the timeout or the lease's end won the race answers still: the
+        // share is held (cli692's nit on #2375).
+        if let Ok(n) = rx.try_recv() {
+            return Ok(n);
+        }
         drop(rx);
         let mut inner = self.lock();
         if let Some(vs) = inner.voters.get_mut(xid) {
@@ -1182,10 +1188,8 @@ impl Inner {
     /// acknowledgement at or past the position its own live stream gave it.
     fn covered(&self, xid: &[u8]) -> u32 {
         let n = self
-            .nodes
-            .iter()
-            .filter(|(node, _)| self.config.replicas.iter().any(|r| r == *node))
-            .filter(|(_, e)| {
+            .counted()
+            .filter(|e| {
                 self.assigned
                     .get(&e.generation)
                     .and_then(|m| m.get(xid))
@@ -1336,6 +1340,17 @@ impl PrepareStream {
         m.insert(xid.into(), pos);
         inner.wake_voters();
         inner.settle();
+    }
+
+    /// The position this stream gave `xid`, while it holds it (an inspection helper for
+    /// tests).
+    #[cfg(test)]
+    pub(crate) fn position_of(&self, xid: &[u8]) -> Option<Pos> {
+        self.acks
+            .lock()
+            .assigned
+            .get(&self.generation)
+            .and_then(|m| m.get(xid).copied())
     }
 
     /// The stream delivered `xid`'s decided commit or its abort: no longer held as a prepare.

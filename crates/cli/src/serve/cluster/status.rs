@@ -93,26 +93,42 @@ impl Node {
                 lp.replica_applied_position =
                     (c.applied > 0).then(|| crate::serve::acks::Pos::commit(c.applied).into());
                 // D335 PR 4b (I3): for a copy a failover counts (following or behind), the
-                // position and the prepares it holds inert come from one snapshot of its
-                // state table, which an apply writes in one commit (simp724's finding on
-                // #2375): read apart, an apply between them could drop a share whose decided
-                // commit the position doesn't show yet, and the union would miss it. One it
-                // can't read isn't counted (its state unknown).
+                // position, the prepares it holds inert and those whose outcome it applied
+                // come from one snapshot of its state table, which an apply writes in one
+                // commit (simp724's finding on #2375): read apart, an apply between them
+                // could drop a share whose decided commit the position doesn't show yet, and
+                // the union would miss it. One it can't read isn't counted (state unknown).
                 let counted = matches!(
                     c.state,
                     proto::ReplicaState::Following | proto::ReplicaState::Behind
                 );
                 let held = match copy.service.part() {
-                    Ok(part) if counted => part.db.held_prepares().map_err(|e| e.to_string()),
+                    Ok(part) if counted => part.db.replica_holdings().map_err(|e| e.to_string()),
                     _ => Ok(None),
                 };
-                if let Ok(Some((applied, held))) = &held {
+                if let Ok(Some(h)) = &held {
+                    let text = |x: &[u8]| String::from_utf8_lossy(x).into_owned();
                     lp.replica_applied_position =
-                        (*applied > 0).then(|| crate::serve::acks::Pos::commit(*applied).into());
-                    lp.held_prepares = held
+                        (h.applied > 0).then(|| crate::serve::acks::Pos::commit(h.applied).into());
+                    lp.held_prepares = h
+                        .held
                         .iter()
-                        .map(|x| String::from_utf8_lossy(x).into_owned())
+                        .map(|(x, s)| proto::PrepareRef {
+                            xid: text(x),
+                            seqno: *s,
+                        })
                         .collect();
+                    // #2375: the shares whose outcome it applied, so a failover tells "M
+                    // resolved X" from "M never got X".
+                    lp.resolved_prepares = h
+                        .resolved
+                        .iter()
+                        .map(|(x, at)| proto::PrepareRef {
+                            xid: text(x),
+                            seqno: *at,
+                        })
+                        .collect();
+                    lp.resolved_complete_above = h.complete_above;
                 }
                 lp.replica_primary_seqno = c.primary_seqno;
                 lp.replica_lag_ms = c.lag_ms;

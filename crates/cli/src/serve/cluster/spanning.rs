@@ -1851,8 +1851,10 @@ pub(crate) fn start_resolver(
                 // D335 PR 4b (MUST 4, option A): a partition with an old owner's tail still
                 // PENDING may hold a replicated prepare the tail commits. The replay decides
                 // those itself, with its mark in the same commit (ICR 0147's (b) path), so
-                // the resolver leaves the partition's shares until the tail is DONE or
-                // DISCARDED, and `Status` shows them deferred.
+                // the resolver leaves the shares the promote converted until the tail is DONE
+                // or DISCARDED, and `Status` shows them deferred. A share prepared here after
+                // the promote can't be in the tail, so it's resolved as any other (cli692 on
+                // #2375).
                 let map = cluster.node.get_map().ok();
                 let tail_pending = |p: &str| {
                     map.as_ref().is_some_and(|m| {
@@ -1867,11 +1869,15 @@ pub(crate) fn start_resolver(
                     let Ok(part) = service.part() else {
                         continue;
                     };
-                    let deferred = tail_pending(partition);
+                    let converted = if tail_pending(partition) {
+                        super::stamp::read_converted(&cluster.node.dir, partition)
+                    } else {
+                        Vec::new()
+                    };
                     for (xid, age, _) in part.db.in_doubt_shares() {
                         let key = (partition.clone(), xid.clone());
                         seen.insert(key.clone());
-                        if deferred {
+                        if converted.contains(&xid) {
                             cluster.spanning.note(
                                 partition,
                                 &xid,

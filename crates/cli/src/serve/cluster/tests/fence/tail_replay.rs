@@ -510,7 +510,7 @@ fn share_tail(in_doubt: bool, stop: StopAt) {
                 let lp = replica_row(b, "p3").await;
                 if lp
                     .as_ref()
-                    .is_some_and(|lp| lp.held_prepares.contains(&xid))
+                    .is_some_and(|lp| lp.held_prepares.iter().any(|h| h.xid == xid))
                 {
                     return Ok(());
                 }
