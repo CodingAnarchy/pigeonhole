@@ -2789,12 +2789,21 @@ impl Engine {
     /// bootstrap copy of the primary does; the from-nothing first apply passes `false`, and a
     /// table of the database's own then refuses it. Refused on a replica, and after `promote`.
     ///
-    /// `resolved_floor` (D335 PR 4b, simp724's and cli692's finding on #2375): the replica's
-    /// resolved rows ([`push_replicated_resolved`](Self::push_replicated_resolved)) are
-    /// complete only from here up, stored in the same commit. A bootstrap at T passes T + 1:
-    /// every outcome at or below T came in its copy, with no row, so a failover reads a share
-    /// reserved there as unknown, never as one the replica never got.
-    pub fn begin_replication(
+    /// It stores no resolved-rows floor (0), as before D335 PR 4b: for a caller whose replica
+    /// doesn't replicate prepares. [`begin_replication_with`](Self::begin_replication_with) is
+    /// the form that sets one, which `pigeonhole`'s replication uses.
+    pub fn begin_replication(&self, state: &[u8], own_tables: bool) -> Result<CommitInfo> {
+        self.begin_replication_with(state, own_tables, 0)
+    }
+
+    /// [`begin_replication`](Self::begin_replication), with `resolved_floor` (D335 PR 4b,
+    /// simp724's and cli692's finding on #2375): the replica's resolved rows
+    /// ([`push_replicated_resolved`](Self::push_replicated_resolved)) are complete only from
+    /// here up, stored in the same commit. A bootstrap at T passes T + 1: every outcome at or
+    /// below T came in its copy, with no row, so a failover reads a share reserved there as
+    /// unknown, never as one the replica never got. 0 stores none. Not part of the stable API.
+    #[doc(hidden)]
+    pub fn begin_replication_with(
         &self,
         state: &[u8],
         own_tables: bool,

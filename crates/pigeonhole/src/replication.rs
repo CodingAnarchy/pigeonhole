@@ -988,7 +988,7 @@ impl Pigeonhole {
         // resolved row, so its resolved list is complete only above it.
         self.db.replica_state.resolved().index = None;
         self.engine()
-            .begin_replication(&state.encode(), true, seqno + 1)?;
+            .begin_replication_with(&state.encode(), true, seqno + 1)?;
         Ok(())
     }
 
@@ -1207,7 +1207,7 @@ impl Pigeonhole {
                 };
                 // From nothing: no outcome came before `before`, but nothing says what a
                 // copy elsewhere holds from then, so the list is complete above it only.
-                engine.begin_replication(&start.encode(), false, before.seqno + 1)?;
+                engine.begin_replication_with(&start.encode(), false, before.seqno + 1)?;
                 Ok(())
             }
         }

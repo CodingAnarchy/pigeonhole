@@ -391,7 +391,7 @@ fn a_replica_refuses_its_own_silent_write() {
     let vfs = SimVfs::new(3315);
     let db = open(&vfs);
     let (a, _) = tables(&db);
-    db.begin_replication(b"state", true, 0).unwrap();
+    db.begin_replication_with(b"state", true, 0).unwrap();
     let mut wb = WriteBatch::new();
     wb.mark_feed_silent();
     put(&mut wb, &a, b"mine");
