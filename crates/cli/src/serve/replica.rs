@@ -2478,14 +2478,16 @@ impl Replica {
                 .map_err(|e| Halt::Failed(format!("applying a run: {e}")))?
         };
         applied_run.map_err(|e| applying("applying a run", &e))?;
-        self.status().applied_n = run.last_n;
-        self.set_applied(applied);
+        // Recorded before the applied seqno is published, so a test that sees the copy
+        // applied (`Cluster.Status`, `wait_applied`) also sees the run (#2395's race).
         #[cfg(test)]
         self.watched(|w| {
             w.runs.push(seen);
             w.inline.push(OWN_THREAD.get());
             w.network.push(super::placement::placed_as_network());
         });
+        self.status().applied_n = run.last_n;
+        self.set_applied(applied);
         // D331 PR 3: a gate waiting for a row (a target's serving row, a source's moved-away
         // one) looks again once the run that may have brought it is in.
         if let Some(db) = rearm {
