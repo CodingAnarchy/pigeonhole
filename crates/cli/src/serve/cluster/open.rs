@@ -1076,6 +1076,11 @@ impl Node {
 
     /// The node's lease rounds ([`Node::renew_leases`]), started from a task after an
     /// install, when a server serves this node; nothing if they run already (#2376).
+    ///
+    /// No first map is lost to the server check: `run` attaches the server
+    /// (`open::attach`) before it listens, and a node without a map pulls none on its own (its
+    /// rounds, which would, aren't running), so a first map arrives only through a call to
+    /// the listening server: a `SetMap`, or a peer's push (feed1248 on #2377).
     pub(crate) fn renew_leases_soon(&self) {
         if self.server.get().is_none() {
             return;
