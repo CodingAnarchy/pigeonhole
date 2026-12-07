@@ -1869,15 +1869,16 @@ pub(crate) fn start_resolver(
                     let Ok(part) = service.part() else {
                         continue;
                     };
+                    // `None`: the list can't be read, so every share waits (fails closed).
                     let converted = if tail_pending(partition) {
                         super::stamp::read_converted(&cluster.node.dir, partition)
                     } else {
-                        Vec::new()
+                        Some(Vec::new())
                     };
                     for (xid, age, _) in part.db.in_doubt_shares() {
                         let key = (partition.clone(), xid.clone());
                         seen.insert(key.clone());
-                        if converted.contains(&xid) {
+                        if converted.as_ref().is_none_or(|c| c.contains(&xid)) {
                             cluster.spanning.note(
                                 partition,
                                 &xid,

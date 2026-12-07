@@ -246,7 +246,7 @@ fn a_state_write_racing_promote_fails_and_brings_nothing_back() {
     use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
     let vfs = SimVfs::new(5105);
     let db = open(&vfs, REPLICA);
-    db.begin_replication(b"state", false).unwrap();
+    db.begin_replication(b"state", false, 0).unwrap();
     assert_eq!(db.info().unwrap().features.ro_compat, 1);
     // What an apply had built when the promote ran: its state cell's put.
     let mut raced = WriteBatch::new();
@@ -271,7 +271,7 @@ fn a_state_write_racing_promote_fails_and_brings_nothing_back() {
         Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(
-        db.begin_replication(b"again", true),
+        db.begin_replication(b"again", true, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(db.info().unwrap().features.ro_compat, 0);

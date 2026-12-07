@@ -116,19 +116,33 @@ fn write_converted(dir: &Path, partition: &str, xids: &[Vec<u8>]) -> Result<(), 
         .map_err(|e| ApiError::internal(format!("write {}: {e}", path.display())))
 }
 
-/// [`promote_converted`]'s list: empty when there's none. One that can't be read defers
-/// nothing, and says so.
-pub(crate) fn read_converted(dir: &Path, partition: &str) -> Vec<Vec<u8>> {
+/// [`promote_converted`]'s list: empty when there's none. `None` when it can't be read, or a
+/// line isn't hex: the caller then defers every share in doubt, failing closed (cli692 on
+/// #2375), as deferring too few would let the resolver and the tail race.
+pub(crate) fn read_converted(dir: &Path, partition: &str) -> Option<Vec<Vec<u8>>> {
     let path = promote_converted(dir, partition);
     match std::fs::read_to_string(&path) {
-        Ok(s) => s.lines().filter_map(|l| unhex(l.trim())).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Ok(s) => {
+            let list: Option<Vec<Vec<u8>>> = s
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| unhex(l.trim()))
+                .collect();
+            if list.is_none() {
+                eprintln!(
+                    "phdb serve: {} has a line that isn't hex: every share in doubt is deferred",
+                    path.display()
+                );
+            }
+            list
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
         Err(e) => {
             eprintln!(
-                "phdb serve: read {}: {e}: no share is deferred",
+                "phdb serve: read {}: {e}: every share in doubt is deferred",
                 path.display()
             );
-            Vec::new()
+            None
         }
     }
 }
@@ -1146,6 +1160,22 @@ mod tests {
         assert_eq!(fork, token);
         assert_eq!(fork_row(&d, 3), Some(token));
         assert!(!promote_fork(&d, "p1").exists());
+    }
+
+    /// D335 PR 4b (#2375): a promote of a replica copy lists the inert prepares it converts
+    /// beside the file, and the resolver reads the list back. None means none; a list it
+    /// can't read is `None`, so every share waits (cli692: fail closed).
+    #[test]
+    fn a_promote_lists_the_prepares_it_converts_and_an_unreadable_list_defers_all() {
+        let d = dir();
+        assert_eq!(read_converted(&d, "p1"), Some(Vec::new()));
+        write_converted(&d, "p1", &[b"x1".to_vec(), b"x2".to_vec()]).unwrap();
+        assert_eq!(
+            read_converted(&d, "p1"),
+            Some(vec![b"x1".to_vec(), b"x2".to_vec()])
+        );
+        std::fs::write(promote_converted(&d, "p1"), "not hex\n").unwrap();
+        assert_eq!(read_converted(&d, "p1"), None);
     }
 
     /// cli692's (3) on D336 Amendment 4: no fork token is never an error. A file at the

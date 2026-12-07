@@ -2788,7 +2788,18 @@ impl Engine {
     /// stores `state` in it. `own_tables`: whether the database may already hold tables, as a
     /// bootstrap copy of the primary does; the from-nothing first apply passes `false`, and a
     /// table of the database's own then refuses it. Refused on a replica, and after `promote`.
-    pub fn begin_replication(&self, state: &[u8], own_tables: bool) -> Result<CommitInfo> {
+    ///
+    /// `resolved_floor` (D335 PR 4b, simp724's and cli692's finding on #2375): the replica's
+    /// resolved rows ([`push_replicated_resolved`](Self::push_replicated_resolved)) are
+    /// complete only from here up, stored in the same commit. A bootstrap at T passes T + 1:
+    /// every outcome at or below T came in its copy, with no row, so a failover reads a share
+    /// reserved there as unknown, never as one the replica never got.
+    pub fn begin_replication(
+        &self,
+        state: &[u8],
+        own_tables: bool,
+        resolved_floor: Seqno,
+    ) -> Result<CommitInfo> {
         self.inner.refuse_promoted()?;
         if self
             .inner
@@ -2801,7 +2812,13 @@ impl Engine {
             ));
         }
         self.inner.ensure_replica_table(own_tables)?;
-        self.store_replication_state(state)
+        let _gate = self.inner.apply_gate();
+        let mut batch = WriteBatch::new();
+        self.push_replication_state(&mut batch, state)?;
+        if resolved_floor > 0 {
+            self.push_replicated_resolved_floor(&mut batch, resolved_floor)?;
+        }
+        self.commit(batch, Some(Durability::GroupSync))
     }
 
     /// Turns a replica into a primary (#1436, ICR 0125) at what it applied last: drops the

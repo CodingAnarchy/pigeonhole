@@ -254,6 +254,36 @@ fn resolved_rows_past_the_cap_are_swept_oldest_first_and_raise_the_floor() {
     assert!(at[0] < at[1] && at[1] < at[2], "{at:?}");
 }
 
+/// D335 PR 4b (simp724's and cli692's finding on #2375): a copy bootstrapped at T got every
+/// outcome at or below T in its copy, with no resolved row, so its resolved list is complete
+/// only above T. A share reserved below T that another copy still holds is then unknown to a
+/// failover (it blocks), never one this copy provably lacks (which 4b-2 would transfer, and
+/// commit twice).
+#[test]
+fn a_bootstrapped_copys_resolved_list_is_complete_only_above_its_snapshot() {
+    let (mut p, _rv) = pair(67);
+    p.prepare(b"xb");
+    p.sync();
+    let reserved = holdings(&p.replica).held[0].1;
+    p.primary.decide(b"xb", true).unwrap().unwrap();
+    p.sync();
+    // A second copy, bootstrapped from the primary's position now, past the decide.
+    let token = p.feed.token();
+    let at = pigeonhole_engine::all_tables_token_position(token.as_bytes())
+        .unwrap()
+        .1;
+    let bv = SimVfs::new(68);
+    let b = Pigeonhole::open("/b/data.phdb", options(&bv)).unwrap();
+    b.begin_replication(&token).unwrap();
+    let h = holdings(&b);
+    assert_eq!(h.complete_above, at + 1, "{h:?}");
+    assert!(h.held.is_empty() && h.resolved.is_empty(), "{h:?}");
+    assert!(
+        reserved < h.complete_above,
+        "the share's reserved seqno {reserved} is below the floor: unknown, not lacking"
+    );
+}
+
 /// A share decided on the primary: its commit deletes the inert row in the same commit, so
 /// a promote finds nothing to convert and the writes are there once.
 #[test]

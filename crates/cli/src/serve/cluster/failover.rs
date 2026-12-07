@@ -697,8 +697,8 @@ pub(crate) fn candidates(
             why.push(format!(
                 "{r}: can't show it applied the outcome of prepared transaction share(s) {} \
                  that another replica holds: its record of applied outcomes no longer reaches \
-                 back to them (past --txn-outcome-retention or its 1 MiB cap), so promoting \
-                 it might drop them",
+                 back to them (swept past --txn-outcome-retention or its 1 MiB cap, or it \
+                 bootstrapped after them), so promoting it might drop them",
                 unknown.join(", ")
             ));
             continue;
@@ -2077,6 +2077,17 @@ mod tests {
         ])
         .unwrap();
         assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(at.why.contains("no longer reaches back"), "{}", at.why);
+        // r2 re-bootstrapped at 40, after x's decide: its list is complete from 41 up, with no
+        // row for x, which came in its copy (simp724's and cli692's finding): unknown, never
+        // "never got", so 4b-2 won't transfer it.
+        let at = pick(&[
+            ("r1", copy_at(35, &[("x", 30)], &[], 0)),
+            ("r2", copy_at(50, &[], &[], 41)),
+        ])
+        .unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(!at.why.contains("never got"), "{}", at.why);
         assert!(at.why.contains("no longer reaches back"), "{}", at.why);
         // Of two at M, the one holding or resolving the union.
         let at = pick(&[
