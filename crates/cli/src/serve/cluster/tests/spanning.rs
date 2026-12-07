@@ -1998,9 +1998,8 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
     b_rt.shutdown_background();
     rt.block_on(async {
         // The promote records itself pending, stamps M, then sets the map giving P to M. The
-        // writer's duties finish a pending promote too, so on a slow runner the writer can
-        // set that map first, and the promote's own finds its version taken (#2387's Windows
-        // CI). Either way the map then records the promote done, covered, to M.
+        // writer's duties finish a pending promote too: then the promote reports it done as
+        // the map's event says (#2390), so either way it succeeds, covered.
         if stop == Stop::AfterPromote {
             super::super::stamp::STOP_AFTER_PROMOTE
                 .lock()
@@ -2072,20 +2071,18 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
             Some(Duration::from_secs(30)),
         )
         .await;
-        match promoted {
-            // A run after a stopped one keeps the first run's claim (its event says covered),
-            // or finds the writer finished it: the map's event is what's checked below.
-            Ok(_) if stop != Stop::None => {}
-            Ok(r) => assert!(
+        let r = promoted.unwrap_or_else(|e| panic!("the promote: {e:?}"));
+        // A run after a stopped one keeps the first run's claim, or finds the map already
+        // giving P to M (reported done, with no coverage): the map's event is checked below.
+        if stop == Stop::None {
+            assert!(
                 r.document
                     .get("coverage")
                     .and_then(|v| v.as_str())
                     .is_some_and(|s| s.starts_with("covered")),
                 "{:?}",
                 r.document
-            ),
-            Err(e) if e.message().contains("isn't newer than this node's") => {}
-            Err(e) => panic!("the promote: {e:?}"),
+            );
         }
         eventually_why(
             Duration::from_secs(30),
