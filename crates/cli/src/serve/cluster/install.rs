@@ -498,6 +498,8 @@ impl Node {
             // D336 PR 3a: a tail goes DONE only as its owner reports it (C4), and its old
             // node stays in the map while it's PENDING (C3).
             self.check_tails(&current, &map).await?;
+            // #2340: no epoch raise within a history while the partition is in its fallback.
+            self.check_no_fallback_lost(&current, &map).await?;
             // D335: a node's replication_address only as the node reports it.
             self.check_replication_addresses(Some(&current), &map)
                 .await?;

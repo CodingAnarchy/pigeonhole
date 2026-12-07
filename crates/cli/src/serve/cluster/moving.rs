@@ -666,16 +666,15 @@ pub(super) async fn run_as(
             f.message()
         ))
     };
-    let lp = old
-        .local(partition)
-        .await
-        .map_err(unreachable)?
-        .ok_or_else(|| {
+    let listed = |lp: Option<LocalPartition>| {
+        lp.ok_or_else(|| {
             Failure::usage(&format!(
                 "node {:?} doesn't list partition {partition}",
                 old.id
             ))
-        })?;
+        })
+    };
+    let mut lp = listed(old.local(partition).await.map_err(unreachable)?)?;
     // Fenced by this move whenever P is open here, already fenced or not: a fence since
     // the node started isn't persisted, and a restart of OLD mid-move would lift it on a
     // peer's map, which names OLD until step 4.
@@ -689,8 +688,36 @@ pub(super) async fn run_as(
     let mut fenced_here = None;
     let closed_at = Instant::now();
     if lp.state() != LocalPartitionState::Closed {
-        old.call(partition, "fence").await?;
-        if lp.state() == LocalPartitionState::Serving {
+        // #2340 (D335 PR 2b): not while P is in its ASYNC fallback. The move raises P's
+        // epoch, and P opens afresh on NEW, so the new epoch would start clear, and a later
+        // failover would claim covered what P acknowledged without replica acks. It waits, P
+        // serving meanwhile, before the fence, and again if the fallback began before the
+        // fence took: a fence this move set is lifted for that wait, as a closed P could
+        // never clear. The writer refuses the move's map otherwise.
+        let serving = lp.state() == LocalPartitionState::Serving;
+        let mut wait = Waiting::new(
+            format!("moving partition {partition}"),
+            timeout,
+            format!("Run the move again once {partition} is out of its ASYNC fallback"),
+        );
+        loop {
+            if let Some(from) = super::range_move::degraded(&m, partition, Some(&lp)) {
+                wait.tick(&super::range_move::fallback_wait(partition, from))
+                    .await?;
+                lp = listed(old.local(partition).await.map_err(unreachable)?)?;
+                continue;
+            }
+            old.call(partition, "fence").await?;
+            let after = listed(old.local(partition).await.map_err(unreachable)?)?;
+            if super::range_move::degraded(&m, partition, Some(&after)).is_none() {
+                break;
+            }
+            if serving {
+                old.call(partition, "unfence").await?;
+            }
+            lp = after;
+        }
+        if serving {
             fenced_here = Some(Instant::now());
         }
         old.call(partition, "close").await?;
@@ -737,17 +764,37 @@ pub(super) async fn run_as(
         advance(args, partition, id, Some(MovePhase::HandingOver)).await?;
     }
     stop_after(args, Step::Stamped)?;
-    // 4. The map, marked as copied: the record's HANDED_OVER, its commit point.
-    let set = relocate_as(
-        args,
-        partition,
-        to,
-        false,
-        CopyCheck::Checked(files.clone()),
-        None,
-        record.as_deref(),
-    )
-    .await?;
+    // 4. The map, marked as copied: the record's HANDED_OVER, its commit point. #2340: a
+    // writer that can't tell P clear of its fallback (no majority of the nodes answers it
+    // so, say with nodes down) refuses it: wait for that under --timeout rather than fail
+    // with P closed (cli692's N2 on #2350). A fallback it saw is final here, P being closed.
+    let mut unknown = Waiting::new(
+        format!("moving partition {partition}"),
+        timeout,
+        format!(
+            "The map still gives {partition} to {:?}: run the move again, or phdb cluster \
+             unfence {partition} on {:?} serves it there again",
+            old.id, old.id
+        ),
+    );
+    let set = loop {
+        match relocate_as(
+            args,
+            partition,
+            to,
+            false,
+            CopyCheck::Checked(files.clone()),
+            None,
+            record.as_deref(),
+        )
+        .await
+        {
+            Err(f) if f.message().contains(super::degraded::MAYBE_IN_FALLBACK) => {
+                unknown.tick(f.message()).await?;
+            }
+            r => break r?,
+        }
+    };
     let map_at = Instant::now();
     // The map on a majority of its nodes before NEW is waited for (the coordinator's call
     // on #1760's Q4): from then no round can confirm OLD again on an older map, so an
