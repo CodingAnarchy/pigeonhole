@@ -2741,6 +2741,42 @@ fn a_held_run_applies_when_the_owners_stream_ends() {
     unwatch(&dirs[0]);
 }
 
+/// #2358: a run gathered when the peek after it finds the owner's stream ended (so it
+/// wasn't held) applies before the follow returns, as a held run does. While the seam is
+/// listed, every follow of a's copy gathers the write and finds the end at that peek, so
+/// the copy applies it only if the stream's end applies what was gathered.
+#[test]
+fn a_run_gathered_when_the_peek_finds_the_streams_end_applies() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    crate::serve::replica::END_AT_PEEK
+        .lock()
+        .unwrap()
+        .push(dirs[0].clone());
+    rt.block_on(async {
+        let write = put_in(ports[2], "r", "e1").await;
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to apply the write its owner's stream ended after",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_applied_seqno >= write)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+    });
+    crate::serve::replica::END_AT_PEEK
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[0]);
+}
+
 /// Starts recording what the replica copies of the node over `dir` apply and acknowledge.
 fn watch(dir: &Path) {
     crate::serve::replica::WATCHED
