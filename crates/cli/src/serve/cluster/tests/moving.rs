@@ -107,7 +107,7 @@ fn a_move_stopped_after_any_step_finishes_when_run_again() {
                 Step::Mapped => MovePhase::HandedOver,
                 Step::Serving => MovePhase::Cleaning,
             };
-            assert_eq!(record(b).await.map(|r| r.1), Some(at), "{step:?}");
+            phase_at(b, Some(at), &format!("{step:?}")).await;
 
             let r = within(super::super::moving::run(&t.args, "p1", "c", true, None))
                 .await
@@ -175,6 +175,19 @@ fn a_move_stopped_after_any_step_finishes_when_run_again() {
 use crate::serve::proto::MovePhase;
 
 /// p1's move record in the map node `port` holds (D332 PR 2): its id and phase.
+/// Waits until `port`'s map shows p1's move at `want` (`None`: no move). `b` isn't the
+/// writer: the writer's `push_all` returns once its pushes finish or time out, so b's map can
+/// lag the call that changed it (#2350's Windows run).
+async fn phase_at(port: u16, want: Option<MovePhase>, what: &str) {
+    eventually_why(Duration::from_secs(5), what, async || {
+        match record(port).await.map(|r| r.1) {
+            got if got == want => Ok(()),
+            got => Err(format!("{got:?}, waiting for {want:?}")),
+        }
+    })
+    .await;
+}
+
 async fn record(port: u16) -> Option<(String, MovePhase)> {
     let m = client(port)
         .await
@@ -201,11 +214,12 @@ fn an_aborted_moves_copy_is_never_taken_by_a_later_one() {
             .await
             .err()
             .expect("stopped after the stamp");
+        phase_at(b, Some(MovePhase::HandingOver), "recorded").await;
         let (first, _) = record(b).await.expect("recorded");
         let r = within(super::super::moving::abort(&t.args, "p1"))
             .await
             .unwrap_or_else(|e| panic!("the abort: {}", e.message()));
-        assert!(record(b).await.is_none(), "{:?}", r.document);
+        phase_at(b, None, &format!("{:?}", r.document)).await;
         assert!(
             r.document["target_copy_aside"].as_str().is_some(),
             "{:?}",
@@ -359,11 +373,11 @@ fn an_abort_past_the_moves_commit_point_is_refused() {
             "{}",
             e.message()
         );
-        assert_eq!(record(b).await.map(|r| r.1), Some(MovePhase::HandedOver));
+        phase_at(b, Some(MovePhase::HandedOver), "stopped after the map").await;
         within(super::super::moving::run(&t.args, "p1", "c", false, None))
             .await
             .unwrap_or_else(|e| panic!("the rerun: {}", e.message()));
-        assert!(record(b).await.is_none(), "finished");
+        phase_at(b, None, "finished").await;
     });
 }
 
@@ -409,16 +423,13 @@ fn a_promote_before_a_moves_commit_point_ends_the_move_in_its_map() {
             .await
             .err()
             .expect("stopped after the stamp");
-        assert_eq!(record(b).await.map(|r| r.1), Some(MovePhase::HandingOver));
+        phase_at(b, Some(MovePhase::HandingOver), "stopped after the stamp").await;
         within(super::super::promote::promote(
             &t.args, "p1", "b", false, false, None,
         ))
         .await
         .unwrap_or_else(|e| panic!("the promote: {}", e.message()));
-        assert!(
-            record(b).await.is_none(),
-            "the promote's map removed the record"
-        );
+        phase_at(b, None, "the promote's map removed the record").await;
         eventually("b to serve p1", async || {
             get_row(b, "alice").await.ok().flatten() == Some(b"1".to_vec())
         })
