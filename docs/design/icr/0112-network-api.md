@@ -281,3 +281,25 @@ The design is on #1567, with cli692's review (D1, D2).
 - **Across versions:**
   - A 1.2.x primary doesn't send the field, and the replica skips the check.
   - A 1.2.x replica ignores the field.
+
+## Amendment: `ReplicationBatch.frontier_cut_us` (#2385)
+**Status:** Approved by the coordinator: field number 6, the 30 s window and the 500 ppm rise bound. Reviewer: cli692. It is additive and wire-compatible.
+
+- **`ReplicationBatch.frontier_cut_us` (6, `uint64`):** the owner's wall clock, in microseconds since the Unix epoch, read just before it read the batch's `primary_seqno`. Every batch carries it, heartbeats included. 0 means an owner that doesn't send it.
+  - **Why before the frontier:** every commit durable on the owner at the stamp is then at or below `primary_seqno`.
+  - **Why not at the send:** a batch held for room in the replica's buffer would read fresher by the hold.
+- **What the replica does with it.** Since D335 item 3(b) (#2319), a copy's follow stream is a task on the copy's own runtime. So a batch that arrives while the copy applies is read only at the next wait, and #2162's stamp (the wake) made the copy look fresher by up to its apply. Instead, per follow stream:
+  - Each batch gives a sample, `arrival − stamp`. Its arrival is when the loop gets to it, on the replica's monotonic clock.
+  - The offset is the smallest sample of the last 30 s, with this batch's own sample counted first. It rises at most 500 ppm of the time since it was last set.
+  - The batch is fresh as of `stamp + offset`. `fresh_at` (D328's freshness) takes that once the copy has applied through the batch's frontier.
+  - A new stream starts a new offset: the owner's clock means nothing across a reconnect, a restart or a failover.
+- **Why it's airtight under #2162's arrival contract** (a stall never makes a copy look fresher than it is):
+  1. **No later than its own arrival.** The batch's own sample is in the minimum, so `offset ≤ arrival − stamp`, and `stamp + offset ≤ arrival` for every batch. A forward step of the owner's clock only lowers samples, so it can't break this (cli692's note).
+  2. **No later than a prompt sample says.** The offset falls at once to any smaller sample, and it rises at most 500 ppm, NTP's maximum slew, so no real offset between two clocks rises faster. For any earlier batch j on the stream, `offset ≤ sample_j + 500 ppm × (time since j)`. So freshness is no later than the owner's frontier time as batch j's read measured it, with j's transit and read delay, plus the drift bound since. That holds for every j, so the bound is the smallest such delay on the stream. A stall raises only the stalled batches' samples, and those can't lift the offset. This holds for a copy starved for longer than the window too: the window alone would let its minimum rise to the late reads after 30 s, and the rise bound stops that.
+  3. **The rest is in the safe direction.** Each sample counts the transit, so freshness is later than the owner's frontier time by at least the fastest transit (tens of µs on a LAN). Copy-side stamps never counted that either.
+- **What the copy pays.**
+  - **Drift:** while the owner's clock runs slow against the replica's, freshness lags by the window's drift (12 ms at 400 ppm).
+  - **A backward step** of the owner's wall clock makes its stamps earlier. The offset can't rise by the step faster than 500 ppm, so the copy reads staler by the step until a new stream starts or the bound catches up (30 s for the window to drop the samples before the step, then 2000 s per second of step). That's the safe direction: bounded reads are refused, and a failover candidate looks stale.
+- **Across versions:**
+  - **From a 1.3.x owner,** which sends no stamp, the replica stamps every batch read since a wait ended with the end of the wait before it. The connection task reads the socket while the loop waits, so a batch that was waiting when the previous wait ended would have been read then, not later (assuming the task drains what's there each time it runs). This is safe on that assumption, which the stamp doesn't need, and it overstates an idle copy's lag by up to a heartbeat (1 s). It meets #2162's arrival contract, but not the owner's frontier time: a batch the owner held for room (a copy behind it) arrives after the copy's last wait with a frontier cut before it. Only the stamp covers that (the test `a_copy_behind_its_owner_never_reads_fresher_than_what_it_applied`, which the wake stamp fails).
+  - **A 1.3.x replica** ignores the field.

@@ -173,7 +173,20 @@ pub(super) fn following_on(
     Vec<tokio::sync::oneshot::Sender<()>>,
     Vec<pigeonhole::Pigeonhole>,
 ) {
-    let dirs = [test_dir(), test_dir(), test_dir()];
+    following_in(rt, owner, [test_dir(), test_dir(), test_dir()])
+}
+
+/// [`following_on`] over `dirs`, for a test that sets something for a node before it starts.
+pub(super) fn following_in(
+    rt: &tokio::runtime::Runtime,
+    owner: &tokio::runtime::Runtime,
+    dirs: [PathBuf; 3],
+) -> (
+    [PathBuf; 3],
+    Vec<u16>,
+    Vec<tokio::sync::oneshot::Sender<()>>,
+    Vec<pigeonhole::Pigeonhole>,
+) {
     let (stops, ports, dbs) = three_nodes_on([rt, rt, owner], 256 << 20, false, &dirs, None);
     rt.block_on(async {
         table_on_p3(&ports).await;
@@ -2776,6 +2789,276 @@ fn a_run_gathered_when_the_peek_finds_the_streams_end_applies() {
         .lock()
         .unwrap()
         .retain(|d| *d != dirs[0]);
+}
+
+/// #2385: writes into p3 (on c, one about every 10 ms) for `secs`, while a's copy of p3 is
+/// sampled, with `mid` called halfway. Checks that the copy never reads fresher than what it
+/// applied: every write that returned, durable on c at the default group sync, before a
+/// sample's freshness (`sampled - lag`, less 1 ms for `lag_ms`'s rounding and 2 ms for the
+/// owner's stamp, its frontier and the fastest transit) is at or below the seqno the copy
+/// had applied through. Freshness and applied come from one lock, so they agree.
+fn never_reads_fresher(
+    rt: &tokio::runtime::Runtime,
+    ports: &[u16],
+    secs: u64,
+    mid: impl FnOnce() + Send,
+) {
+    let run = Duration::from_secs(secs);
+    let (writes, samples) = rt.block_on(async {
+        let begun = std::time::Instant::now();
+        let writer = async {
+            let mut writes = Vec::new();
+            let mut i = 0;
+            while begun.elapsed() < run {
+                let seqno = put_in(ports[2], "r", &format!("f{i}")).await;
+                writes.push((std::time::Instant::now(), seqno));
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            writes
+        };
+        let sampler = async {
+            let mut samples = Vec::new();
+            let mut mid = Some(mid);
+            while begun.elapsed() < run {
+                if begun.elapsed() > run / 2
+                    && let Some(mid) = mid.take()
+                {
+                    mid();
+                }
+                let sampled = std::time::Instant::now();
+                if let Some(c) = copy_of(ports[0], "p3").await {
+                    samples.push((sampled, c.replica_lag_ms, c.replica_applied_seqno));
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            samples
+        };
+        tokio::join!(writer, sampler)
+    });
+    assert!(samples.len() > 50, "{} samples", samples.len());
+    let mut checked = 0;
+    for &(sampled, lag, applied) in &samples {
+        let Some(fresh) = sampled.checked_sub(Duration::from_millis(lag + 3)) else {
+            continue;
+        };
+        let owed = writes
+            .iter()
+            .filter(|(returned, _)| *returned <= fresh)
+            .map(|&(_, seqno)| seqno)
+            .max();
+        if let Some(owed) = owed {
+            checked += 1;
+            assert!(
+                owed <= applied,
+                "a's copy of p3 read {lag} ms behind with seqno {applied} applied, but seqno \
+                 {owed} was durable on c {:?} before that",
+                fresh.saturating_duration_since(
+                    writes.iter().find(|w| w.1 == owed).map_or(fresh, |w| w.0)
+                )
+            );
+        }
+    }
+    assert!(
+        checked > 50,
+        "only {checked} samples had a write before their freshness"
+    );
+}
+
+/// Applies on a's copy of p3 slowed to `slow` each while `f` runs.
+fn with_slow_applies(dir: &Path, slow: Duration, f: impl FnOnce()) {
+    crate::serve::replica::SLOW_APPLIES
+        .lock()
+        .unwrap()
+        .push((dir.to_owned(), slow));
+    f();
+    crate::serve::replica::SLOW_APPLIES
+        .lock()
+        .unwrap()
+        .retain(|(d, _)| d != dir);
+}
+
+/// #2385: a copy that falls behind its owner (runs of 2 events, 150 ms each, against a
+/// write about every 10 ms) reads what has arrived only between applies, its stream's
+/// connection being a task on the copy's own runtime, and works through it over many runs
+/// while its owner's later batches wait for room. It stamps each message with its owner's
+/// stamp, when the owner cut its frontier, so it never reads fresher than what it applied.
+/// Before, a message read after a wait was stamped at the wake: the backlog's first run made
+/// the copy as fresh as the wake, with the rest of the backlog, and everything its owner
+/// held back, not applied.
+#[test]
+fn a_copy_behind_its_owner_never_reads_fresher_than_what_it_applied() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    super::REPLICA_RUN
+        .lock()
+        .unwrap()
+        .push((dirs[0].clone(), 2));
+    let (dirs, ports, _stops, _dbs) = following_in(&rt, &rt, dirs);
+    with_slow_applies(&dirs[0], Duration::from_millis(150), || {
+        never_reads_fresher(&rt, &ports, 6, || {});
+    });
+    super::REPLICA_RUN
+        .lock()
+        .unwrap()
+        .retain(|(d, _)| *d != dirs[0]);
+}
+
+/// #2385's fallback: from an owner that doesn't stamp (1.3.x), a copy busy applying (but
+/// keeping up) stamps each message with the end of the wait before the one it was read at,
+/// so it too never reads fresher than what it applied. A copy behind its owner is the
+/// stamp's case: what an owner holds back for room arrives after the copy's last wait with
+/// a frontier from before it.
+#[test]
+fn a_busy_copy_of_an_owner_that_doesnt_stamp_never_reads_fresher() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    crate::serve::replica::UNSTAMPED
+        .lock()
+        .unwrap()
+        .push(dirs[2].clone());
+    with_slow_applies(&dirs[0], Duration::from_millis(150), || {
+        never_reads_fresher(&rt, &ports, 6, || {});
+    });
+    crate::serve::replica::UNSTAMPED
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[2]);
+}
+
+/// #2385 (cli692's note 1): the owner's wall clock stepping 5 s forward halfway makes its
+/// stamps later at once; the copy counts each message's own sample before using the offset,
+/// so it doesn't read 5 s fresher.
+#[test]
+fn a_copy_whose_owners_clock_steps_forward_never_reads_fresher() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    let owner = dirs[2].clone();
+    with_slow_applies(&dirs[0], Duration::from_millis(50), || {
+        never_reads_fresher(&rt, &ports, 6, || {
+            crate::serve::replica::STAMP_SKEW
+                .lock()
+                .unwrap()
+                .push((owner.clone(), 5_000_000));
+        });
+    });
+    crate::serve::replica::STAMP_SKEW
+        .lock()
+        .unwrap()
+        .retain(|(d, _)| *d != dirs[2]);
+}
+
+/// #2385 (cli692's note 2): the owner's wall clock stepping 3 s back makes its stamps
+/// earlier, and the copy's offset rises only as fast as clocks drift, so the copy reads
+/// staler from the step on: the safe direction, a bounded read refused.
+#[test]
+fn a_copy_whose_owners_clock_steps_back_reads_staler() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    let lags = rt.block_on(async {
+        // Batches before the step, so the stream's offset is the clock's before it: a copy
+        // that bootstrapped may have had none yet.
+        for i in 0..3 {
+            put_in(ports[2], "r", &format!("a{i}")).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        crate::serve::replica::STAMP_SKEW
+            .lock()
+            .unwrap()
+            .push((dirs[2].clone(), -3_000_000));
+        let mut lags = Vec::new();
+        for i in 0..10 {
+            put_in(ports[2], "r", &format!("b{i}")).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            lags.push(
+                copy_of(ports[0], "p3")
+                    .await
+                    .map_or(0, |c| c.replica_lag_ms),
+            );
+        }
+        lags
+    });
+    crate::serve::replica::STAMP_SKEW
+        .lock()
+        .unwrap()
+        .retain(|(d, _)| *d != dirs[2]);
+    // From the step on its freshness holds where it was: 3 s of writes later, about 3 s.
+    assert!(
+        lags[9] >= 2500 && lags.windows(2).all(|w| w[1] > w[0]),
+        "a's copy of p3, its owner's clock stepped back, read lags {lags:?} ms"
+    );
+}
+
+/// #2385's fallback: an idle copy of an owner that doesn't stamp is stamped with the wait
+/// before each heartbeat's, so it reads staler than it is by up to a heartbeat (1 s), never
+/// more.
+#[test]
+fn an_idle_copy_of_an_owner_that_doesnt_stamp_reads_at_most_a_heartbeat_staler() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    crate::serve::replica::UNSTAMPED
+        .lock()
+        .unwrap()
+        .push(dirs[2].clone());
+    let lags = rt.block_on(async {
+        // Past the first heartbeat after the seam took effect.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut lags = Vec::new();
+        for _ in 0..60 {
+            lags.push(
+                copy_of(ports[0], "p3")
+                    .await
+                    .map_or(u64::MAX, |c| c.replica_lag_ms),
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        lags
+    });
+    crate::serve::replica::UNSTAMPED
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[2]);
+    let worst = lags.iter().copied().max().unwrap_or(u64::MAX);
+    // Two heartbeats at most, and 500 ms for a loaded runner.
+    assert!(worst < 2500, "a's idle copy of p3 read lags {lags:?} ms");
+    // Staler than a stamped copy's, which reads about 0 just after each heartbeat: each
+    // heartbeat is stamped with the one before's arrival, so about a heartbeat at least.
+    let least = lags.iter().copied().min().unwrap_or(0);
+    assert!(least >= 800, "a's idle copy of p3 read lags {lags:?} ms");
+}
+
+/// #2281 (cli692's 1 on its design): a copy's freshness moves to a message's only once it
+/// has applied through it. With its applies held, its lag goes on growing while its owner's
+/// messages, writes and heartbeats, still arrive.
+#[test]
+fn a_copys_lag_grows_while_its_applies_are_held() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    crate::serve::replica::HOLD_APPLIES
+        .lock()
+        .unwrap()
+        .push(dirs[0].clone());
+    let lags = rt.block_on(async {
+        let mut lags = Vec::new();
+        for i in 0..6 {
+            put_in(ports[1], "r", &format!("h{i}")).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            lags.push(
+                copy_of(ports[0], "p3")
+                    .await
+                    .map_or(0, |c| c.replica_lag_ms),
+            );
+        }
+        lags
+    });
+    crate::serve::replica::HOLD_APPLIES
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[0]);
+    assert!(
+        lags.windows(2).all(|w| w[1] > w[0]) && lags[5] >= 1500,
+        "a's copy of p3, held, read lags {lags:?} ms"
+    );
 }
 
 /// Starts recording what the replica copies of the node over `dir` apply and acknowledge.
