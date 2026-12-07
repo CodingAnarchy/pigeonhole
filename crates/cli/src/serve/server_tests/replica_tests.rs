@@ -851,8 +851,11 @@ fn a_promotion_releases_waiting_reads_and_a_client_deadline_answers_deadline_exc
 /// A TCP proxy to `upstream` (`host:port`) that forwards each connection's first `budget`
 /// bytes from the server, then stalls it: it keeps the connection open and forwards nothing
 /// more (#1595: a primary's stream that stops without ending). Connection number `refuse`
-/// (from 0), if any, is closed as soon as it's accepted: a reconnect that fails. Stops when
-/// `stop` is set.
+/// (from 0), if any, is closed once the client's first request on it has arrived (an HTTP/2
+/// HEADERS frame): a reconnect that fails with its request in flight. Closed before that, a
+/// client can see the close first and redial at once inside its channel (tonic does), and the
+/// failed connection never reaches the caller: #2382, seen on macOS. Stops when `stop` is
+/// set.
 pub(super) fn stalling_proxy(
     upstream: &str,
     budget: usize,
@@ -876,7 +879,8 @@ pub(super) fn stalling_proxy(
             };
             accepted += 1;
             if refuse == Some(accepted - 1) {
-                drop(client);
+                // On its own thread: the accept loop goes on meanwhile.
+                std::thread::spawn(move || await_request(client));
                 continue;
             }
             client.set_nonblocking(false).unwrap();
@@ -918,6 +922,36 @@ pub(super) fn stalling_proxy(
     url
 }
 
+/// Reads `client`'s HTTP/2 connection until its first request's HEADERS frame (type 1) has
+/// arrived, or 5 s pass, then closes it ([`stalling_proxy`]'s refused connection, #2382).
+fn await_request(mut client: std::net::TcpStream) {
+    use std::io::Read;
+    const PREFACE: usize = 24;
+    client.set_nonblocking(false).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut at = PREFACE;
+    loop {
+        // Each frame: a 9-byte header (24-bit length, type, flags, stream), then its payload.
+        while seen.len() >= at + 9 {
+            if seen[at + 3] == 1 {
+                return;
+            }
+            let len = usize::from(seen[at]) << 16
+                | usize::from(seen[at + 1]) << 8
+                | usize::from(seen[at + 2]);
+            at += 9 + len;
+        }
+        match client.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
 #[test]
 fn a_bootstrap_download_that_stalls_resumes_on_a_new_connection() {
     // #1595: a primary's stream that stops sending without ending used to hold a replica in
@@ -948,8 +982,8 @@ fn a_bootstrap_download_that_stalls_resumes_on_a_new_connection() {
     // Each connection takes one 1 MiB chunk of the copy (and its framing), then stalls: the
     // copy holds the 3 MiB written above, so every bootstrap stalls at least twice, however
     // the copy is laid out (#1615 shrank it from tens of MiB to about its data). The second
-    // connection, the first reconnect after a stall, is closed at once: one more break,
-    // never a restart from zero (cli692's R2 on #1609).
+    // connection, the first reconnect after a stall, is closed once its request is in flight
+    // (#2382): one more break, never a restart from zero (cli692's R2 on #1609).
     let proxy = stalling_proxy(&upstream, 3 << 19, Some(1), Arc::clone(&stop));
     let mut short = limits();
     short.stream_idle = Duration::from_millis(500);
