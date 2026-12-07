@@ -1953,7 +1953,11 @@ fn transfer_case(k: u32, commit: bool) {
     // b dies.
     b_rt.shutdown_background();
     rt.block_on(async {
-        let r = super::super::promote::promote(
+        // The promote records itself pending, stamps M, then sets the map giving P to M. The
+        // writer's duties finish a pending promote too, so on a slow runner the writer can
+        // set that map first, and the promote's own finds its version taken (#2387's Windows
+        // CI). Either way the map then records the promote done, covered, to M.
+        let promoted = super::super::promote::promote(
             &super::replicas::args_at(a),
             "p2",
             m_id,
@@ -1961,27 +1965,58 @@ fn transfer_case(k: u32, commit: bool) {
             false,
             Some(Duration::from_secs(30)),
         )
-        .await
-        .unwrap();
-        assert!(
-            r.document
-                .get("coverage")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s.starts_with("covered")),
-            "{:?}",
-            r.document
-        );
+        .await;
+        match promoted {
+            Ok(r) => assert!(
+                r.document
+                    .get("coverage")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with("covered")),
+                "{:?}",
+                r.document
+            ),
+            Err(e) if e.message().contains("isn't newer than this node's") => {}
+            Err(e) => panic!("the promote: {e:?}"),
+        }
+        eventually_why(
+            Duration::from_secs(30),
+            "the map to record the promote done, covered, to M",
+            async || {
+                let m = map().await?;
+                let owner = m.partitions.iter().find(|q| q.id == "p2").map(|q| &q.node);
+                let event = m
+                    .failovers
+                    .iter()
+                    .rev()
+                    .find(|e| e.partition == "p2" && e.to == m_id);
+                match (owner, event) {
+                    (Some(o), Some(e))
+                        if o == m_id
+                            && e.state() == super::super::proto::FailoverState::Done
+                            && e.coverage() == super::super::proto::FailoverCoverage::Covered =>
+                    {
+                        Ok(())
+                    }
+                    other => Err(format!("{other:?}")),
+                }
+            },
+        )
+        .await;
         // The promoted copy holds the transferred share in doubt.
-        eventually_why(Duration::from_secs(30), "the share in doubt", async || {
-            let lp = owned_p2(m_port).await;
-            if lp
-                .as_ref()
-                .is_some_and(|lp| lp.in_doubt_shares.iter().any(|s| s.xid == id))
-            {
-                return Ok(());
-            }
-            Err(format!("{lp:?}"))
-        })
+        eventually_why(
+            Duration::from_secs(30),
+            "the share in doubt on M",
+            async || {
+                let lp = owned_p2(m_port).await;
+                if lp
+                    .as_ref()
+                    .is_some_and(|lp| lp.in_doubt_shares.iter().any(|s| s.xid == id))
+                {
+                    return Ok(());
+                }
+                Err(format!("{lp:?}"))
+            },
+        )
         .await;
         // The users table's feed from here, through the promoted copy's node: the share's
         // decided commit is delivered once, with its xid, and an abort delivers nothing.
