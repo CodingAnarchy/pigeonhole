@@ -164,6 +164,9 @@ impl Node {
         self.reconcile_locked(&_one, &canonical, None);
         let routes = Arc::new(route::Routes::new(&canonical));
         let mut st = self.state();
+        // The node's first map (#2376): one that started without a map runs no lease rounds
+        // yet, which `start_sync` starts only for a node that starts with one.
+        let first = st.map.is_none();
         let moved = moved_partitions(st.map.as_ref().map(|(m, _)| m), &canonical);
         st.map = Some((canonical, json));
         // Under the state lock, so the routes never run behind the map `GetMap` answers.
@@ -185,6 +188,13 @@ impl Node {
         }
         // A partition the map now gives this node opens (D317 ticket 6, §3).
         self.open_missing_soon();
+        // #2376: with its first map, the node's lease rounds start, and with them the
+        // writer's duties (elections, failovers, a change's second step, the balancer). An
+        // open starts them too, but a node the map gives no partition opens none, and as the
+        // writer it would run no duty until it restarted.
+        if first {
+            self.renew_leases_soon();
+        }
         self.end_moved_feeds(version);
         // D331: each partition's range gate, and a source's hand-over.
         if let Some(m) = &installed {

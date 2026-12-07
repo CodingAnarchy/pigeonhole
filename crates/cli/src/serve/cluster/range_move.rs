@@ -665,6 +665,13 @@ async fn begin(
 pub(super) static STOP: std::sync::Mutex<Vec<(String, MovePhase)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Each phase a driver read its record at, by the `--node` URL it runs with, when it first
+/// read it there (an inspection seam, #2380): a test times a phase from these instead of
+/// sampling the map, which can miss a short one.
+#[cfg(test)]
+pub(super) static PHASES: std::sync::Mutex<Vec<(String, MovePhase, tokio::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// The fault seam: in the tests, a driver listed in [`STOP`] ends here, as if killed, with
 /// the record left at `phase` for a later run (or [`resume`]) to go on with.
 fn stop_at(args: &NodeArgs, phase: MovePhase) -> Result<(), Failure> {
@@ -799,6 +806,11 @@ async fn drive(
         if phase != said {
             eprintln!("phdb cluster move-range: move {id}: {phase:?}");
             said = phase;
+            #[cfg(test)]
+            PHASES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((args.node.clone(), phase, tokio::time::Instant::now()));
             stop_at(args, phase)?;
         }
         // Past the commit point a side whose node doesn't answer is no answer, not a stop

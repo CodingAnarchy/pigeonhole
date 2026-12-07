@@ -3849,3 +3849,97 @@ fn a_promote_under_replica_acks_needs_writer_terms() {
         assert_eq!(p3(ports[0]).await.map_version, m.map_version);
     });
 }
+
+/// Polls the writer at `a` until `p`'s raise to `k` took its second step: the map keeps no
+/// `replica_acks_failover` (D335 PR 3b), which only the writer's duties write.
+async fn second_step(a: u16, p: &str, k: u32) {
+    eventually_within(
+        Duration::from_secs(30),
+        &format!("{p}'s raise to {k} to take its second step"),
+        async || {
+            client(a)
+                .await
+                .get_map(GetMapRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .partitions
+                .iter()
+                .any(|q| q.id == p && q.replica_acks == k && q.replica_acks_failover.is_none())
+        },
+    )
+    .await;
+}
+
+/// #2376: a raise of `replica_acks` on the `Three` rig (fresh nodes, each with the map at
+/// its start) takes its second step: its nodes run their lease rounds as `run` starts them,
+/// and the writer's duties with them. It stayed at `replica_acks_failover: Some(0)`, since
+/// nothing started the writer's rounds.
+#[test]
+fn a_raise_takes_its_second_step_on_the_three_rig() {
+    let t = Three::start(["", "", ""]);
+    let a = t.ports[0];
+    t.rt.block_on(async {
+        set_replicas(a, "p2", &["a", "c"]).await;
+        set_acks(a, "p2", 1).await.unwrap();
+        second_step(a, "p2", 1).await;
+    });
+}
+
+/// #2376, the production case: a node that starts without a map, and that its first map
+/// (set while it serves) gives no partition, runs its lease rounds once that map installs,
+/// and so its writer's duties: here the writer `a`, whose raise of p2's `replica_acks` takes
+/// its second step. Before, only a start with a map, a partition's open or a hand-over
+/// started them, so such a writer ran no duty until it restarted.
+#[test]
+fn a_writer_given_its_first_map_while_serving_runs_its_duties_with_no_partition() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listeners: Vec<std::net::TcpListener> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: [u16; 3] = std::array::from_fn(|i| listeners[i].local_addr().unwrap().port());
+    // a (the writer, the smallest id) holds no partition: p1 on c, p2 on b.
+    let mut map = the_map(1, &ports);
+    map.partitions.retain(|p| p.id != "p3");
+    for p in map.partitions.iter_mut().filter(|p| p.id == "p1") {
+        p.node = "c".into();
+    }
+    let mut stops = Vec::new();
+    let mut dbs = Vec::new();
+    for (l, (id, local)) in
+        listeners
+            .into_iter()
+            .zip([("a", None), ("b", Some("p2")), ("c", Some("p1"))])
+    {
+        // No map in its directory: the node starts without one.
+        let dir = test_dir();
+        let (stop, db) = data_node_limits(
+            &rt,
+            &dir,
+            id,
+            local,
+            l,
+            "",
+            crate::serve::server_tests::limits(),
+        );
+        stops.push(stop);
+        dbs.extend(db);
+    }
+    rt.block_on(async {
+        client(ports[0])
+            .await
+            .set_map(SetMapRequest {
+                copies: Vec::new(),
+                force: false,
+                expected_map_version: 0,
+                map: Some(map),
+            })
+            .await
+            .unwrap();
+        set_replicas(ports[0], "p2", &["c"]).await;
+        set_acks(ports[0], "p2", 1).await.unwrap();
+        second_step(ports[0], "p2", 1).await;
+    });
+    drop(dbs);
+    drop(stops);
+}
