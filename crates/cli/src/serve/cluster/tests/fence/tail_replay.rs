@@ -1836,7 +1836,8 @@ fn c_file_kept(dir: &std::path::Path) -> bool {
 }
 
 /// #2339: a planned promote with the old owner reachable, after commits the copy never
-/// heard of. b's stream from c ends (the fault seam) once b has applied all it heard, so
+/// heard of. b's stream from c ends, and its follows are held (the seams, #2379), once b has
+/// applied all it heard, so
 /// c's next commit is durable there and b's last-heard durable seqno equals what it applied.
 /// c is then fenced by the operator, and closed too where `close`. The copy can't settle (it
 /// hears nothing after the fence), or the owner is closed, so the promote's count is only a
@@ -1844,23 +1845,43 @@ fn c_file_kept(dir: &std::path::Path) -> bool {
 /// recovers the commit.
 fn a_lower_bound_promote_keeps_the_tail(close: bool) {
     let t = tail_rig(&["t0"]);
-    let [a, _, c] = t.ports;
+    let [a, b, c] = t.ports;
     let b_dir = t.dirs[1].clone();
     crate::serve::replica::HOLD_APPLIES
         .lock()
         .unwrap()
         .retain(|d| *d != b_dir);
-    crate::serve::replica::END_STREAM
-        .lock()
-        .unwrap()
-        .push(b_dir.clone());
+    // #2379: b's stream ends, and no follow opens again while the test holds them, so b hears
+    // nothing past what it applied: not the commit below, nor the fenced owner's final
+    // durable seqno. Before, a 300 ms sleep stood in for that, and on a slow runner b could
+    // follow again, hear both, and settle the promote exact.
+    for seam in [
+        &crate::serve::replica::END_STREAM,
+        &crate::serve::replica::HOLD_FOLLOWS,
+    ] {
+        seam.lock().unwrap().push(b_dir.clone());
+    }
     let req = || crate::serve::proto::PartitionRequest {
         partition: "p3".into(),
         ..Default::default()
     };
     let r = t.rt.block_on(async {
-        // The seam ends b's stream at its next 20 ms look: past that, b hears nothing more.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // b's follow has ended and a new one was refused: it's no longer following.
+        eventually_why(
+            Duration::from_secs(20),
+            "b's follow to be held",
+            async || {
+                let lp = replica_row(b, "p3").await;
+                if lp
+                    .as_ref()
+                    .is_some_and(|lp| lp.error.contains(crate::serve::replica::HELD_FOLLOW))
+                {
+                    return Ok(());
+                }
+                Err(format!("{lp:?}"))
+            },
+        )
+        .await;
         put_in(a, "t0", "k1", "v1").await;
         client(c).await.fence(req()).await.unwrap();
         if close {
@@ -1883,10 +1904,12 @@ fn a_lower_bound_promote_keeps_the_tail(close: bool) {
         .await
         .unwrap()
     });
-    crate::serve::replica::END_STREAM
-        .lock()
-        .unwrap()
-        .retain(|d| *d != b_dir);
+    for seam in [
+        &crate::serve::replica::END_STREAM,
+        &crate::serve::replica::HOLD_FOLLOWS,
+    ] {
+        seam.lock().unwrap().retain(|d| *d != b_dir);
+    }
     let doc = &r.document;
     assert!(
         doc["lost_commits_counted"]

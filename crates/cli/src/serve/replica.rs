@@ -824,6 +824,17 @@ pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static END_STREAM: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The tests' hold seam (#2379): a replica copy on the node over one of these directories
+/// opens no follow while it's listed, each try failing as an unreachable owner's would, so
+/// it hears nothing more from its owner (no commit, no durable seqno) until the test lets
+/// go. With [`END_STREAM`], a test knows the copy's last-heard position stays put.
+#[cfg(test)]
+pub(crate) static HOLD_FOLLOWS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// What a held follow's try fails with ([`HOLD_FOLLOWS`]), for a test to wait on.
+#[cfg(test)]
+pub(crate) const HELD_FOLLOW: &str = "the test's hold on follows";
+
 /// The tests' seam: a replica copy on the node over one of these directories gathers runs
 /// at `replica_acks` 0 with these events and wait in place of [`COALESCE_EVENTS`] and
 /// [`COALESCE_WAIT`].
@@ -2059,6 +2070,15 @@ impl Replica {
         client: &mut proto::replication_client::ReplicationClient<tonic::transport::Channel>,
         request: proto::FollowRequest,
     ) -> Result<(tonic::Streaming<proto::ReplicationBatch>, Option<Acker>), Halt> {
+        #[cfg(test)]
+        if let Some(dir) = self.node_dir()
+            && HOLD_FOLLOWS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&dir)
+        {
+            return Err(Halt::Failed(HELD_FOLLOW.to_owned()));
+        }
         if let Upstream::Owner { node, partition } = &self.upstream
             && let Some(node) = node.upgrade()
         {
