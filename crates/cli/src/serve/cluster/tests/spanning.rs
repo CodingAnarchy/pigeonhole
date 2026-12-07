@@ -1462,7 +1462,9 @@ fn promoted_copy_completes(raise: bool) {
         txn_resolve_delay: Duration::from_secs(3600),
         ..crate::serve::server_tests::limits()
     };
-    let (_stops, ports) = super::replicas::three_leased_with([&rt, &rt, &rt], &dirs, limits);
+    // Every node keeps a feed: the new owner's is read across the converted share's decide.
+    let (_stops, ports) =
+        super::replicas::three_leased_with([&rt, &rt, &rt], &dirs, limits, Some(16 << 20));
     let [a, b, c] = [ports[0], ports[1], ports[2]];
     // Raised and settled: the writer took the second step.
     let settled = async |k: u32| {
@@ -1616,6 +1618,22 @@ fn promoted_copy_completes(raise: bool) {
             "{:?}",
             r.document
         );
+        // #2375: a feed of the new owner from here delivers the converted share's decided
+        // commit once. The stamp's open logged its prepare with the feed on; without it, the
+        // feed found the commit's share missing and expired.
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{c}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut sub = crate::serve::proto::feed_client::FeedClient::new(channel)
+            .subscribe(crate::serve::proto::SubscribeRequest {
+                tables: vec!["users".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
         // The decides go on, p2's now to c.
         pause.go.send(false).unwrap();
         let _ = commit.await.unwrap();
@@ -1626,6 +1644,18 @@ fn promoted_copy_completes(raise: bool) {
         )
         .await;
         assert_eq!(get_row(a, "alice").await.unwrap(), Some(b"1".to_vec()));
+        let mut mine = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), sub.message()).await {
+                Ok(Ok(Some(ev))) => mine += usize::from(ev.xid == id.as_bytes()),
+                Ok(Err(e)) => panic!("the new owner's feed across the decide: {e:?}"),
+                _ => break,
+            }
+        }
+        assert_eq!(
+            mine, 1,
+            "the converted share's commit in the new owner's feed"
+        );
         let owned = owned_p2(c).await;
         assert!(
             owned
