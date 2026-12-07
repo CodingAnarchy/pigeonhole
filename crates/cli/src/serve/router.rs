@@ -503,10 +503,18 @@ impl Router {
                 .metrics_text(&self.service.single_parts(), &[&self.service.sessions]);
         };
         let partitions = self.partitions();
-        let parts: Vec<_> = partitions
+        let mut parts: Vec<_> = partitions
             .iter()
             .map(|(id, p)| (Some(id.as_str()), &**p))
             .collect();
+        // SCRATCH (cli692, the D335 AX102 rows; NOT FOR MERGE): each replica copy's engine
+        // metrics too, labelled by its partition (a node never owns a partition it copies).
+        let copies_open = cluster.replicas.load();
+        for (id, c) in copies_open.iter() {
+            if let Some(p) = c.service.part_opt() {
+                parts.push((Some(id.as_str()), p));
+            }
+        }
         // The node's table and every partition's open now (cli692's F1 on #1718).
         let open = cluster.parts.load();
         let sessions: Vec<&super::sessions::Sessions> = std::iter::once(&self.service.sessions)
