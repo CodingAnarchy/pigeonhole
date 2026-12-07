@@ -2074,28 +2074,24 @@ fn a_hand_over_doesnt_wait_out_the_feeds_quiet_interval_on_a_source_busy_outside
         }
         let (stop, writer) = keep_writing(c, "a");
         let driver = spawn_move(a);
-        // When the map first shows HANDING_OVER, and when it first shows it past.
-        let (mut fenced, mut handed): (Option<tokio::time::Instant>, Option<tokio::time::Instant>) =
-            (None, None);
-        while handed.is_none() {
-            let phase = map_of(a).await.moves.first().map(super::super::map::phase);
-            let now = tokio::time::Instant::now();
-            match phase {
-                // Not recorded yet.
-                None if fenced.is_none() && !driver.is_finished() => {}
-                Some(MovePhase::Copying | MovePhase::CatchingUp) => {}
-                Some(MovePhase::HandingOver) => {
-                    fenced.get_or_insert(now);
-                }
-                _ => handed = Some(now),
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         driver.await.unwrap().unwrap();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         writer.await.unwrap();
-        let fenced = fenced.expect("the poll saw HANDING_OVER");
-        let took = handed.unwrap() - fenced;
+        // When the driver first read the record at HANDING_OVER, and at the phase after it
+        // (#2380: a 20 ms poll of the map could miss a short HANDING_OVER entirely).
+        let node = format!("http://127.0.0.1:{a}");
+        let seen: Vec<_> = super::super::range_move::PHASES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, ..)| *n == node)
+            .map(|(_, p, at)| (*p, *at))
+            .collect();
+        // The last of each: an earlier test in the process may have had a driver on this port.
+        let at = |p: MovePhase| seen.iter().rev().find(|(q, _)| *q == p).map(|(_, at)| *at);
+        let fenced = at(MovePhase::HandingOver).unwrap_or_else(|| panic!("{seen:?}"));
+        let handed = at(MovePhase::HandedOver).unwrap_or_else(|| panic!("{seen:?}"));
+        let took = handed - fenced;
         // Well under 2 s; 5 s leaves room on a loaded runner and still fails a wait of
         // `--feed-quiet` (10 s here) (cli692 on #2331).
         assert!(took < Duration::from_secs(5), "HANDING_OVER took {took:?}");
