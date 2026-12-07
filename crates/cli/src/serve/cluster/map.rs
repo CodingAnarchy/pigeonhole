@@ -83,6 +83,14 @@ pub(crate) fn validate(map: &ClusterMap, loopback_only: bool) -> Result<(), Refu
                 n.id, n.address
             ));
         }
+        // D335: a replication listener is dialed as `address` is.
+        if !n.replication_address.is_empty() && loopback_only && !loopback(&n.replication_address) {
+            return Err(format!(
+                "node {:?}'s replication_address {} isn't loopback: a node without TLS dials \
+                 only nodes on this machine (add --tls-cert and --tls-key)",
+                n.id, n.replication_address
+            ));
+        }
     }
     // D330: a named writer is one of the map's nodes, and only an elected map (term 1 on)
     // names one.
@@ -1914,7 +1922,7 @@ pub(crate) fn parse_json(json: &str) -> Result<ClusterMap, Refusal> {
 }
 
 /// Whether `address` (`host:port`) resolves only to loopback addresses.
-fn loopback(address: &str) -> bool {
+pub(crate) fn loopback(address: &str) -> bool {
     match address.to_socket_addrs() {
         Ok(addrs) => {
             let addrs: Vec<_> = addrs.collect();
@@ -2192,6 +2200,7 @@ mod tests {
     fn map() -> ClusterMap {
         let node = |id: &str, port: u16| Node {
             weight: Default::default(),
+            replication_address: Default::default(),
             id: id.into(),
             address: format!("127.0.0.1:{port}"),
         };
@@ -2920,6 +2929,7 @@ mod tests {
         let mut ok = next();
         ok.nodes.push(Node {
             weight: Default::default(),
+            replication_address: Default::default(),
             id: "c".into(),
             address: "127.0.0.1:7003".into(),
         });

@@ -19532,6 +19532,9 @@ impl serde::Serialize for Node {
         if self.weight != 0 {
             len += 1;
         }
+        if !self.replication_address.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.Node", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -19541,6 +19544,9 @@ impl serde::Serialize for Node {
         }
         if self.weight != 0 {
             struct_ser.serialize_field("weight", &self.weight)?;
+        }
+        if !self.replication_address.is_empty() {
+            struct_ser.serialize_field("replication_address", &self.replication_address)?;
         }
         struct_ser.end()
     }
@@ -19555,6 +19561,8 @@ impl<'de> serde::Deserialize<'de> for Node {
             "id",
             "address",
             "weight",
+            "replication_address",
+            "replicationAddress",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -19562,6 +19570,7 @@ impl<'de> serde::Deserialize<'de> for Node {
             Id,
             Address,
             Weight,
+            ReplicationAddress,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -19586,6 +19595,7 @@ impl<'de> serde::Deserialize<'de> for Node {
                             "id" => Ok(GeneratedField::Id),
                             "address" => Ok(GeneratedField::Address),
                             "weight" => Ok(GeneratedField::Weight),
+                            "replicationAddress" | "replication_address" => Ok(GeneratedField::ReplicationAddress),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -19608,6 +19618,7 @@ impl<'de> serde::Deserialize<'de> for Node {
                 let mut id__ = None;
                 let mut address__ = None;
                 let mut weight__ = None;
+                let mut replication_address__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -19630,12 +19641,19 @@ impl<'de> serde::Deserialize<'de> for Node {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::ReplicationAddress => {
+                            if replication_address__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("replicationAddress"));
+                            }
+                            replication_address__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(Node {
                     id: id__.unwrap_or_default(),
                     address: address__.unwrap_or_default(),
                     weight: weight__.unwrap_or_default(),
+                    replication_address: replication_address__.unwrap_or_default(),
                 })
             }
         }
@@ -19829,6 +19847,9 @@ impl serde::Serialize for NodeStatus {
         if !self.degraded.is_empty() {
             len += 1;
         }
+        if !self.replication_listen.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.NodeStatus", len)?;
         if !self.node_id.is_empty() {
             struct_ser.serialize_field("node_id", &self.node_id)?;
@@ -19898,6 +19919,9 @@ impl serde::Serialize for NodeStatus {
         if !self.degraded.is_empty() {
             struct_ser.serialize_field("degraded", &self.degraded)?;
         }
+        if !self.replication_listen.is_empty() {
+            struct_ser.serialize_field("replication_listen", &self.replication_listen)?;
+        }
         struct_ser.end()
     }
 }
@@ -19938,6 +19962,8 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
             "lease_ms",
             "leaseMs",
             "degraded",
+            "replication_listen",
+            "replicationListen",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -19960,6 +19986,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
             MaxMoveFollowers,
             LeaseMs,
             Degraded,
+            ReplicationListen,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -19999,6 +20026,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
                             "maxMoveFollowers" | "max_move_followers" => Ok(GeneratedField::MaxMoveFollowers),
                             "leaseMs" | "lease_ms" => Ok(GeneratedField::LeaseMs),
                             "degraded" => Ok(GeneratedField::Degraded),
+                            "replicationListen" | "replication_listen" => Ok(GeneratedField::ReplicationListen),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -20036,6 +20064,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
                 let mut max_move_followers__ = None;
                 let mut lease_ms__ = None;
                 let mut degraded__ = None;
+                let mut replication_listen__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::NodeId => {
@@ -20164,6 +20193,12 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
                             }
                             degraded__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ReplicationListen => {
+                            if replication_listen__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("replicationListen"));
+                            }
+                            replication_listen__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(NodeStatus {
@@ -20185,6 +20220,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
                     max_move_followers: max_move_followers__.unwrap_or_default(),
                     lease_ms: lease_ms__.unwrap_or_default(),
                     degraded: degraded__.unwrap_or_default(),
+                    replication_listen: replication_listen__.unwrap_or_default(),
                 })
             }
         }

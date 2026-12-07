@@ -5297,6 +5297,20 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
 
 **Design:** the note on #2149 (rev 2, with simp724's and feed1248's reviews, mapped point by point in its §16).
 
+<a id="d338"></a>
+## D338 — A replica's inert prepares, and their conversion at promote (feed1248; coordinator, 2026-11-30; reviewed by simp724, perf2 and cli692; engine, pigeonhole, #2149, ICR 0149) · D315, D329, D335
+
+**Problem.** D335 PR 4 covers spanning transactions on covered partitions: a branch's external PREPARE must be on its replicas, so a failover's promoted copy can still decide it. A replica has no in-doubt state of its own, and a real prepare with holds on every replica would add engine state to every apply for no read benefit (D335 §9's option (a), rejected).
+
+**Decided:**
+- **The feed** (opt-in, a replica's follower only): an external share is delivered as a `Prepared` once every participant's ExternalPrepare record is read, and an abort as an `Aborted` at its own seqno, in stream order. On a resume, only shares prepared before the token and decided after it come out again, judged by the WAL alone (simp724).
+- **The replica** keeps each as a `prepared/<xid>` row in its existing state table (REPLICA_TABLE), written with its run and token, deleted in the same commit as the share's decided apply or its `Aborted`. No new table id, format or compat bit, or WAL type.
+- **The promote** writes a `promoting` row first (applies and decides refused from it), then converts each row into a real ExternalPrepare through the ordinary prepare path (a logged batch, validated after the mark: perf2), then deletes the rows, then drops the table.
+- **A crash at any step** reopens to a fully promoted file: a writable open that finds `promoting` finishes the promote before it returns, redoing by xid (a row whose xid is in doubt is deleted, one that isn't is prepared again).
+- **An older build** on a file left mid-promote isn't supported (adopted features); FORMAT.md and the guide say what it does.
+
+**Rejected.** One shard op per share for the conversion (perf2): a share spans its participant shards, and only every participant's record makes it in doubt at open, so per-shard atomicity isn't atomic for the xid. A compat bit for a mid-promote file (the owner was told it was considered).
+
 <a id="d337"></a>
 ## D337 — Recovery's end of log: a later segment nothing chains to is corruption (audit120; coordinator, 2026-11-28; wal, #2283, #2279)
 
@@ -5312,3 +5326,20 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
 
 **Rejected.**
 - *Failing on any header the chain doesn't reach:* it would refuse files that a pre-D337 build already reopened, whose data is no more recoverable by refusing.
+
+<a id="d339"></a>
+## D339 — A cluster replica copy keeps every tablet on one shard (cli692; owner, 2026-11-30, the D335 bar ruling; cli, engine, ICR 0150) · D139, D328, D335
+
+**Problem.** D335's bar measured a k=1 write's ack round. Most of a replica copy's apply cost is the cross-shard commit a run makes when its rows' tablets are on several shards. The 3b ceiling (a copy opened on one shard) brought t256 k1 to 0.90× of k0. The owner's ruling: build it, with the copy's tablets on one shard of its usual count, so the file keeps its shard count (its feed records it, ICR 0132).
+
+**Decided:**
+- **The engine option `tablets_on_one_shard`** (hidden in `pigeonhole::Options`, ICR 0150), read only with tablet changes on:
+  - **At open,** every tablet goes to shard 0, whatever its slots (D139's placement, with every tablet preferring shard 0). An in-doubt external share's pinned tablet still goes to its shard first (D329); a copy holds none (its prepares are inert rows, D338). D140's open-time chunk sizing counts all the slots on shard 0.
+  - **For the open,** the balancer hands no tablet to another shard: no move, and a split only onto its own shard. Size splits and merges still run. A table created during the open goes to shard 0 too.
+- **`phdb serve` sets it on every cluster replica copy it opens** (at start and while serving), and only there: not on a `--replica-of` server (the coordinator, 2026-11-30). A bootstrap's swap reopens the copy with its own options, so it keeps it.
+- **A promote spreads the tablets at once.** A cluster promote closes the copy, stamps its file and opens it as the partition, without the option, so D139 places its tablets over every shard at that open. The ruling's "the balancer spreads them after a promote" happens sooner, at the open. No runtime call is needed.
+- **Memory:** memtable arenas are per shard (`memtable_budget / shards`), fixed at open, so a copy's writes get one shard's share. The coordinator's call (2026-11-30): measure it on the AX102. If it costs, a larger arena for shard 0 comes to the owner as a follow-up.
+
+**Rejected.**
+- *A copy opened with one shard* (the 3b ceiling): its feed records the shard count, which every later open keeps (ICR 0132), so a promoted owner would serve from one shard for good.
+- *A runtime call to end it at a promote:* a cluster promote reopens the file, so it would have no caller.

@@ -125,12 +125,18 @@ pub(crate) fn run(
             load_interval: load::INTERVAL,
             prune_interval: super::range_prune::INTERVAL,
             orphaned_hand_over: super::range_move::ORPHANED_HAND_OVER,
+            replication_address: replication_address(args, loopback_only)?,
         },
         state,
         voted,
     );
     node.load_fences().map_err(|e| Failure::usage(&e))?;
     node.load_degraded().map_err(|e| Failure::usage(&e))?;
+    // D335: a replication listener and the map's entry for it that differ, at start.
+    let started_with = node.state().map.as_ref().map(|(m, _)| m.clone());
+    if let Some(m) = &started_with {
+        node.warn_replication(m);
+    }
     // The partitions the map gives this node, in id order, with their epochs: none before
     // a first map, or when the map gives none (the node only routes).
     let mine: Vec<(String, u64)> = {
@@ -405,6 +411,40 @@ pub(super) fn own_map_adopted(dir: &Path, m: &ClusterMap) -> Result<(), String> 
 /// the top, the rest of `engine_memory` in equal shares. A restart re-splits it across
 /// every partition the map gives the node, which is how a node a run-time open refused
 /// for memory takes that partition (D317 ticket 6).
+/// D335: where peers reach this node's replication listener, as `NodeStatus` reports it:
+/// `--cluster-replication-address`, or the listen address itself, which then can't be
+/// unspecified. Without TLS, only a loopback one (peers dial it in the clear, as `address`).
+fn replication_address(args: &ServeArgs, loopback_only: bool) -> Result<String, Failure> {
+    let Some(listen) = args.cluster_replication_listen else {
+        return Ok(String::new());
+    };
+    let address = match &args.cluster_replication_address {
+        Some(a) => a.clone(),
+        None if listen.ip().is_unspecified() => {
+            return Err(Failure::usage(&format!(
+                "--cluster-replication-listen {listen} is unspecified: peers can't dial it. \
+                 Give the address they reach it at with --cluster-replication-address"
+            )));
+        }
+        None => listen.to_string(),
+    };
+    if address
+        .rsplit_once(':')
+        .is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err())
+    {
+        return Err(Failure::usage(&format!(
+            "--cluster-replication-address {address:?} isn't host:port"
+        )));
+    }
+    if loopback_only && !map::loopback(&address) {
+        return Err(Failure::usage(&format!(
+            "--cluster-replication-address {address} isn't loopback: a node without TLS is \
+             dialed only on this machine (add --tls-cert and --tls-key)"
+        )));
+    }
+    Ok(address)
+}
+
 pub(crate) fn start_budget(
     map: Option<&ClusterMap>,
     mine: &[(String, u64)],
@@ -512,7 +552,10 @@ pub(super) fn open_partitions(
                 None => {}
             }
             if replica {
-                open_replica_copy(dir, cluster_id, id, o).map(Some)
+                // D339: a replica copy keeps every tablet on one shard, so its applies commit
+                // on one shard, never across. A promote opens the file as its partition,
+                // without it, and its tablets spread over the shards then (D139).
+                open_replica_copy(dir, cluster_id, id, o.tablets_on_one_shard(true)).map(Some)
             } else {
                 open_partition(dir, cluster_id, id, *epoch, o)
             }

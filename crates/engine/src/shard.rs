@@ -10312,6 +10312,11 @@ impl ShardState {
             self.shared.metrics[usize::from(self.id.0)]
                 .external_prepares
                 .fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "test-hooks")]
+            self.shared
+                .hooks
+                .sites
+                .run(crate::engine::hooks::HookSite::ExternalInstall);
             self.shared.external.install(
                 &ext.xid,
                 ExternalEntry {
@@ -10325,6 +10330,11 @@ impl ShardState {
                         .sum(),
                 },
             );
+            // ICR 0149: feeds that include prepares deliver it now, in doubt; it moves no
+            // seqno. After the install, which a feed reader looks for (simp724 on #2337).
+            if let Some(feed) = &self.shared.feed {
+                feed.note_prepare_logged();
+            }
             let info = CommitInfo {
                 seqno,
                 durability: c.durability,

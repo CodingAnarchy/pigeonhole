@@ -1090,6 +1090,7 @@ fn a_map_that_changes_the_nodes_cant_also_move_a_partition() {
     let add_d = |m: &mut ClusterMap| {
         m.nodes.push(MapNode {
             weight: Default::default(),
+            replication_address: Default::default(),
             id: "d".into(),
             address: "127.0.0.1:9".into(),
         });
@@ -1180,6 +1181,7 @@ fn a_node_change_holds_back_every_later_map_until_a_majority_before_and_after_it
         for (id, port) in ["d", "e"].into_iter().zip(&new_ports) {
             grown.nodes.push(MapNode {
                 weight: Default::default(),
+                replication_address: Default::default(),
                 id: id.into(),
                 address: format!("127.0.0.1:{port}"),
             });
@@ -3429,6 +3431,39 @@ fn an_orphaned_stamped_copy_bootstraps_again_once_added_back() {
     });
 }
 
+/// A move's command run through a writer just elected, again while it answers that the
+/// writer holds no writer lease, for up to [`FAILOVER_WINDOW`]: the new writer's lease can
+/// lapse between two of its rounds on a slow machine, before a map change or between its
+/// install and its push (simp724's failed run, 2026-11-30). Both answers are retryable, and
+/// a rerun of a move or of its abort resumes from whatever the map then records.
+///
+/// The second answer leaves the change's outcome unknown, so `done` is asked after each:
+/// when the change landed after all there is nothing to run again, and no report (`None`).
+/// One match covers both: the second answer ("ran out before the push") carries the first's
+/// text, "holds no writer lease", as its cause.
+async fn once_the_writer_is_leased(
+    what: &str,
+    run: impl AsyncFn() -> Result<crate::output::Report, crate::exit::Failure>,
+    done: impl AsyncFn() -> bool,
+) -> Option<crate::output::Report> {
+    let until = tokio::time::Instant::now() + FAILOVER_WINDOW;
+    loop {
+        match within(run()).await {
+            Ok(r) => return Some(r),
+            Err(e)
+                if e.message().contains("holds no writer lease")
+                    && tokio::time::Instant::now() < until =>
+            {
+                if done().await {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("{what}: {}", e.message()),
+        }
+    }
+}
+
 #[test]
 fn a_new_writer_finishes_or_aborts_a_whole_partition_move_its_old_writer_left() {
     // D332 PR 2 (the coordinator's test): `phdb cluster move p3 --to b` stops at COPYING,
@@ -3480,14 +3515,24 @@ fn a_new_writer_finishes_or_aborts_a_whole_partition_move_its_old_writer_left() 
                 "{step:?}: the elected map keeps the record"
             );
             if finish {
-                let r = within(super::super::moving::run(&args, "p3", "b", false, None))
-                    .await
-                    .unwrap_or_else(|e| panic!("{step:?}: the rerun: {}", e.message()));
-                assert_ne!(
-                    r.document["recorded"],
-                    serde_json::json!(first),
-                    "a fresh record"
-                );
+                let r = once_the_writer_is_leased(
+                    &format!("{step:?}: the rerun"),
+                    async || super::super::moving::run(&args, "p3", "b", false, None).await,
+                    async || {
+                        let m = map_of(c).await;
+                        super::super::moving::record_of(&m, "p3").is_none()
+                            && m.partitions.iter().any(|p| p.id == "p3" && p.node == "b")
+                    },
+                )
+                .await;
+                // No report when the move's last change landed with its outcome unknown.
+                if let Some(r) = r {
+                    assert_ne!(
+                        r.document["recorded"],
+                        serde_json::json!(first),
+                        "a fresh record"
+                    );
+                }
                 let m = map_of(c).await;
                 let p3 = m.partitions.iter().find(|p| p.id == "p3").unwrap();
                 assert_eq!(p3.node, "b", "{step:?}");
@@ -3497,9 +3542,12 @@ fn a_new_writer_finishes_or_aborts_a_whole_partition_move_its_old_writer_left() 
                 })
                 .await;
             } else {
-                within(super::super::moving::abort(&args, "p3"))
-                    .await
-                    .unwrap_or_else(|e| panic!("{step:?}: the abort: {}", e.message()));
+                once_the_writer_is_leased(
+                    &format!("{step:?}: the abort"),
+                    async || super::super::moving::abort(&args, "p3").await,
+                    async || record(c).await.is_none(),
+                )
+                .await;
                 assert!(record(c).await.is_none(), "{step:?}: the record went");
                 client(c)
                     .await
@@ -4207,25 +4255,39 @@ async fn put_as(
         .map(drop)
 }
 
-/// `row`'s cell through `port`, as `token`.
+/// `row`'s cell through `port`, as `token`. Asked again, for up to [`FAILOVER_WINDOW`],
+/// while the node answers that the row's partition has no lease on it yet: a hand-over
+/// raises the partition's epoch, so its owner's lease ends until a majority grants the new
+/// one, and a read just after a move can land in that gap on a slow machine (#2371). Any
+/// other error, or that one past the window, fails the test.
 async fn get_as(port: u16, row: &str, token: Option<&str>) -> Option<Vec<u8>> {
-    data(port)
-        .await
-        .get(with(
-            crate::serve::proto::GetRequest {
-                table: "users".into(),
-                row: row.as_bytes().to_vec().into(),
-                family: "f".into(),
-                qualifier: b"q".to_vec().into(),
-                ..Default::default()
-            },
-            token,
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("get {row} through {port}: {e}"))
-        .into_inner()
-        .cell
-        .map(|c| c.value.to_vec())
+    let until = tokio::time::Instant::now() + FAILOVER_WINDOW;
+    loop {
+        let got = data(port)
+            .await
+            .get(with(
+                crate::serve::proto::GetRequest {
+                    table: "users".into(),
+                    row: row.as_bytes().to_vec().into(),
+                    family: "f".into(),
+                    qualifier: b"q".to_vec().into(),
+                    ..Default::default()
+                },
+                token,
+            ))
+            .await;
+        match got {
+            Ok(r) => return r.into_inner().cell.map(|c| c.value.to_vec()),
+            Err(e)
+                if e.code() == tonic::Code::Unavailable
+                    && e.message().contains("has no lease on this node yet")
+                    && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("get {row} through {port}: {e}"),
+        }
+    }
 }
 
 /// The map's family for `users` (a range move copies its families' rows), as `token`.

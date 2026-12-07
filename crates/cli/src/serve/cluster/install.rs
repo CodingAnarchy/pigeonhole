@@ -192,6 +192,8 @@ impl Node {
             // D335: each partition's replica acks as the map has them (k, its replicas),
             // still under the install lock, as an open arms them.
             self.apply_acks(m);
+            // D335: a replication listener and the map's entry for it that differ.
+            self.warn_replication(m);
             // D335 PR 2b: this grantor's fallback records of partitions the map no longer
             // has, or of an older history than its, go; one of a newer history stays (this
             // map may lag the owner's).
@@ -247,6 +249,9 @@ impl Node {
             || crate::serve::acks::feed_head(db),
         );
         acks.set_kick(Arc::clone(&self.fences.kick));
+        // Every fallback it enters covers what an earlier run may have answered uncovered,
+        // even without its own record of it (#2334).
+        acks.opened_at(visible);
         if let Some(p) = map.partitions.iter().find(|p| p.id == id)
             && let Some(from) = self.degraded.flagged(id, p.epoch, p.history_epoch)
         {
@@ -497,6 +502,9 @@ impl Node {
             self.check_hand_over_acks(&current, &map).await?;
             // #2340: no epoch raise within a history while the partition is in its fallback.
             self.check_no_fallback_lost(&current, &map).await?;
+            // D335: a node's replication_address only as the node reports it.
+            self.check_replication_addresses(Some(&current), &map)
+                .await?;
             // A node the map adds must report each adopted feature, and the writer adopts
             // what every node reports now.
             self.new_nodes_keep_adopted(&current, &map).await?;
@@ -517,6 +525,7 @@ impl Node {
             // A first map adopts nothing on trust (cli692's B2 on #2237): its features are
             // adopted from the cluster's first all-answering set.
             map.adopted_features.clear();
+            self.check_replication_addresses(None, &map).await?;
             // The node's first map: its nodes keep a memory store too, or none goes in.
             if map.memory.is_some() {
                 self.every_node_keeps(&map, MEMORY_FEATURE, "a memory store")

@@ -2416,9 +2416,10 @@ fn a_copy_behind_applies_its_queued_groups_as_one_run_and_acks_each_write_once_a
         let w = unwatch(&dirs[0]);
         let runs = w.runs;
         assert_eq!(runs.iter().sum::<usize>(), 5, "{runs:?}");
+        // Each acknowledgement against the token the copy's file held then (#2342).
         assert!(
-            w.acks.iter().all(|(noted, applied)| noted <= applied),
-            "{:?}",
+            w.acks.iter().all(|(noted, stored)| noted <= stored),
+            "an acknowledgement past what the copy stored: {:?}",
             w.acks
         );
         assert!(
@@ -2740,6 +2741,42 @@ fn a_held_run_applies_when_the_owners_stream_ends() {
     unwatch(&dirs[0]);
 }
 
+/// #2358: a run gathered when the peek after it finds the owner's stream ended (so it
+/// wasn't held) applies before the follow returns, as a held run does. While the seam is
+/// listed, every follow of a's copy gathers the write and finds the end at that peek, so
+/// the copy applies it only if the stream's end applies what was gathered.
+#[test]
+fn a_run_gathered_when_the_peek_finds_the_streams_end_applies() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dirs, ports, _stops, _dbs) = following(&rt);
+    crate::serve::replica::END_AT_PEEK
+        .lock()
+        .unwrap()
+        .push(dirs[0].clone());
+    rt.block_on(async {
+        let write = put_in(ports[2], "r", "e1").await;
+        eventually_why(
+            FOLLOW,
+            "a's copy of p3 to apply the write its owner's stream ended after",
+            async || {
+                let copy = copy_of(ports[0], "p3").await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|c| c.replica_applied_seqno >= write)
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+    });
+    crate::serve::replica::END_AT_PEEK
+        .lock()
+        .unwrap()
+        .retain(|d| *d != dirs[0]);
+}
+
 /// Starts recording what the replica copies of the node over `dir` apply and acknowledge.
 fn watch(dir: &Path) {
     crate::serve::replica::WATCHED
@@ -2833,9 +2870,10 @@ fn a_copy_cut_partway_through_a_message_never_acknowledges_past_what_it_applied(
         }
         let w = unwatch(&dirs[0]);
         assert!(!w.acks.is_empty());
+        // Each acknowledgement against the token the copy's file held then (#2342).
         assert!(
-            w.acks.iter().all(|(noted, applied)| noted <= applied),
-            "an acknowledgement past what was applied: {:?}",
+            w.acks.iter().all(|(noted, stored)| noted <= stored),
+            "an acknowledgement past what the copy stored: {:?}",
             w.acks
         );
         assert!(w.runs.iter().all(|n| *n <= 2), "{:?}", w.runs);
@@ -3755,5 +3793,58 @@ fn a_planned_promote_checks_the_fenced_owners_feed_head_not_its_live_frontier() 
             "{:?}",
             r.document
         );
+    });
+}
+
+/// D335, the coordinator's ruling on #2333's finding: a promote under `replica_acks` needs
+/// writer terms, so the map that takes its copy out of the replicas records it pending.
+/// Without them (`failover` off, no term) it's refused up front, saying how to turn them
+/// on, rather than by the map's two-step check with a message about `replicas_leaving`.
+#[test]
+fn a_promote_under_replica_acks_needs_writer_terms() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    let (_stops, ports) = three_leased(&rt, &dirs);
+    let p3 = async |port: u16| {
+        client(port)
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    rt.block_on(async {
+        table_on_p3(&ports).await;
+        set_replicas(ports[0], "p3", &["a"]).await;
+        set_acks(ports[0], "p3", 1).await.unwrap();
+        eventually("the writer to finish raising replica_acks", async || {
+            p3(ports[0])
+                .await
+                .partitions
+                .iter()
+                .any(|q| q.id == "p3" && q.replica_acks_failover.is_none())
+        })
+        .await;
+        let m = p3(ports[0]).await;
+        assert!(!m.failover && m.writer_term == 0, "no writer terms: {m:?}");
+        let e = within(super::super::promote::promote(
+            &args_at(ports[0]),
+            "p3",
+            "a",
+            false,
+            false,
+            None,
+        ))
+        .await
+        .err()
+        .expect("refused without writer terms");
+        assert!(
+            e.message().contains("needs writer terms")
+                && e.message().contains("\"failover\": true"),
+            "{}",
+            e.message()
+        );
+        // Nothing changed: no map was set.
+        assert_eq!(p3(ports[0]).await.map_version, m.map_version);
     });
 }

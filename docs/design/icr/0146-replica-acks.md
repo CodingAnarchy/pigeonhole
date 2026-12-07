@@ -204,6 +204,7 @@ The network API (`pigeonhole.v1`), additive, all in `cluster.proto`:
   - An owner that opens a partition whose own grantor record is `FLAGGED` at the current epoch and history resumes the fallback from that start.
   - It takes every write up to the partition's visible seqno at open as possibly answered uncovered, so it leaves only once the replicas hold them all.
   - The start is recorded again by the next round, which starts at once.
+  - **Without its own record (#2334):** an owner may have answered writes uncovered in an earlier run while its own record didn't say so (its write failed while two others made the majority, or the file was lost). It then relies on a grantor's unasked echo, which a fallback it enters before its first round never reads as one. So every fallback an owner enters takes the writes up to its visible seqno at open as possibly answered uncovered, whatever its start, and leaves only once the replicas hold them. For a fallback entered long after the open, the replicas are past that seqno by then, so it costs nothing.
   - A replica acknowledges its stored token's position (durable) as soon as a `FollowAcked` stream opens, not only after its next apply. So a reopened partition that stays idle still ends its fallback once its replicas reattach, without waiting for a write (simp724).
 - **Spanning transactions:**
   - The commit-time refusal is 2a's, whatever the policy.
@@ -225,6 +226,36 @@ The network API (`pigeonhole.v1`), additive, all in `cluster.proto`:
   - `cluster/status.rs`;
   - `cluster/spanning.rs` and `service/spanning.rs`, the prepare's opt-down and the owner's refusal;
   - `cluster/map.rs` and `features.rs`.
+- No crate outside `pigeonhole-cli` changes.
+
+## The replication listener (the D335 bar's item 4)
+
+The owner's bar ruling: replication's connections run on a runtime of their own, so the acknowledgement's return hop doesn't queue behind client calls on the request workers. No decision number.
+
+### Change
+
+- **`cluster.proto`, additive:**
+  - `Node.replication_address = 4` (`string`): the node's replication listener, `host:port`. Empty means none.
+  - `NodeStatus.replication_listen = 20` (`string`): the address the node's replication listener is reached at. Empty means none, or an older node.
+- **The flags of `phdb serve`:**
+  - `--cluster-replication-listen ADDR`: binds the second listener.
+  - `--cluster-replication-address HOST:PORT`: what the node reports. The default is the listen address, which must then be specified.
+  - `--cluster-replication-threads N`: the listener's runtime threads, 1 to 64, default 2.
+
+### Semantics
+
+- **The listener** serves the same router as `--listen`, with the same TLS, tokens and first-byte limit, on a multi-thread runtime placed as the network threads are. A copy's bootstrap download (`Admin.BackupDownload`) comes through it too. It counts its connections apart, an eighth of `--max-connections` (at least 16), so a client flood at `--listen`'s cap can't keep followers out. It stops at the same signal.
+- **Followers:** a replica copy's follower dials the owner's `replication_address` when the map names one. When that dial fails, or the dial's follow (or download) never served, the listener is put aside for 30 s: the follower dials `address` meanwhile, then tries the listener again. The fall back is logged once, and its end once.
+- **`--listen` keeps serving replication:** an older follower ignores the field. No map feature gates the field.
+- **The writer:** a non-forced map that sets or changes a node's `replication_address` is refused (`FailedPrecondition`) unless that node's `Status` reports exactly that address. An older build reports none, so only a node running the flag gets one. Clearing the field needs no check. A forced map isn't checked, and followers fall back as above.
+- **`map::validate`:** without TLS, `replication_address` must be loopback, as `address` must.
+- **A node whose listener and map entry differ** warns at start and at each install.
+
+### Callers
+
+- `serve/mod.rs` (the runtime and listener), `serve/config.rs` (the flags).
+- `serve/replica.rs` (the follower's dial and fallback).
+- `cluster/replication.rs` (the writer's check, the warning, the dial targets), `cluster/install.rs`, `cluster/start.rs`, `cluster/status.rs`, `cluster/map.rs`.
 - No crate outside `pigeonhole-cli` changes.
 
 ## PR 3c: range moves, splits and merges

@@ -207,6 +207,22 @@ pub(crate) async fn promote(
             m.map_version
         )));
     };
+    // D335 (the coordinator's ruling on #2333's finding): under `replica_acks` a promote's
+    // first map takes its copy out of P's replicas, which 3b's two-step rule allows only in
+    // the map that records the promote pending, and only writer terms record it. Without
+    // them the copy would leave the failover's count at once, so the promote is refused here,
+    // saying how to turn them on, rather than by the map's two-step check.
+    if super::map::failover_acks(&p) > 0 && !(m.writer_term > 0 || m.failover) {
+        return Err(Failure::usage(&format!(
+            "partition {partition} has replica_acks {}: a promote under replica_acks needs \
+             writer terms (D330), so the map records it pending while its copy leaves the \
+             replicas. Turn them on by setting the map's \"failover\": true (phdb cluster \
+             set-map; every node must keep the writer_terms map feature); to keep automatic \
+             failover off for a partition, set its \"failover\": \"FAILOVER_MODE_OFF\" in \
+             the same map",
+            super::map::failover_acks(&p)
+        )));
+    }
     let url = |id: &str| {
         m.nodes
             .iter()
@@ -312,6 +328,7 @@ pub(crate) async fn promote(
     };
     let how = How::Manual {
         old_unreachable,
+        count_exact: settled,
         coverage,
         in_doubt_xids: checked.in_doubt_xids,
         in_doubt_count: checked.in_doubt_count,
@@ -605,6 +622,10 @@ pub(crate) enum How {
     /// runs (#2152).
     Manual {
         old_unreachable: bool,
+        /// Whether the owner's durable seqno the copy heard is exact (the promote settled:
+        /// the operator's fence answered again and the copy heard the owner after it). Every
+        /// other case counts a lower bound, and the tail stays PENDING (#2339).
+        count_exact: bool,
         /// What the promote claims about acknowledged writes (D335 PR 3a), for the event.
         coverage: Coverage,
         /// With `--allow-loss` over an owner's in-doubt shares: those shares, for the event
@@ -1434,8 +1455,11 @@ pub(crate) fn discard_past_cap(m: &mut proto::ClusterMap, partition: &str) {
 /// D336 (#2148): whether a promote leaves an old owner's tail to replay. Kept (PENDING)
 /// when the old owner may hold commits the copy lacks: a writer failover, a promote with the
 /// old owner unreachable, or a reachable one whose durable seqno, as the copy last heard it,
-/// is past what the copy applied or unknown. Called only with a fork token: without one
-/// there's nothing a replay could start from, and the event records no tail.
+/// is past what the copy applied, unknown, or only a lower bound (#2339: the owner closed,
+/// fenced by its lease or awaiting its peers, or a settle that didn't finish in 3 s). NONE
+/// only when that count is exact and shows nothing past the copy. Called only with a fork
+/// token: without one there's nothing a replay could start from, and the event records no
+/// tail.
 fn tail_state(how: &How, e: &proto::FailoverEvent) -> proto::TailState {
     let may_hold = match how {
         How::Failover { .. }
@@ -1445,8 +1469,9 @@ fn tail_state(how: &How, e: &proto::FailoverEvent) -> proto::TailState {
         } => true,
         How::Manual {
             old_unreachable: false,
+            count_exact,
             ..
-        } => e.primary_seqno == 0 || e.primary_seqno > e.applied_seqno,
+        } => !count_exact || e.primary_seqno == 0 || e.primary_seqno > e.applied_seqno,
     };
     if may_hold {
         proto::TailState::Pending
@@ -1937,6 +1962,7 @@ mod tests {
         };
         let how = How::Manual {
             old_unreachable: true,
+            count_exact: false,
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
@@ -1980,6 +2006,7 @@ mod tests {
         let f = fake(Vec::new(), 1, Duration::from_secs(1));
         let how = How::Manual {
             old_unreachable: false,
+            count_exact: false,
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
@@ -2028,6 +2055,7 @@ mod tests {
             let forced = matches!(coverage, Coverage::ForcedLoss(None));
             let how = How::Manual {
                 old_unreachable: false,
+                count_exact: false,
                 coverage,
                 in_doubt_xids: if forced {
                     vec!["x1".into()]
@@ -2337,12 +2365,21 @@ mod tail_tests {
         };
         let unreachable = How::Manual {
             old_unreachable: true,
+            count_exact: false,
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
         };
         let reachable = How::Manual {
             old_unreachable: false,
+            count_exact: false,
+            coverage: Coverage::Unspecified,
+            in_doubt_xids: Vec::new(),
+            in_doubt_count: 0,
+        };
+        let exact = How::Manual {
+            old_unreachable: false,
+            count_exact: true,
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
@@ -2350,10 +2387,14 @@ mod tail_tests {
         assert_eq!(tail_state(&failover, &e), proto::TailState::Pending);
         assert_eq!(tail_state(&unreachable, &e), proto::TailState::Pending);
         // The owner's durable seqno unknown: it may.
-        assert_eq!(tail_state(&reachable, &e), proto::TailState::Pending);
+        assert_eq!(tail_state(&exact, &e), proto::TailState::Pending);
         (e.applied_seqno, e.primary_seqno) = (10, 10);
-        assert_eq!(tail_state(&reachable, &e), proto::TailState::None);
+        assert_eq!(tail_state(&exact, &e), proto::TailState::None);
+        // #2339: the same count, only a lower bound (the owner closed, fenced by its lease,
+        // or a settle that didn't finish): the owner may hold more.
+        assert_eq!(tail_state(&reachable, &e), proto::TailState::Pending);
         e.primary_seqno = 11;
+        assert_eq!(tail_state(&exact, &e), proto::TailState::Pending);
         assert_eq!(tail_state(&reachable, &e), proto::TailState::Pending);
     }
 }
