@@ -1688,14 +1688,14 @@ fn promoted_copy_completes(raise: bool) {
 /// which makes it a share in doubt there. Decided either way, its rows follow.
 #[test]
 fn a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_commits_it() {
-    transfer_case(1, true, false);
+    transfer_case(1, true, Stop::None);
 }
 
 /// [`a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_commits_it`], the
 /// share aborted: its home never reached its commit point, and it's decided abort there.
 #[test]
 fn a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_aborts_it() {
-    transfer_case(1, false, false);
+    transfer_case(1, false, Stop::None);
 }
 
 /// The coordinator's k2/R3 case: a fourth node, d, joins; p2's replicas are a, c and d at
@@ -1703,13 +1703,13 @@ fn a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_aborts_
 /// promoted with it, and it commits.
 #[test]
 fn at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_commits_it() {
-    transfer_case(2, true, false);
+    transfer_case(2, true, Stop::None);
 }
 
 /// [`at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_commits_it`], aborted.
 #[test]
 fn at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_aborts_it() {
-    transfer_case(2, false, false);
+    transfer_case(2, false, Stop::None);
 }
 
 /// `k` 1: replicas a and c, and c never gets the share. `k` 2: a fourth node d joins, replicas
@@ -1720,11 +1720,31 @@ fn at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_aborts_it() {
 /// the share from a's answer again, and finishes it.
 #[test]
 fn a_promote_with_a_transfer_whose_starter_stopped_before_its_stamp_is_rerun() {
-    transfer_case(1, true, true);
+    transfer_case(1, true, Stop::BeforeStamp);
 }
 
-/// `starter_stops`: the first promote stops before its stamp (#2387, u2), and is run again.
-fn transfer_case(k: u32, commit: bool, starter_stops: bool) {
+/// #2387 (option (ii)): the starter's stamp stops between the copy's promote and its
+/// identity, the shares held and converted, so c's file is a primary at its bootstrap epoch.
+/// Its node reports it so, and the promote counts as started: the writer or the operator's
+/// rerun finishes it, the finishing stamp checking the recorded share in doubt in the file.
+/// The share is in doubt on c exactly once.
+#[test]
+fn a_promote_with_a_transfer_whose_stamp_stopped_after_the_copys_promote_is_finished() {
+    transfer_case(1, true, Stop::AfterPromote);
+}
+
+/// Where the first promote of [`transfer_case`] stops, before a run that finishes it.
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    None,
+    /// Before its stamp, after its first map recorded it pending (#2387, u2).
+    BeforeStamp,
+    /// Inside its stamp, between the copy's promote and its identity (#2387, option (ii)).
+    AfterPromote,
+}
+
+/// `stop`: where the first promote stops, if it does, before it's run again.
+fn transfer_case(k: u32, commit: bool, stop: Stop) {
     use crate::serve::cluster::spanning::seams::Step;
     use crate::serve::proto::{GetMapRequest, SetMapRequest};
     struct Restore(PathBuf);
@@ -1768,6 +1788,7 @@ fn transfer_case(k: u32, commit: bool, starter_stops: bool) {
     let holders = if k == 2 { vec![a, c] } else { vec![a] };
     let copies = if k == 2 { vec![a, c, d] } else { vec![a, c] };
     let _restore = Restore(m_dir.clone());
+    let stamp_dir = m_dir.clone();
     crate::serve::replica::DROP_PREPARES
         .lock()
         .unwrap()
@@ -1967,7 +1988,25 @@ fn transfer_case(k: u32, commit: bool, starter_stops: bool) {
         // writer's duties finish a pending promote too, so on a slow runner the writer can
         // set that map first, and the promote's own finds its version taken (#2387's Windows
         // CI). Either way the map then records the promote done, covered, to M.
-        if starter_stops {
+        if stop == Stop::AfterPromote {
+            super::super::stamp::STOP_AFTER_PROMOTE
+                .lock()
+                .unwrap()
+                .push(stamp_dir.clone());
+            let e = super::super::promote::promote(
+                &super::replicas::args_at(a),
+                "p2",
+                m_id,
+                true,
+                false,
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .err()
+            .expect("the stamp stopped");
+            assert!(e.message().contains("between the copy's promote"), "{e:?}");
+        }
+        if stop == Stop::BeforeStamp {
             let args = super::replicas::args_at(a);
             super::super::promote::STOP_BEFORE_STAMP
                 .lock()
@@ -2021,6 +2060,9 @@ fn transfer_case(k: u32, commit: bool, starter_stops: bool) {
         )
         .await;
         match promoted {
+            // A run after a stopped one keeps the first run's claim (its event says covered),
+            // or finds the writer finished it: the map's event is what's checked below.
+            Ok(_) if stop != Stop::None => {}
             Ok(r) => assert!(
                 r.document
                     .get("coverage")
@@ -2072,6 +2114,13 @@ fn transfer_case(k: u32, commit: bool, starter_stops: bool) {
             },
         )
         .await;
+        // Exactly once: never held twice, whichever run finished it.
+        let lp = owned_p2(m_port).await.expect("M's copy");
+        assert_eq!(
+            lp.in_doubt_shares.iter().filter(|s| s.xid == id).count(),
+            1,
+            "{lp:?}"
+        );
         // The users table's feed from here, through the promoted copy's node: the share's
         // decided commit is delivered once, with its xid, and an abort delivers nothing.
         let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{m_port}"))

@@ -400,8 +400,14 @@ impl Node {
         let dir = self.dir.clone();
         let restore = req.restore;
         let feed = self.server.get().is_some_and(|s| s.change_feed.is_some());
+        // A promote's stamp shows its partition opening while it runs, so `Status` doesn't
+        // open the file read-only meanwhile (#2387 u2's read of a pending promote's copy),
+        // which would hold its writer lock shared against this stamp's open (cli692's
+        // SHOULD 2). A read begun just before is brief, and the open retries past it.
+        let opening = req.promote.then(|| Stamping::mark(self, &p));
         let (installed, fork) =
             tokio::task::spawn_blocking(move || stamp_files(&dir, &req, feed)).await??;
+        drop(opening);
         // An operator's fence here was on the copy this node held before (a move away
         // fences it): a set installed now is another copy, at another epoch. It opens
         // fenced, and serves once the map gives it here. A stamp that installs nothing
@@ -731,7 +737,69 @@ pub(super) fn staged_any(dir: &Path, p: &str) -> bool {
     })
 }
 
-/// [`Node::stamp`]'s work on the files, on a blocking thread.
+/// Partition `id` shown opening while a promote's stamp runs on it, until dropped.
+struct Stamping<'a> {
+    node: &'a Node,
+    id: String,
+}
+
+impl<'a> Stamping<'a> {
+    fn mark(node: &'a Node, id: &str) -> Self {
+        node.fences.set_opening(id, true);
+        Self {
+            node,
+            id: id.to_owned(),
+        }
+    }
+}
+
+impl Drop for Stamping<'_> {
+    fn drop(&mut self) {
+        self.node.fences.set_opening(&self.id, false);
+    }
+}
+
+/// D335 PR 4b-2 (#2387, option (ii)): the xids of the prepared shares `partition`'s promote
+/// transferred into its copy, one hex line each, written and synced beside its intent once
+/// they're held there and before the copy's promote, and removed with the intent. A rerun of
+/// a stamp stopped between that promote and its identity checks them in doubt in the file
+/// ([`transfers_landed`]): its request no longer carries them (simp724's MUST on #2387).
+pub(crate) fn promote_transferred(dir: &Path, partition: &str) -> PathBuf {
+    dir.join(format!("{partition}.phdb.promoting.transferred"))
+}
+
+/// Writes and syncs [`promote_transferred`]'s list.
+fn write_transferred(dir: &Path, partition: &str, xids: &[&[u8]]) -> Result<(), ApiError> {
+    let mut text = String::new();
+    for x in xids {
+        text.push_str(&hex(x));
+        text.push('\n');
+    }
+    let path = promote_transferred(dir, partition);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    super::write_synced(dir, &name, text.as_bytes())
+        .map_err(|e| ApiError::internal(format!("write {}: {e}", path.display())))
+}
+
+/// [`promote_transferred`]'s list: empty when there's none; an error when it can't be read or
+/// a line isn't hex, which refuses the stamp (fail closed).
+fn read_transferred(dir: &Path, partition: &str) -> Result<Vec<Vec<u8>>, ApiError> {
+    let path = promote_transferred(dir, partition);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(ApiError::internal(format!("read {}: {e}", path.display()))),
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| unhex(l.trim()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ApiError::internal(format!("{} has a line that isn't hex", path.display())))
+}
+
 /// D335 PR 4b-2 (#2387, option (b)): a promote's stamp of a file that's already a primary
 /// takes its transferred shares only as already there: every one in doubt in it, as this
 /// same transfer's earlier run left them (a rerun after its stamp). Otherwise another run
@@ -740,17 +808,30 @@ pub(super) fn staged_any(dir: &Path, p: &str) -> bool {
 fn transfers_landed(
     db: &pigeonhole::Pigeonhole,
     req: &StampRequest,
+    record: Option<&Path>,
     p: &str,
 ) -> Result<(), ApiError> {
-    if req.transfer_prepares.is_empty() {
+    // What this request carries, and, for a promote stopped before its identity, what its
+    // earlier run recorded it transferred (option (ii)): a rerun then carries none. With the
+    // identity written they landed by construction (held, then promoted, then the identity),
+    // and the record may be a crash's leftover, its shares decided since: not read then.
+    let mut want: Vec<Vec<u8>> = match record {
+        Some(dir) => read_transferred(dir, p)?,
+        None => Vec::new(),
+    };
+    for h in &req.transfer_prepares {
+        if !want.iter().any(|x| x == h.xid.as_bytes()) {
+            want.push(h.xid.as_bytes().to_vec());
+        }
+    }
+    if want.is_empty() {
         return Ok(());
     }
     let in_doubt: Vec<Vec<u8>> = db.in_doubt().into_iter().map(|(x, _)| x).collect();
-    let missing: Vec<String> = req
-        .transfer_prepares
+    let missing: Vec<String> = want
         .iter()
-        .filter(|h| !in_doubt.iter().any(|x| x == h.xid.as_bytes()))
-        .map(|h| format!("{:?}", h.xid))
+        .filter(|w| !in_doubt.iter().any(|x| x == *w))
+        .map(|w| format!("{:?}", String::from_utf8_lossy(w)))
         .collect();
     if missing.is_empty() {
         return Ok(());
@@ -763,6 +844,7 @@ fn transfers_landed(
     )))
 }
 
+/// [`Node::stamp`]'s work on the files, on a blocking thread.
 /// The set it installed, and a promote's fork token (D336; empty when unknown or not a
 /// promote). `feed`: the node serves with a change feed, so a promote's open keeps it on
 /// (#2375): the conversion of the copy's inert prepares logs them in a session that feeds
@@ -866,7 +948,7 @@ fn stamp_files(
             if !req.promote {
                 return Ok(Vec::new());
             }
-            transfers_landed(&db, req, p)?;
+            transfers_landed(&db, req, None, p)?;
             return Ok(identity::fork_token(&db, req.to_epoch)
                 .unwrap_or_else(|e| {
                     eprintln!("phdb serve: partition {p}'s fork token: {e}: unknown");
@@ -948,6 +1030,9 @@ fn stamp_files(
                             "promote {p}: the transferred prepared shares: {e}"
                         ))
                     })?;
+                    // Option (ii): recorded once held, before the promote, for a rerun.
+                    let xids: Vec<&[u8]> = moved.iter().map(|(x, _, _)| x.as_slice()).collect();
+                    write_transferred(dir, p, &xids)?;
                 }
                 // D335 PR 4b: the inert prepares the promote converts, for the resolver's
                 // deferral while the old owner's tail is PENDING.
@@ -972,10 +1057,7 @@ fn stamp_files(
                         ));
                     }
                 }
-            } else {
-                transfers_landed(&db, req, p)?;
-            }
-            if !following && !intent_matches(dir, req) {
+            } else if !intent_matches(dir, req) {
                 return Err(ApiError::failed_precondition(format!(
                     "{} is already a primary, at epoch {}: an earlier promote stopped after \
                      promoting it, and the map has moved on (this promote is from epoch {}). \
@@ -986,6 +1068,10 @@ fn stamp_files(
                     id.epoch,
                     req.from_epoch
                 )));
+            } else {
+                // Its own promote, stopped before its identity: the intent check first, so an
+                // old owner's file says the map moved on (simp724's nit on #2387).
+                transfers_landed(&db, req, Some(dir), p)?;
             }
         }
         let id = identity::Identity {
@@ -1023,7 +1109,12 @@ fn stamp_files(
     // The identity is at the new epoch and closed: a promote's intent has done its work.
     // Its fork token is in the file now (D336), so its side file goes too, after the intent.
     if req.promote {
-        for path in [promote_intent(dir, p), promote_fork(dir, p)] {
+        // The record first: present only while the intent is, for a rerun before the identity.
+        for path in [
+            promote_transferred(dir, p),
+            promote_intent(dir, p),
+            promote_fork(dir, p),
+        ] {
             match std::fs::remove_file(&path) {
                 Ok(()) => upload::sync_dir(dir),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1427,6 +1518,32 @@ mod tests {
         let e = stamp_files(&d, &with_x(), false).unwrap_err();
         assert!(e.message.contains("promoted without"), "{e:?}");
         assert_eq!(epoch(&d), ("c1".into(), 1), "the identity isn't written");
+    }
+
+    /// #2387 (option (ii)): a promote's stamp that stopped between the copy's promote and its
+    /// identity left its record of the shares it transferred. A rerun, which carries none,
+    /// finishes only if each recorded one is in doubt in the file; a record naming one that
+    /// isn't refuses it. Once finished, the record goes with the intent.
+    #[test]
+    fn a_rerun_after_the_copys_promote_checks_the_recorded_transfers() {
+        // Recorded and in doubt: x was held here and converted by the promote.
+        let d = dir();
+        fed_copy_holding_x(&d, false);
+        STOP_AFTER_PROMOTE.lock().unwrap().push(d.clone());
+        stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        write_transferred(&d, "p1", &[b"x"]).unwrap();
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        assert_eq!(epoch(&d), ("c1".into(), 3));
+        assert!(!promote_transferred(&d, "p1").exists());
+        // Recorded and not in doubt: refused, the identity not written.
+        let d = dir();
+        replica_copy(&d);
+        STOP_AFTER_PROMOTE.lock().unwrap().push(d.clone());
+        stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        write_transferred(&d, "p1", &[b"x"]).unwrap();
+        let e = stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        assert!(e.message.contains("promoted without"), "{e:?}");
+        assert_eq!(epoch(&d), ("c1".into(), 1));
     }
 
     /// #2387: the starter's own rerun after its stamp (a lost reply, or its map raced) finds

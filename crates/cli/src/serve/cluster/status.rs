@@ -269,7 +269,10 @@ impl Node {
                         let cap = self.server.get().map_or(16 << 20, |s| s.in_doubt_wal_bytes);
                         fill_holdings(lp, &h, req.held_prepare_shares, cap);
                     }
-                    Ok(None) => {}
+                    // No longer a replica: the pending promote's own stamp promoted it and
+                    // stopped before its identity (#2156's window; simp724's MUST on #2387).
+                    // A primary now, so a rerun keeps that run's claim and finishes it.
+                    Ok(None) => lp.set_role(proto::PartitionRole::Owner),
                     Err(e) => {
                         lp.ok = false;
                         lp.error = format!("its held prepares couldn't be read: {e}");

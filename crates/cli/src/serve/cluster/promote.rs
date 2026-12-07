@@ -456,9 +456,13 @@ async fn covered(
     // A copy that isn't a following replica, closed or stamped by an earlier run of this
     // promote, was checked then, and that run's pending event keeps what it claimed. Without
     // one, it's checked as any copy (feed1248's S2 on #2305): the rule below finds it isn't a
-    // replica at M. One whose event transfers shares and whose copy isn't stamped yet is
+    // replica at M. One whose event transfers shares and whose copy is still a replica is
     // checked again (#2387, u2): this run's stamp must carry them, so the candidate rule
-    // counts the closed copy as the replica it was and finds them again.
+    // counts the closed copy as the replica it was and finds them again. Once its file is a
+    // primary (its node reports it so: stamped, or promoted by a stamp that stopped before
+    // its identity), the earlier run's stamp carried them: only that run's stamp promotes a
+    // copy with shares to transfer, since a resumer leaves such a promote pending, and it
+    // holds them durably before it promotes (simp724's MUST on #2387).
     if !copy
         .as_ref()
         .is_some_and(|lp| lp.role() == proto::PartitionRole::Replica)
@@ -467,7 +471,10 @@ async fn covered(
                 && e.partition == p.id
                 && e.state() == proto::FailoverState::Pending
                 && e.to == to
-                && (e.transfers == 0 || copy.as_ref().is_some_and(|lp| lp.epoch == e.to_epoch))
+                && (e.transfers == 0
+                    || copy.as_ref().is_some_and(|lp| {
+                        lp.epoch == e.to_epoch || lp.role() == proto::PartitionRole::Owner
+                    }))
         })
     {
         return ok(Coverage::Unspecified);

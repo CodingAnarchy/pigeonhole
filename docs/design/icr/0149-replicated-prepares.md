@@ -184,6 +184,12 @@ No position of a prepare is compared with another stream's acknowledgements.
 
 **A promote with transfers left pending.** This is cli692's MUST on #2387, and the coordinator ruled option (b) with recovery path u2.
 - **The count.** The starter records `FailoverEvent.transfers = 22`, the share count, in its PENDING event.
+- **Mixed versions (cli692's Q3).** A transfer, and with it field 22, happens only once the cluster has adopted `replicated_prepares`. Adoption needs every node on a 1.4.0 build with 4b-2, so no writer that ignores field 22 can resume such a promote.
+- **A stamp that stopped after the copy's promote (simp724's and cli692's MUST; option (ii)).** The stamp records the transferred xids beside its intent (`<P>.phdb.promoting.transferred`) once they're held, before the promote, and removes the record with the intent.
+  - M's node reports a pending promote's file that is no longer a replica as a primary (role OWNER).
+  - The writer and a rerun count it as "promote started", like a stamped copy, and finish it with no transfers.
+  - The finishing stamp checks every recorded xid in doubt in the file.
+  - Holdings are never rebuilt from the promoted file: its resolved rows and floor went with the replica state, so I3 would re-transfer a share M already resolved.
 - **The resumer.** The writer resumes a pending promote only in these cases:
   - its copy is stamped;
   - or the event transfers nothing and the copy is closed.

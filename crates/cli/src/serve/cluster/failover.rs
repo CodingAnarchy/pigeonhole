@@ -577,13 +577,6 @@ pub(crate) struct Short {
     pub(crate) uncoverable: bool,
 }
 
-/// Design §8's candidate rule (the writer's failover and `promote --old-unreachable`): at
-/// least `R − k + 1` of P's replicas answer with a copy in P's history (simp724's M2: a copy
-/// left from an older history could answer high), following or behind, or `Err` with why
-/// not. Of them, only those at M, the highest applied position, can take P, if they pass
-/// D330's other checks. Below M a failover would lose acknowledged writes. A copy in any
-/// other state doesn't count: one bootstrapping again answers below what it acknowledged,
-/// and counted, it could leave M under a write only it held (simp724's B1 on #2305).
 /// The target of P's latest PENDING promote (at an epoch above P's), if any (#2387, u2).
 pub(crate) fn pending_target<'m>(map: &'m ClusterMap, p: &proto::Partition) -> Option<&'m String> {
     map.failovers
@@ -598,6 +591,13 @@ pub(crate) fn pending_target<'m>(map: &'m ClusterMap, p: &proto::Partition) -> O
         .map(|e| &e.to)
 }
 
+/// Design §8's candidate rule (the writer's failover and `promote --old-unreachable`): at
+/// least `R − k + 1` of P's replicas answer with a copy in P's history (simp724's M2: a copy
+/// left from an older history could answer high), following or behind, or `Err` with why
+/// not. Of them, only those at M, the highest applied position, can take P, if they pass
+/// D330's other checks. Below M a failover would lose acknowledged writes. A copy in any
+/// other state doesn't count: one bootstrapping again answers below what it acknowledged,
+/// and counted, it could leave M under a write only it held (simp724's B1 on #2305).
 pub(crate) fn candidates(
     map: &ClusterMap,
     p: &proto::Partition,
@@ -923,7 +923,12 @@ pub(crate) fn qualify(
         // #2387 (option (b)): a promote that transfers prepared shares is finished from here
         // only once its copy is stamped. The shares travel in its starter's stamp, which
         // this can't redo, and stamping the copy without them would drop them.
-        let stamped = closed.is_some_and(|lp| lp.epoch == e.to_epoch);
+        // Stamped, or a primary already: its own stamp promoted it and stopped before its
+        // identity (simp724's and cli692's MUST on #2387). Only that stamp promotes a copy
+        // with shares to transfer, having held them first; the finishing stamp checks them
+        // in doubt against its record (option (ii)), and holdings aren't rebuilt from it.
+        let stamped =
+            closed.is_some_and(|lp| lp.epoch == e.to_epoch || lp.role() == PartitionRole::Owner);
         if stamped || (closed.is_some() && e.transfers == 0) {
             return Ok(Choice {
                 to: e.to.clone(),
@@ -2447,6 +2452,12 @@ mod tests {
         assert!(e.contains("transfers 2 prepared share(s)"), "{e}");
         assert!(e.contains("phdb cluster promote p1 --to b"), "{e}");
         assert_eq!(pick(&pending(2), Some(closed(4))).unwrap().to, "b");
+        // A primary already at its bootstrap epoch: its own stamp promoted it and stopped
+        // before its identity, having held the shares first (simp724's and cli692's MUST):
+        // finished from here, the finishing stamp checking them against its record.
+        let mut promoted = closed(3);
+        promoted.partitions[0].set_role(PartitionRole::Owner);
+        assert_eq!(pick(&pending(2), Some(promoted)).unwrap().to, "b");
         // #2391: under replica_acks the target down blocks P too, whatever it transfers.
         for transfers in [0, 2] {
             let e = pick(&pending(transfers), None).unwrap_err();
