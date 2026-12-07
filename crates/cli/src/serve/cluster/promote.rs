@@ -191,7 +191,14 @@ async fn map_of(args: &NodeArgs) -> Result<proto::ClusterMap, Failure> {
         .into_inner())
 }
 
-/// `phdb cluster promote`.
+/// How many times `phdb cluster promote` runs its checks and steps when its first map loses
+/// a race with another change of the map (#2399).
+const PROMOTE_PASSES: usize = 2;
+
+/// `phdb cluster promote`. A pass whose first map lost a race with another change of the
+/// map ([`Failure::map_changed`], #2399: the writer's own duties set maps at any time) is
+/// run once more from the new map, every check and survey again, so nothing it decided from
+/// the old map (the coverage claim, the transfers, the target) is reused.
 pub(crate) async fn promote(
     args: &NodeArgs,
     partition: &str,
@@ -200,7 +207,74 @@ pub(crate) async fn promote(
     allow_loss: bool,
     timeout: Option<Duration>,
 ) -> Result<Report, Failure> {
+    let mut first = None;
+    let mut pass = 1;
+    loop {
+        match promote_pass(
+            args,
+            partition,
+            to,
+            old_unreachable,
+            allow_loss,
+            timeout,
+            &mut first,
+        )
+        .await
+        {
+            Err(f) if f.code() == "MapChanged" && pass < PROMOTE_PASSES => {
+                eprintln!(
+                    "phdb cluster promote: {}; running it again from the new map",
+                    f.message()
+                );
+                pass += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The promotes of `partition` pending in `m`, to other nodes than `to`: `(to, to_epoch)`.
+fn others_pending(m: &proto::ClusterMap, partition: &str, to: &str) -> Vec<(String, u64)> {
+    use proto::{FailoverKind as K, FailoverState as St};
+    let mut v: Vec<(String, u64)> = m
+        .failovers
+        .iter()
+        .filter(|e| {
+            e.kind() == K::Partition
+                && e.partition == partition
+                && e.state() == St::Pending
+                && e.to != to
+        })
+        .map(|e| (e.to.clone(), e.to_epoch))
+        .collect();
+    v.sort();
+    v
+}
+
+/// One pass of [`promote`]. `first` holds the first pass's other pending promotes of the
+/// partition: a later pass that finds another one begun since stops, rather than let its
+/// first map abandon it (feed1248's point 4 on #2399).
+async fn promote_pass(
+    args: &NodeArgs,
+    partition: &str,
+    to: &str,
+    old_unreachable: bool,
+    allow_loss: bool,
+    timeout: Option<Duration>,
+    first: &mut Option<Vec<(String, u64)>>,
+) -> Result<Report, Failure> {
     let m = map_of(args).await?;
+    let others = others_pending(&m, partition, to);
+    match first {
+        None => *first = Some(others),
+        Some(before) => {
+            if let Some((node, epoch)) = others.iter().find(|o| !before.contains(o)) {
+                return Err(Failure::usage(&format!(
+                    "a promote of {partition} to node {node:?} (epoch {epoch}) began while this                      one's first map was refused: this promote stops rather than take it over.                      Check phdb cluster status, then run it again if it's still wanted"
+                )));
+            }
+        }
+    }
     let Some(p) = m.partitions.iter().find(|p| p.id == partition).cloned() else {
         return Err(Failure::usage(&format!(
             "the map (version {}) has no partition {partition:?}",
@@ -1249,7 +1323,23 @@ pub(crate) async fn run(
             e.set_coverage(how.coverage().into());
             push_event(&mut m1, e);
         }
-        let set = ops.set_map(m1).await?;
+        // #2399: a map set since `m` (the writer's own duties set maps at any time: a D335
+        // second step, an adoption) refuses this one as built on an older map. This map
+        // wasn't set, and what the run decided from `m` (its target, the copy's leaving, the
+        // caller's coverage and transfers) may no longer hold, so it's reported as such, for
+        // the caller to start again from the new map rather than reuse any of it.
+        let set = ops.set_map(m1).await.map_err(|f| {
+            if f.code() == "Conflict" {
+                Failure::map_changed(&format!(
+                    "the cluster map changed during the promote's first step ({}): this \
+                     run's first map for the promote of {partition} to node {to:?} wasn't \
+                     set. Run it again",
+                    f.message()
+                ))
+            } else {
+                f
+            }
+        })?;
         let majority = m.nodes.len() / 2 + 1;
         if guard && set.held < majority {
             return Err(Failure::usage(&format!(
@@ -1789,6 +1879,11 @@ mod tests {
         /// #2390: the writer finished the promote before step 3 read the map: the first
         /// read after the stamp finds its finishing map.
         finished_before_read: Cell<bool>,
+        /// #2399: the writer set a map of its own (its change to the map as it stands, one
+        /// version on) just before step 1's set, which the writer then refuses as built on
+        /// an older map (`Conflict`); with `refused`, refused another way instead.
+        landed_before_first: Cell<Option<Theirs>>,
+        refused: Cell<bool>,
     }
 
     impl Promoter for Fake {
@@ -1825,6 +1920,20 @@ mod tests {
 
         async fn set_map(&self, m: ClusterMap) -> Result<Set, Failure> {
             let version = m.map_version;
+            if let Some(theirs) = self.landed_before_first.take() {
+                if self.refused.get() {
+                    return Err(Failure::usage("http://a: the test's other refusal"));
+                }
+                let mut now = self.map.borrow_mut();
+                now.map_version += 1;
+                theirs(&mut now);
+                return Err(Failure::conflict(&format!(
+                    "http://a: the cluster map is at version {}, and this map's version \
+                     {version} doesn't follow it: it was built on an older map. Re-read it and \
+                     set it again",
+                    now.map_version
+                )));
+            }
             if m.failovers.iter().any(|e| e.state() == S::Done)
                 && let Some(theirs) = self.first.take()
             {
@@ -1941,7 +2050,92 @@ mod tests {
             stop_after_stamp: Cell::new(false),
             first: Cell::new(None),
             finished_before_read: Cell::new(false),
+            landed_before_first: Cell::new(None),
+            refused: Cell::new(false),
         }
+    }
+
+    /// #2399: the writer's own map (a D335 second step: P's leaving replica settled) landed
+    /// between the promote's read and its first map. That map isn't set: the run reports
+    /// `MapChanged`, with nothing of its own in the map, and a run from the new map, as the
+    /// CLI's next pass makes, finishes the promote on top of the writer's change.
+    #[test]
+    fn a_first_map_that_lost_to_the_writers_own_change_reports_map_changed_and_a_rerun_finishes() {
+        let f = fake(
+            vec![quiet(10_000), quiet(10_000), quiet(10_000), quiet(10_000)],
+            2,
+            Duration::from_millis(10),
+        );
+        let mut leaving = three();
+        leaving.partitions[0].replicas_leaving = vec!["d".into()];
+        *f.map.borrow_mut() = leaving.clone();
+        f.landed_before_first
+            .set(Some(|m| m.partitions[0].replicas_leaving.clear()));
+        let err = block_on(run(&f, &leaving, "p3", "b", &failover())).unwrap_err();
+        assert_eq!(err.code(), "MapChanged", "{}", err.message());
+        assert!(err.message().contains("Run it again"), "{}", err.message());
+        // Only the writer's change is in: no pending promote, b still a replica, unstamped.
+        {
+            let m = f.map.borrow();
+            assert_eq!(m.map_version, 11);
+            assert!(m.partitions[0].replicas_leaving.is_empty());
+            assert!(m.failovers.is_empty());
+            assert_eq!(m.partitions[0].replicas, ["b"]);
+        }
+        assert!(!f.stamped.get());
+        // The next pass, from the new map.
+        let m = f.map.borrow().clone();
+        let done = block_on(run(&f, &m, "p3", "b", &failover())).unwrap();
+        let m = f.map.borrow();
+        assert_eq!((done.epoch, m.partitions[0].node.as_str()), (4, "b"));
+        assert_eq!(m.failovers[0].state(), S::Done);
+        assert!(
+            m.partitions[0].replicas_leaving.is_empty(),
+            "the writer's change kept"
+        );
+    }
+
+    /// #2399: only a `Conflict` is a lost race. Step 1's set refused any other way fails the
+    /// run with that refusal, as before.
+    #[test]
+    fn a_first_map_refused_otherwise_fails_with_its_refusal() {
+        let f = fake(
+            vec![quiet(10_000), quiet(10_000)],
+            2,
+            Duration::from_millis(10),
+        );
+        f.landed_before_first.set(Some(|_| {}));
+        f.refused.set(true);
+        let err = block_on(run(&f, &three(), "p3", "b", &failover())).unwrap_err();
+        assert_eq!(err.code(), "Usage");
+        assert_eq!(err.message(), "http://a: the test's other refusal");
+    }
+
+    /// #2399 (feed1248's point 4): the promotes of P pending to other nodes, which the CLI's
+    /// next pass compares with its first pass's, so it never takes over one begun since.
+    #[test]
+    fn others_pending_lists_ps_pending_promotes_to_other_nodes() {
+        use proto::FailoverKind as K;
+        let event = |partition: &str, to: &str, epoch: u64, state: S| {
+            let mut e = proto::FailoverEvent {
+                partition: partition.into(),
+                to: to.into(),
+                to_epoch: epoch,
+                ..Default::default()
+            };
+            e.set_kind(K::Partition);
+            e.set_state(state);
+            e
+        };
+        let mut m = three();
+        m.failovers = vec![
+            event("p3", "c", 5, S::Pending),
+            event("p3", "b", 6, S::Pending),
+            event("p3", "a", 4, S::Abandoned),
+            event("p1", "a", 7, S::Pending),
+        ];
+        assert_eq!(others_pending(&m, "p3", "b"), [("c".to_owned(), 5)]);
+        assert!(others_pending(&three(), "p3", "b").is_empty());
     }
 
     /// D336 (cli692's Q1 on #2239): a promote stopped after its stamp, before its map, is run
