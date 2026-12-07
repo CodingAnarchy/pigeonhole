@@ -268,6 +268,9 @@ impl Node {
                     Ok(Some(h)) => {
                         let cap = self.server.get().map_or(16 << 20, |s| s.in_doubt_wal_bytes);
                         fill_holdings(lp, &h, req.held_prepare_shares, cap);
+                        // A closed copy has no follower to say it: its file's, for the promote's
+                        // report. (An open copy's stays its follower's, as before #2387.)
+                        lp.replica_applied_seqno = h.applied;
                     }
                     // No longer a replica: the pending promote's own stamp promoted it and
                     // stopped before its identity (#2156's window; simp724's MUST on #2387).
@@ -670,7 +673,6 @@ fn fill_holdings(
     let text = |x: &[u8]| String::from_utf8_lossy(x).into_owned();
     lp.replica_applied_position =
         (h.applied > 0).then(|| crate::serve::acks::Pos::commit(h.applied).into());
-    lp.replica_applied_seqno = h.applied;
     lp.held_prepares = h
         .held
         .iter()
