@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use pigeonhole_engine::{CatalogEvent, Engine, FamilyId, TableId, WriteBatch};
 use pigeonhole_format::Kind;
@@ -66,6 +67,8 @@ pub(crate) enum Body {
 pub struct PreparedShare {
     pub(crate) xid: std::sync::Arc<[u8]>,
     pub(crate) shares: Vec<Vec<u8>>,
+    /// The seqno its prepare reserved for its commit (D335 PR 4b, #2375).
+    pub(crate) seqno: u64,
 }
 
 impl PreparedShare {
@@ -73,6 +76,29 @@ impl PreparedShare {
     pub fn xid(&self) -> &[u8] {
         &self.xid
     }
+
+    /// The seqno its prepare reserved for its commit (D335 PR 4b, #2375): its decided commit
+    /// lands there, and its abort at a later seqno of its own. The feed passes over it while
+    /// the share is in doubt.
+    pub fn seqno(&self) -> u64 {
+        self.seqno
+    }
+}
+
+/// What a replica holds ([`Pigeonhole::replica_holdings`], D335 PR 4b), from one snapshot.
+/// Not part of the stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaHoldings {
+    /// The primary's commit seqno it applied through.
+    pub applied: u64,
+    /// Its inert prepares: each xid, with the seqno its prepare reserved for its commit.
+    pub held: Vec<(Vec<u8>, u64)>,
+    /// The shares whose decided commit or abort it applied: each xid, with its applied
+    /// position after that apply (at or past the share's reserved seqno).
+    pub resolved: Vec<(Vec<u8>, u64)>,
+    /// `resolved` is complete from this applied position up: one past the highest swept.
+    pub complete_above: u64,
 }
 
 /// An external share's abort on a primary, at the abort's own seqno (ICR 0149). Not part of
@@ -312,6 +338,7 @@ impl ReplicatedEvent {
             }
             Body::Prepared(p) => {
                 out.push(3);
+                out.extend_from_slice(&p.seqno.to_le_bytes());
                 put_bytes(&mut out, &p.xid);
                 out.extend_from_slice(&(p.shares.len() as u32).to_le_bytes());
                 for share in &p.shares {
@@ -500,6 +527,7 @@ fn decode_share(event: &[u8], tag: u8, r: &mut Reader<'_>) -> Result<Body> {
         Ok(std::sync::Arc::from(x))
     };
     Ok(if tag == 3 {
+        let seqno = r.u64()?;
         let id = xid(r.bytes()?)?;
         let n = r.u32()?;
         if n == 0 {
@@ -509,7 +537,11 @@ fn decode_share(event: &[u8], tag: u8, r: &mut Reader<'_>) -> Result<Body> {
         for _ in 0..n {
             shares.push(r.bytes()?.to_vec());
         }
-        Body::Prepared(Box::new(PreparedShare { xid: id, shares }))
+        Body::Prepared(Box::new(PreparedShare {
+            xid: id,
+            shares,
+            seqno,
+        }))
     } else {
         let seqno = r.u64()?;
         Body::Aborted(Box::new(AbortedShare {
@@ -637,8 +669,72 @@ impl State {
 }
 
 /// Commits one part of a replicated run with the state after its last event, which it
-/// returns.
+/// returns. D335 PR 4b (#2375): `resolved` names the shares whose abort this part applies,
+/// each at its applied position; a decided share's part adds its own. Their resolved rows,
+/// and the sweep of the oldest past the retention or the cap, ride the part's commit.
 fn commit_part(
+    engine: &Arc<Engine>,
+    mut batch: WriteBatch,
+    end: &ReplicatedEvent,
+    max_ts: u64,
+    cache: &StateCache,
+    resolved: &mut Vec<(Vec<u8>, u64)>,
+) -> Result<State> {
+    if let Some(x) = end.xid() {
+        resolved.push((x.to_vec(), end.after.seqno));
+    }
+    if resolved.is_empty() {
+        return commit_part_rows(engine, batch, end, max_ts);
+    }
+    let mut r = cache.resolved();
+    let (retention, cap) = (r.retention, r.cap_bytes);
+    let now = now_micros();
+    let index = r.index(engine)?;
+    let added: u64 = resolved.iter().map(|(x, _)| resolved_bytes(x)).sum();
+    let mut bytes = index.bytes + added;
+    let mut floor = index.floor;
+    let mut swept = Vec::new();
+    let old = u64::try_from(retention.as_micros()).unwrap_or(u64::MAX);
+    for ((at, xid), (micros, b)) in &index.rows {
+        if bytes <= cap && now.saturating_sub(*micros) <= old {
+            break;
+        }
+        swept.push((*at, xid.clone()));
+        bytes -= b;
+        floor = floor.max(at + 1);
+    }
+    for (x, at) in resolved.iter() {
+        engine.push_replicated_resolved(&mut batch, x, *at, Some(now))?;
+    }
+    for (at, x) in &swept {
+        engine.push_replicated_resolved(&mut batch, x, *at, None)?;
+    }
+    if floor != index.floor {
+        engine.push_replicated_resolved_floor(&mut batch, floor)?;
+    }
+    match commit_part_rows(engine, batch, end, max_ts) {
+        Ok(state) => {
+            for key in swept {
+                index.rows.remove(&key);
+            }
+            for (x, at) in resolved.drain(..) {
+                let b = resolved_bytes(&x);
+                index.rows.insert((at, x), (now, b));
+            }
+            index.bytes = bytes;
+            index.floor = floor;
+            Ok(state)
+        }
+        Err(e) => {
+            r.index = None;
+            resolved.clear();
+            Err(e)
+        }
+    }
+}
+
+/// [`commit_part`]'s commit, its rows in `batch`.
+fn commit_part_rows(
     engine: &Engine,
     batch: WriteBatch,
     end: &ReplicatedEvent,
@@ -681,7 +777,7 @@ fn share_xid(event: &ReplicatedEvent) -> Option<&[u8]> {
 #[inline(never)]
 fn share_value(event: &ReplicatedEvent) -> Option<Vec<u8>> {
     match &event.body {
-        Body::Prepared(p) => Some(pigeonhole_engine::encode_prepared_shares(&p.shares)),
+        Body::Prepared(p) => Some(pigeonhole_engine::encode_prepared_row(p.seqno, &p.shares)),
         Body::Aborted(_) => None,
         _ => unreachable!("only a share's events"),
     }
@@ -712,13 +808,92 @@ fn state_of(engine: &Engine) -> Result<Option<State>> {
 ///
 /// [`Db`]: crate::db::Db
 #[derive(Debug, Default)]
-pub(crate) struct StateCache(Mutex<Option<Known>>);
+pub(crate) struct StateCache {
+    state: Mutex<Option<Known>>,
+    /// D335 PR 4b (#2375): the replica's resolved rows as its applies wrote them, and how
+    /// long and how many it keeps. Taken only inside an apply, under `state`'s lock.
+    resolved: Mutex<Resolved>,
+}
 
 impl StateCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Known>> {
         // A panic inside an apply leaves the slot empty (it was taken): nothing to undo.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn resolved(&self) -> std::sync::MutexGuard<'_, Resolved> {
+        self.resolved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// D335 PR 4b (#2375): how long a replica keeps the record that it applied a share's decided
+/// commit or abort, unless a cap drops it sooner ([`Pigeonhole::keep_resolved_prepares`]).
+const RESOLVED_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// D335 PR 4b: the most bytes of resolved rows a replica keeps (oldest swept first).
+const RESOLVED_CAP_BYTES: u64 = 1 << 20;
+
+/// The bytes a resolved row counts for: its xid and its key and value's fixed parts.
+fn resolved_bytes(xid: &[u8]) -> u64 {
+    xid.len() as u64 + 48
+}
+
+/// D335 PR 4b (#2375): a replica's resolved rows as known, and its sweep's bounds.
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    /// The rows, by `(applied_at, xid)` to `(micros, bytes)`, with their total bytes and
+    /// the completeness floor, as stored through one engine: read once per engine, then kept
+    /// by each apply's commit. Emptied when an apply fails, so the next one reads them again.
+    index: Option<(Weak<Engine>, ResolvedIndex)>,
+    retention: Duration,
+    cap_bytes: u64,
+}
+
+impl Default for Resolved {
+    fn default() -> Self {
+        Self {
+            index: None,
+            retention: RESOLVED_RETENTION,
+            cap_bytes: RESOLVED_CAP_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ResolvedIndex {
+    rows: std::collections::BTreeMap<(u64, Vec<u8>), (u64, u64)>,
+    bytes: u64,
+    floor: u64,
+}
+
+impl Resolved {
+    /// The index for `engine`, read from its rows unless this handle stored it.
+    fn index(&mut self, engine: &Arc<Engine>) -> Result<&mut ResolvedIndex> {
+        let mine = self
+            .index
+            .as_ref()
+            .is_some_and(|(e, _)| std::ptr::eq(e.as_ptr(), Arc::as_ptr(engine)));
+        if !mine {
+            let mut index = ResolvedIndex::default();
+            if let Some(h) = engine.replica_holdings()? {
+                for r in h.resolved {
+                    let b = resolved_bytes(&r.xid);
+                    index.bytes += b;
+                    index.rows.insert((r.applied_at, r.xid), (r.micros, b));
+                }
+                index.floor = h.complete_above;
+            }
+            self.index = Some((Arc::downgrade(engine), index));
+        }
+        Ok(&mut self.index.as_mut().expect("just set").1)
+    }
+}
+
+/// Microseconds since the epoch, for a resolved row's age.
+fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 /// What [`StateCache`] holds: the state, and the engine it was stored through.
@@ -809,7 +984,11 @@ impl Pigeonhole {
         // The first apply reads the state stored here (#2264).
         let mut slot = self.db.replica_state.lock();
         *slot = None;
-        self.engine().begin_replication(&state.encode(), true)?;
+        // D335 PR 4b (#2375): outcomes at or below `seqno` came in the copy, with no
+        // resolved row, so its resolved list is complete only above it.
+        self.db.replica_state.resolved().index = None;
+        self.engine()
+            .begin_replication_with(&state.encode(), true, seqno + 1)?;
         Ok(())
     }
 
@@ -928,6 +1107,42 @@ impl Pigeonhole {
         Ok(self.replication_state()?.map(|s| s.after.seqno))
     }
 
+    /// What a replica holds, from one snapshot (D335 PR 4b, simp724's and cli692's findings
+    /// on #2375): the primary's commit seqno it applied through, the prepares it holds inert
+    /// (D338, ICR 0149) with the seqno each reserved, the shares whose decided commit or
+    /// abort it applied with where, and from where that list is complete. An apply writes
+    /// them all in one commit, so they always agree: what a cluster replica copy reports to a
+    /// covered failover. `None` on a database that isn't a replica. Not part of the stable
+    /// API.
+    #[doc(hidden)]
+    pub fn replica_holdings(&self) -> Result<Option<ReplicaHoldings>> {
+        let Some(h) = self.engine().replica_holdings()? else {
+            return Ok(None);
+        };
+        let state = State::decode(&h.state)?;
+        Ok(Some(ReplicaHoldings {
+            applied: state.after.seqno,
+            held: h.held.into_iter().map(|r| (r.xid, r.id)).collect(),
+            resolved: h
+                .resolved
+                .into_iter()
+                .map(|r| (r.xid, r.applied_at))
+                .collect(),
+            complete_above: h.complete_above,
+        }))
+    }
+
+    /// How long a replica keeps the record that it applied a share's decided commit or abort
+    /// (D335 PR 4b, #2375; a day by default), and the most bytes of them (1 MiB by default):
+    /// past either, its next apply that records one sweeps the oldest, raising
+    /// [`ReplicaHoldings::complete_above`]. Not part of the stable API.
+    #[doc(hidden)]
+    pub fn keep_resolved_prepares(&self, retention: Duration, cap_bytes: u64) {
+        let mut r = self.db.replica_state.resolved();
+        r.retention = retention;
+        r.cap_bytes = cap_bytes;
+    }
+
     fn replication_state(&self) -> Result<Option<State>> {
         state_of(&self.engine())
     }
@@ -938,7 +1153,10 @@ impl Pigeonhole {
     /// (`None`: read the cell), and returns the state it stored, which the cache then holds.
     /// On an error the cache holds nothing, so the next apply reads the cell: the truth
     /// whether or not the failed commit landed.
-    fn applying(&self, apply: impl FnOnce(&Engine, Option<State>) -> Result<State>) -> Result<()> {
+    fn applying(
+        &self,
+        apply: impl FnOnce(&Arc<Engine>, Option<State>) -> Result<State>,
+    ) -> Result<()> {
         let mut slot = self.db.replica_state.lock();
         let engine = self.db.engine_arc();
         let known = slot.take().and_then(|k| k.on(&engine));
@@ -987,7 +1205,9 @@ impl Pigeonhole {
                     after: before,
                     token: None,
                 };
-                engine.begin_replication(&start.encode(), false)?;
+                // From nothing: no outcome came before `before`, but nothing says what a
+                // copy elsewhere holds from then, so the list is complete above it only.
+                engine.begin_replication_with(&start.encode(), false, before.seqno + 1)?;
                 Ok(())
             }
         }
@@ -1027,16 +1247,23 @@ impl Pigeonhole {
                 "the token to store must be the run's last event's".to_owned(),
             ));
         }
+        let cache = &self.db.replica_state;
         self.applying(|engine, known| {
             Self::chain(engine, known, first.before, primary_of(&first.token))?;
-            Self::apply_run(engine, run)
+            Self::apply_run(engine, run, cache)
         })
     }
 
     /// [`apply_replicated`](Self::apply_replicated)'s commits, once the run chains: the
     /// state its last part stored.
-    fn apply_run(engine: &Engine, run: &[ReplicatedEvent]) -> Result<State> {
+    fn apply_run(
+        engine: &Arc<Engine>,
+        run: &[ReplicatedEvent],
+        cache: &StateCache,
+    ) -> Result<State> {
         let mut batch = WriteBatch::new();
+        // D335 PR 4b: the aborts this part applies, each at its applied position.
+        let mut resolved: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut cells: HashSet<Cell<'_>> = HashSet::new();
         // The shares whose inert row this part writes or deletes (ICR 0149).
         let mut share_rows: HashSet<&[u8]> = HashSet::new();
@@ -1062,13 +1289,23 @@ impl Pigeonhole {
                             || end.xid().is_some()
                             || share_rows.contains(xid))
                     {
-                        commit_part(engine, std::mem::take(&mut batch), end, max_ts)?;
+                        commit_part(
+                            engine,
+                            std::mem::take(&mut batch),
+                            end,
+                            max_ts,
+                            cache,
+                            &mut resolved,
+                        )?;
                         cells.clear();
                         share_rows.clear();
                         max_ts = 0;
                         part_bytes = 0;
                     }
                     engine.push_replicated_share(&mut batch, xid, value.as_deref())?;
+                    if value.is_none() {
+                        resolved.push((xid.to_vec(), event.after.seqno));
+                    }
                     part_bytes += bytes;
                     share_rows.insert(xid);
                     part_end = Some(event);
@@ -1095,7 +1332,14 @@ impl Pigeonhole {
                         cells.contains(&(c.table, c.family, &c.row[..], &c.qualifier[..], c.ts))
                     }))
             {
-                commit_part(engine, std::mem::take(&mut batch), end, max_ts)?;
+                commit_part(
+                    engine,
+                    std::mem::take(&mut batch),
+                    end,
+                    max_ts,
+                    cache,
+                    &mut resolved,
+                )?;
                 cells.clear();
                 share_rows.clear();
                 max_ts = 0;
@@ -1134,7 +1378,7 @@ impl Pigeonhole {
             engine.store_replication_state(&state.encode())?;
             return Ok(state);
         }
-        commit_part(engine, batch, end, max_ts)
+        commit_part(engine, batch, end, max_ts, cache, &mut resolved)
     }
 
     /// Raises the timestamp floor to at least `ts`, durably (D331, ICR 0141): a range move's

@@ -23,6 +23,7 @@ pub(crate) const MAP_FEATURES: &[&str] = &[
     TAIL_REPLAY_FEATURE,
     REPLICA_ACK_WAIT_FEATURE,
     REPLICA_ACK_POLICY_FEATURE,
+    REPLICATED_PREPARES_FEATURE,
 ];
 
 /// [`MAP_FEATURES`]' name for `ClusterMap.adopted_features` itself: a node without it (1.3)
@@ -33,6 +34,14 @@ pub(crate) const ADOPTED_FEATURES_FEATURE: &str = "adopted_features";
 /// [`MAP_FEATURES`]' name for D335 (ICR 0146): a build that serves
 /// `Replication.FollowAcked`, so its replica copies acknowledge what they applied.
 pub(crate) const REPLICA_ACKS_FEATURE: &str = "replica_acks";
+
+/// [`MAP_FEATURES`]' name for D335 PR 4b (ICR 0149's amendment): a build whose replica copies
+/// apply replicated prepares and aborts (`ReplicatedEvent` body tags 3 and 4) and read
+/// `ReplicationBatch.event_n`. An owner asks its feed for prepares on a `FollowAcked` stream
+/// only once the cluster adopted it (`ClusterMap.adopted_features`), so no copy that would
+/// refuse a prepare is ever sent one; until then a spanning transaction that writes a
+/// partition with `replica_acks` is refused, as before PR 4.
+pub(crate) const REPLICATED_PREPARES_FEATURE: &str = "replicated_prepares";
 
 /// [`MAP_FEATURES`]' name for D336's `FailoverEvent` fields (`fork_token`, `tail_state`,
 /// `from_history_epoch`, `from_epoch`; #2148): a node without it would drop them from its

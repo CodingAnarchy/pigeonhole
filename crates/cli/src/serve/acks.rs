@@ -55,14 +55,53 @@ impl Pos {
     }
 }
 
-/// The head of a partition's replicated feed: the position of the last event it holds, the
-/// settle target's one source ([`ReplicaAcks::configure`], feed1248's S1 on #2312). Every
-/// event the feed carries today is a commit (D335 PR 2a refuses a spanning transaction on a
-/// partition with `replica_acks` before any prepare), so it's the last commit's position.
-/// D335 PR 4, which replicates a prepare as an inert record at `(seqno, n > 0)`, counts
-/// those here.
+/// The head of a partition's replicated feed: the last commit's position, the settle
+/// target's commit half ([`ReplicaAcks::configure`], feed1248's S1 on #2312). D335 PR 4b
+/// replicates prepares at `(seqno, n > 0)`, but each stream numbers them its own way (ICR
+/// 0149's amendment), so no position of one can be compared with another stream's
+/// acknowledgements: the shares in doubt settle by [`in_doubt`] and per-stream coverage
+/// instead, and the head stays the last commit's.
 pub(crate) fn feed_head(db: &pigeonhole::Pigeonhole) -> Pos {
     Pos::commit(db.visible_seqno())
+}
+
+/// The settle target ([`ReplicaAcks::configure`]): the xids in doubt on the owner, then
+/// [`feed_head`], read in that order, so a share decided between the two reads has its
+/// decided commit at or below the head.
+///
+/// A share's prepare reserves its commit's seqno, and nothing is delivered at it while the
+/// share is in doubt, though later commits pass over it (D335 PR 4b, found by MUST 3's test).
+/// So no replica reaches a head that is such a seqno: the head drops below each one at its
+/// top. Those shares are among `in_doubt`, held by
+/// coverage instead, or, once decided, swapped for a head past their commits.
+pub(crate) fn settle_head(db: &pigeonhole::Pigeonhole) -> Head {
+    let held = db.in_doubt_seqnos();
+    let mut pos = feed_head(db);
+    while pos.seqno > 0 && held.iter().any(|(_, s)| *s == pos.seqno) {
+        pos.seqno -= 1;
+    }
+    Head {
+        pos,
+        in_doubt: held.into_iter().map(|(x, _)| x.into()).collect(),
+    }
+}
+
+/// What a change of replicas or k must reach before it settles: every commit up to `pos`,
+/// and each of `in_doubt`, the external shares in doubt on the owner then, held by k of the
+/// new replicas (D335 PR 4b: a share's coverage is per stream).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Head {
+    pub(crate) pos: Pos,
+    pub(crate) in_doubt: Vec<Box<[u8]>>,
+}
+
+impl From<Pos> for Head {
+    fn from(pos: Pos) -> Self {
+        Self {
+            pos,
+            in_doubt: Vec::new(),
+        }
+    }
 }
 
 impl From<&proto::Position> for Pos {
@@ -138,6 +177,9 @@ pub(crate) struct AckConfig {
     /// The map's node ids, sorted: the set a fallback's record is counted against
     /// (simp724's P2 on the 2b plan).
     pub(crate) nodes: Vec<String>,
+    /// D335 PR 4b: the cluster adopted map feature `replicated_prepares`, so every node's
+    /// copy applies a replicated prepare: a `FollowAcked` stream asks its feed for them.
+    pub(crate) prepares: bool,
 }
 
 impl AckConfig {
@@ -145,6 +187,10 @@ impl AckConfig {
     /// replicas when `map` doesn't name it.
     pub(crate) fn of(map: &proto::ClusterMap, id: &str, timeout: Duration) -> Self {
         let nodes = node_set(map);
+        let prepares = map
+            .adopted_features
+            .iter()
+            .any(|f| f == super::cluster::REPLICATED_PREPARES_FEATURE);
         match map.partitions.iter().find(|p| p.id == id) {
             Some(p) => Self {
                 k: p.replica_acks,
@@ -154,11 +200,13 @@ impl AckConfig {
                 timeout,
                 fallback: p.replica_ack_policy == proto::ReplicaAckPolicy::Async as i32,
                 nodes,
+                prepares,
             },
             None => Self {
                 version: map.map_version,
                 timeout,
                 nodes,
+                prepares,
                 ..Self::default()
             },
         }
@@ -227,6 +275,8 @@ pub(crate) struct ReplicaAcks {
     /// Wakes the sweeper: a waiter with an earlier deadline than it sleeps for, the close,
     /// and the drop. Its own `Arc`, so the sleeping sweeper holds no [`ReplicaAcks`].
     sweep_kick: Arc<Notify>,
+    /// D335 PR 4b: the map's [`AckConfig::prepares`], for a follow's start without the lock.
+    prepares: AtomicBool,
 }
 
 impl Drop for ReplicaAcks {
@@ -364,6 +414,23 @@ struct Inner {
     /// A change of replicas or k not settled yet: the frontier must reach this position
     /// (every write answered before the change), under the new configuration.
     settle_to: Option<Pos>,
+    /// D335 PR 4b (MUST 2): the external shares in doubt on the owner when a change not
+    /// settled yet was configured (only once the cluster replicates prepares). Each must be
+    /// held by k of the new replicas ([`Inner::covered`]), or, once it's no longer in doubt,
+    /// it's swapped for a commit target at the head read after that
+    /// ([`ReplicaAcks::settled_version`]).
+    settle_xids: Vec<Box<[u8]>>,
+    /// Bumped each time `settle_xids` is captured again, so a swap read before a newer
+    /// capture never prunes it.
+    settle_capture: u64,
+    /// D335 PR 4b: per prepares stream (by its generation), each xid it delivered as a
+    /// prepare, at the position it gave it, its first send (ICR 0149's amendment: positions
+    /// are per stream). An xid leaves when the stream delivers its decided commit or abort,
+    /// and the whole map when the stream ends ([`PrepareStream`]'s drop).
+    assigned: HashMap<u64, HashMap<Box<[u8]>, Pos>>,
+    /// Branch votes waiting for k of the counted replicas to hold their share
+    /// ([`ReplicaAcks::wait_prepared`]), by xid.
+    voters: HashMap<Box<[u8]>, Vec<oneshot::Sender<u32>>>,
 }
 
 #[derive(Debug)]
@@ -405,9 +472,14 @@ impl ReplicaAcks {
     /// without waiting, committed before that read, so its commit is in the target. (A raise
     /// from 0 is the case: at k = 0 a write never waits, so `waited` misses it.)
     ///
-    /// `head` is the feed's head position, [`feed_head`]: a share prepared since the last
-    /// commit is in it, as each is a position of the feed (feed1248's S1 on #2312).
-    pub(crate) fn configure(&self, config: AckConfig, head: impl FnOnce() -> Pos) {
+    /// `head` is [`settle_head`]: the last commit's position, and the shares in doubt on the
+    /// owner (D335 PR 4b's MUST 2), each of which must be held by k of the new replicas too.
+    /// It's read under this table's lock, which a branch's vote answers under
+    /// ([`ReplicaAcks::wait_prepared`]): a vote either counts under the new configuration, or
+    /// its share was in doubt before the read, and so is in it (simp724's I2). The shares are
+    /// counted only once the cluster replicates prepares ([`AckConfig::prepares`]): before,
+    /// no replica could hold one.
+    pub(crate) fn configure(&self, config: AckConfig, head: impl FnOnce() -> Head) {
         let mut inner = self.lock();
         if config.version < inner.config.version {
             return;
@@ -432,21 +504,160 @@ impl ReplicaAcks {
             d.recorded = None;
         }
         self.k.store(config.k, Ordering::Relaxed);
+        self.prepares.store(config.prepares, Ordering::Relaxed);
         // Pairs with `wait`'s fence: a store-load order on both sides, so either a write's
         // read of k sees the new one (and it waits, raising `waited`), or the visible seqno
         // read below includes its commit.
         std::sync::atomic::fence(Ordering::SeqCst);
         if changed {
-            let to = inner.waited.max(head());
+            let head = head();
+            let to = inner.waited.max(head.pos);
             inner.settle_to = Some(inner.settle_to.map_or(to, |t| t.max(to)));
+            if config.prepares {
+                for x in head.in_doubt {
+                    if !inner.settle_xids.contains(&x) {
+                        inner.settle_xids.push(x);
+                    }
+                }
+                inner.settle_capture += 1;
+            }
         }
         inner.config = config;
         inner.refresh(Instant::now());
     }
 
-    /// D335 PR 3b's `LocalPartition.acks_settled_version`.
-    pub(crate) fn settled_version(&self) -> u64 {
-        self.lock().settled_version
+    /// D335 PR 3b's `LocalPartition.acks_settled_version`. D335 PR 4b: while the change
+    /// waits on shares that were in doubt, `head` ([`settle_head`], read without the lock)
+    /// says which still are: one no longer in doubt was decided or aborted, at or below the
+    /// head read after, so it's swapped for that commit target.
+    pub(crate) fn settled_version(&self, head: impl FnOnce() -> Head) -> u64 {
+        let capture = {
+            let inner = self.lock();
+            if inner.settle_xids.is_empty() {
+                return inner.settled_version;
+            }
+            inner.settle_capture
+        };
+        let head = head();
+        let mut inner = self.lock();
+        // A newer capture may name shares in doubt only after this read: it's left whole.
+        if inner.settle_capture == capture {
+            let before = inner.settle_xids.len();
+            inner.settle_xids.retain(|x| head.in_doubt.contains(x));
+            if inner.settle_xids.len() < before
+                && let Some(to) = inner.settle_to.as_mut()
+            {
+                *to = (*to).max(head.pos);
+            }
+            inner.settle();
+        }
+        inner.settled_version
+    }
+
+    /// D335 PR 4b: whether the cluster replicates prepares ([`AckConfig::prepares`]): a
+    /// `FollowAcked` stream opened before that carries none, so it ends once it is, and its
+    /// copy follows again with them.
+    pub(crate) fn prepares(&self) -> bool {
+        self.prepares.load(Ordering::Relaxed)
+    }
+
+    /// D335 PR 4b: a prepares stream for a `FollowAcked` follow that's starting, once the
+    /// cluster replicates prepares ([`AckConfig::prepares`]); `None` before, and the follow
+    /// asks its feed for none. Its generation is the stream's [`attach`](Self::attach)ed
+    /// entry's, so the positions its pump gives count only with that entry's
+    /// acknowledgements.
+    pub(crate) fn prepare_stream(self: &Arc<Self>) -> Option<Arc<PrepareStream>> {
+        if !self.prepares.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut inner = self.lock();
+        inner.next_generation += 1;
+        let generation = inner.next_generation;
+        inner.assigned.insert(generation, HashMap::new());
+        Some(Arc::new(PrepareStream {
+            acks: Arc::clone(self),
+            generation,
+        }))
+    }
+
+    /// D335 PR 4b, a covered branch's vote (ICR 0149's amendment): waits until k of the
+    /// map's replicas hold `xid`'s prepared share, each by an acknowledgement at or past the
+    /// position its own stream gave the share; a stream that gave it none doesn't count yet
+    /// (its pump's assignment wakes this). As [`wait`](Self::wait) otherwise: 0 at once at
+    /// k = 0, `OutcomeUnknown` at the timeout, the lease's end or the partition's close. Never
+    /// judged by the frontier, which compares positions across streams.
+    pub(crate) async fn wait_prepared(
+        &self,
+        xid: &[u8],
+        gate: &WriteGate,
+    ) -> Result<u32, ApiError> {
+        let k = self.k();
+        if k == 0 {
+            return Ok(0);
+        }
+        let partition = gate.partition();
+        let (mut rx, timeout) = {
+            let mut inner = self.lock();
+            if inner.closed {
+                return Err(closed(partition));
+            }
+            let n = inner.covered(xid);
+            if n >= inner.config.k {
+                return Ok(n);
+            }
+            let (tx, rx) = oneshot::channel();
+            inner.voters.entry(xid.into()).or_default().push(tx);
+            (rx, inner.config.timeout)
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let lost = loop {
+            let ended = gate.ended();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if !gate.leased() {
+                break Lost::Lease;
+            }
+            let left = gate.lease_remaining();
+            tokio::select! {
+                woke = &mut rx => {
+                    return woke.map_err(|_| closed(partition));
+                }
+                () = tokio::time::sleep_until(deadline) => break Lost::Timeout,
+                () = tokio::time::sleep(left) => {}
+                () = &mut ended => {}
+            }
+        };
+        // A wake sent as the timeout or the lease's end won the race answers still: the
+        // share is held (cli692's nit on #2375).
+        if let Ok(n) = rx.try_recv() {
+            return Ok(n);
+        }
+        drop(rx);
+        let mut inner = self.lock();
+        if let Some(vs) = inner.voters.get_mut(xid) {
+            vs.retain(|tx| !tx.is_closed());
+            if vs.is_empty() {
+                inner.voters.remove(xid);
+            }
+        }
+        Err(match lost {
+            Lost::Timeout => {
+                inner.timeouts += 1;
+                ApiError::outcome_unknown(format!(
+                    "partition {partition:?}: the transaction's share is prepared on its owner, \
+                     but {k} of its replicas didn't acknowledge holding it within {timeout:?} \
+                     (--cluster-replica-ack-timeout-ms): the vote isn't given"
+                ))
+            }
+            Lost::Lease => {
+                inner.lease_lost += 1;
+                ApiError::outcome_unknown(format!(
+                    "partition {partition:?}'s lease on this node ended while the \
+                     transaction's prepared share waited for {k} replicas to hold it: the vote \
+                     isn't given"
+                ))
+            }
+        })
     }
 
     /// The node's lease rounds' kick, at open (PR 2b).
@@ -474,10 +685,19 @@ impl ReplicaAcks {
     /// while the map lists the node among the partition's replicas: the follow checked the
     /// node's map, and this table may take that map a moment later (its install configures
     /// it after storing it), so the entry is kept and filtered, not refused.
-    pub(crate) fn attach(self: &Arc<Self>, node: &str) -> Attached {
+    ///
+    /// D335 PR 4b: a prepares stream's entry takes `stream`'s generation (its follow's,
+    /// [`prepare_stream`](Self::prepare_stream)), so the positions its pump gives count with
+    /// this entry's acknowledgements alone. A stream of another table is ignored.
+    pub(crate) fn attach(self: &Arc<Self>, node: &str, stream: Option<&PrepareStream>) -> Attached {
         let mut inner = self.lock();
-        inner.next_generation += 1;
-        let generation = inner.next_generation;
+        let generation = match stream {
+            Some(s) if Arc::ptr_eq(&s.acks, self) => s.generation,
+            _ => {
+                inner.next_generation += 1;
+                inner.next_generation
+            }
+        };
         if inner.closed {
             return Attached {
                 acks: Arc::clone(self),
@@ -647,6 +867,7 @@ impl ReplicaAcks {
         let mut inner = self.lock();
         inner.closed = true;
         inner.waiters.clear();
+        inner.voters.clear();
         inner.next_deadline = None;
         drop(inner);
         // The sweeper sees the close and ends.
@@ -935,6 +1156,14 @@ pub(crate) struct Rendered {
     degraded_total: String,
 }
 
+/// Why a vote's wait ([`ReplicaAcks::wait_prepared`]) ended without its k holders. A vote
+/// keeps its own timers: it waits only on a spanning transaction's prepare, rarely next to
+/// the writes the sweeper serves (C3).
+enum Lost {
+    Timeout,
+    Lease,
+}
+
 /// The answer of a write whose partition's lease ended while it waited, or before.
 fn lease_lost(partition: &str, k: u32) -> ApiError {
     ApiError::outcome_unknown(format!(
@@ -1148,14 +1377,57 @@ impl Inner {
 
     /// D335 PR 3b: the change of replicas or k settled once the frontier, under it, reached
     /// every write answered before it; at k = 0 nothing is claimed, so it settles at once.
+    /// D335 PR 4b: and each share captured in doubt is held by k of the counted replicas.
     fn settle(&mut self) {
         let done = match self.settle_to {
             None => true,
-            Some(to) => self.config.k == 0 || self.frontier.is_some_and(|f| f >= to),
+            Some(to) => {
+                self.config.k == 0
+                    || (self.frontier.is_some_and(|f| f >= to)
+                        && self
+                            .settle_xids
+                            .iter()
+                            .all(|x| self.covered(x) >= self.config.k))
+            }
         };
         if done {
             self.settle_to = None;
+            self.settle_xids.clear();
             self.settled_version = self.config.version;
+        }
+    }
+
+    /// D335 PR 4b: how many counted replicas hold `xid`'s prepared share, each by an
+    /// acknowledgement at or past the position its own live stream gave it.
+    fn covered(&self, xid: &[u8]) -> u32 {
+        let n = self
+            .counted()
+            .filter(|e| {
+                self.assigned
+                    .get(&e.generation)
+                    .and_then(|m| m.get(xid))
+                    .is_some_and(|p| e.acked.is_some_and(|a| a >= *p))
+            })
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
+    /// D335 PR 4b: the votes whose shares k of the counted replicas now hold, answered.
+    fn wake_voters(&mut self) {
+        if self.voters.is_empty() || self.config.k == 0 {
+            return;
+        }
+        let k = self.config.k;
+        let ready: Vec<(Box<[u8]>, u32)> = self
+            .voters
+            .keys()
+            .map(|x| (x.clone(), self.covered(x)))
+            .filter(|(_, n)| *n >= k)
+            .collect();
+        for (x, n) in ready {
+            for tx in self.voters.remove(&x).unwrap_or_default() {
+                let _ = tx.send(n);
+            }
         }
     }
 
@@ -1190,7 +1462,14 @@ impl Inner {
         }
         if self.config.k == 0 {
             self.uncovered.clear();
+            // Nothing waits at k = 0: a vote that waited under a higher k is answered.
+            for (_, vs) in self.voters.drain() {
+                for tx in vs {
+                    let _ = tx.send(0);
+                }
+            }
         }
+        self.wake_voters();
         self.track_short(now);
         self.settle();
     }
@@ -1243,6 +1522,60 @@ impl Inner {
         let bucket = BUCKETS_US.partition_point(|&b| b < us);
         self.waits[bucket] += 1;
         self.wait_sum_us += us;
+    }
+}
+
+/// D335 PR 4b: a `FollowAcked` stream's prepares, as its pump delivers them (ICR 0149's
+/// amendment): each xid at the position this stream gave it, `(s, n)` with `s` the last
+/// position the stream delivered and `n` counting the prepares since. Another stream may
+/// give the same share another position, so a share's coverage is counted per stream
+/// ([`ReplicaAcks::wait_prepared`]). Its positions go when the stream ends (the last holder,
+/// the pump or the stream, drops this).
+#[derive(Debug)]
+pub(crate) struct PrepareStream {
+    acks: Arc<ReplicaAcks>,
+    generation: u64,
+}
+
+impl PrepareStream {
+    /// The stream delivered `xid`'s prepare at `pos`: its first send counts, a repeat
+    /// doesn't move it. Wakes the votes it may complete.
+    pub(crate) fn assigned(&self, xid: &[u8], pos: Pos) {
+        let mut inner = self.acks.lock();
+        let Some(m) = inner.assigned.get_mut(&self.generation) else {
+            return;
+        };
+        if m.contains_key(xid) {
+            return;
+        }
+        m.insert(xid.into(), pos);
+        inner.wake_voters();
+        inner.settle();
+    }
+
+    /// The position this stream gave `xid`, while it holds it (an inspection helper for
+    /// tests).
+    #[cfg(test)]
+    pub(crate) fn position_of(&self, xid: &[u8]) -> Option<Pos> {
+        self.acks
+            .lock()
+            .assigned
+            .get(&self.generation)
+            .and_then(|m| m.get(xid).copied())
+    }
+
+    /// The stream delivered `xid`'s decided commit or its abort: no longer held as a prepare.
+    pub(crate) fn resolved(&self, xid: &[u8]) {
+        let mut inner = self.acks.lock();
+        if let Some(m) = inner.assigned.get_mut(&self.generation) {
+            m.remove(xid);
+        }
+    }
+}
+
+impl Drop for PrepareStream {
+    fn drop(&mut self) {
+        self.acks.lock().assigned.remove(&self.generation);
     }
 }
 
@@ -1323,7 +1656,7 @@ mod tests {
 
     fn configured(k: u32, of: &[&str]) -> Arc<ReplicaAcks> {
         let acks = Arc::new(ReplicaAcks::default());
-        acks.configure(config(k, of, 1), || Pos::commit(0));
+        acks.configure(config(k, of, 1), || Pos::commit(0).into());
         acks
     }
 
@@ -1333,42 +1666,42 @@ mod tests {
     #[test]
     fn a_change_of_replicas_or_k_settles_once_the_new_ones_hold_every_answered_write() {
         let acks = Arc::new(ReplicaAcks::default());
-        let a = acks.attach("a");
-        let b = acks.attach("b");
-        acks.configure(config(1, &["a", "b"], 1), || Pos::commit(10));
+        let a = acks.attach("a", None);
+        let b = acks.attach("b", None);
+        acks.configure(config(1, &["a", "b"], 1), || Pos::commit(10).into());
         assert_eq!(
-            acks.settled_version(),
+            acks.settled_version(Head::default),
             0,
             "at open, before an ack reaches seqno 10"
         );
         a.ack(Pos::commit(10));
-        assert_eq!(acks.settled_version(), 1);
-        acks.configure(config(1, &["a", "b"], 2), || Pos::commit(11));
+        assert_eq!(acks.settled_version(Head::default), 1);
+        acks.configure(config(1, &["a", "b"], 2), || Pos::commit(11).into());
         assert_eq!(
-            acks.settled_version(),
+            acks.settled_version(Head::default),
             2,
             "nothing changed: settled at once"
         );
         // a leaves: b alone must hold everything answered before.
-        acks.configure(config(1, &["b"], 3), || Pos::commit(12));
-        assert_eq!(acks.settled_version(), 2);
+        acks.configure(config(1, &["b"], 3), || Pos::commit(12).into());
+        assert_eq!(acks.settled_version(Head::default), 2);
         a.ack(Pos::commit(12));
-        assert_eq!(acks.settled_version(), 2, "a no longer counts");
+        assert_eq!(acks.settled_version(Head::default), 2, "a no longer counts");
         b.ack(Pos::commit(11));
-        assert_eq!(acks.settled_version(), 2);
+        assert_eq!(acks.settled_version(Head::default), 2);
         b.ack(Pos::commit(12));
-        assert_eq!(acks.settled_version(), 3);
+        assert_eq!(acks.settled_version(Head::default), 3);
         // A raise of k: two acknowledgements now, and a later map while it settles keeps
         // the target.
-        acks.configure(config(2, &["a", "b"], 4), || Pos::commit(13));
-        acks.configure(config(2, &["a", "b"], 5), || Pos::commit(14));
-        assert_eq!(acks.settled_version(), 3);
+        acks.configure(config(2, &["a", "b"], 4), || Pos::commit(13).into());
+        acks.configure(config(2, &["a", "b"], 5), || Pos::commit(14).into());
+        assert_eq!(acks.settled_version(Head::default), 3);
         a.ack(Pos::commit(13));
         b.ack(Pos::commit(13));
-        assert_eq!(acks.settled_version(), 5);
+        assert_eq!(acks.settled_version(Head::default), 5);
         // At k = 0 nothing is claimed: settled at once.
-        acks.configure(config(0, &["a"], 6), || Pos::commit(20));
-        assert_eq!(acks.settled_version(), 6);
+        acks.configure(config(0, &["a"], 6), || Pos::commit(20).into());
+        assert_eq!(acks.settled_version(Head::default), 6);
     }
 
     /// feed1248's S2 on #2312: a raise from k = 0 can't miss a write answered during the
@@ -1379,32 +1712,37 @@ mod tests {
     #[test]
     fn a_raise_from_zero_reads_the_feeds_head_only_after_the_new_k_is_stored() {
         let acks = Arc::new(ReplicaAcks::default());
-        let a = acks.attach("a");
-        acks.configure(config(0, &["a"], 1), || Pos::commit(4));
+        let a = acks.attach("a", None);
+        acks.configure(config(0, &["a"], 1), || Pos::commit(4).into());
         assert_eq!(acks.k(), 0);
         // A write committed at 5 and read k = 0 before the install: answered uncovered.
         let mut read_k = None;
         acks.configure(config(1, &["a"], 2), || {
             // Any write that reads k from here on sees the raise.
             read_k = Some(acks.k());
-            Pos::commit(5)
+            Pos::commit(5).into()
         });
         assert_eq!(
             read_k,
             Some(1),
             "the head was read before the new k was stored"
         );
-        assert_eq!(acks.settled_version(), 1, "the write at 5 isn't held yet");
+        assert_eq!(
+            acks.settled_version(Head::default),
+            1,
+            "the write at 5 isn't held yet"
+        );
         a.ack(Pos::commit(4));
-        assert_eq!(acks.settled_version(), 1);
+        assert_eq!(acks.settled_version(Head::default), 1);
         a.ack(Pos::commit(5));
-        assert_eq!(acks.settled_version(), 2);
+        assert_eq!(acks.settled_version(Head::default), 2);
     }
 
     fn config(k: u32, of: &[&str], version: u64) -> AckConfig {
         AckConfig {
             fallback: false,
             nodes: Vec::new(),
+            prepares: false,
             k,
             replicas: replicas(of),
             history: 1,
@@ -1420,13 +1758,13 @@ mod tests {
     #[test]
     fn a_nodes_first_ack_replaces_its_entry_and_later_ones_only_rise() {
         let acks = configured(0, &["a"]);
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         a.ack(Pos::commit(10));
         a.ack(Pos::commit(7));
         assert_eq!(acks.status(&replicas(&["a"])), (Some(Pos::commit(10)), 1));
         // A new stream from the same node: its first ack replaces the entry, even lower
         // (simp724's M2), and the old stream's acks no longer count.
-        let a2 = acks.attach("a");
+        let a2 = acks.attach("a", None);
         a2.ack(Pos::commit(5));
         a.ack(Pos::commit(20));
         assert_eq!(acks.status(&replicas(&["a"])), (Some(Pos::commit(5)), 1));
@@ -1440,10 +1778,10 @@ mod tests {
     #[test]
     fn only_the_maps_replicas_count() {
         let acks = configured(0, &["a", "b"]);
-        let a = acks.attach("a");
-        let b = acks.attach("b");
+        let a = acks.attach("a", None);
+        let b = acks.attach("b", None);
         // Not a map replica: never counted.
-        let c = acks.attach("c");
+        let c = acks.attach("c", None);
         a.ack(Pos::commit(3));
         b.ack(Pos { seqno: 3, n: 1 });
         c.ack(Pos::commit(9));
@@ -1452,14 +1790,14 @@ mod tests {
             (Some(Pos { seqno: 3, n: 1 }), 2)
         );
         // An install that drops b uncounts its stream (A1): its later acks are ignored.
-        acks.configure(config(0, &["a"], 2), || Pos::commit(0));
+        acks.configure(config(0, &["a"], 2), || Pos::commit(0).into());
         b.ack(Pos::commit(8));
         assert_eq!(
             acks.status(&replicas(&["a", "b"])),
             (Some(Pos::commit(3)), 1)
         );
         // An older map never replaces a newer.
-        acks.configure(config(0, &["a", "b"], 1), || Pos::commit(0));
+        acks.configure(config(0, &["a", "b"], 1), || Pos::commit(0).into());
         assert_eq!(
             acks.status(&replicas(&["a", "b"])),
             (Some(Pos::commit(3)), 1)
@@ -1471,7 +1809,7 @@ mod tests {
                 history: 2,
                 ..config(0, &["a"], 3)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         assert_eq!(acks.status(&replicas(&["a"])), (None, 1));
         a.ack(Pos::commit(2));
@@ -1482,7 +1820,7 @@ mod tests {
                 history: 2,
                 ..config(0, &["a", "b"], 4)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         b.ack(Pos::commit(9));
         assert_eq!(acks.status(&replicas(&["a", "b"])).1, 2);
@@ -1493,8 +1831,8 @@ mod tests {
         let acks = configured(0, &["a", "b"]);
         // No stream: nothing timed, and the seqno isn't even read.
         acks.committed(|| unreachable!("no stream is attached"));
-        let a = acks.attach("a");
-        let b = acks.attach("b");
+        let a = acks.attach("a", None);
+        let b = acks.attach("b", None);
         acks.committed(|| 5);
         acks.committed(|| 3);
         acks.committed(|| 8);
@@ -1523,9 +1861,9 @@ mod tests {
     #[test]
     fn the_frontier_is_the_kth_highest_ack() {
         let acks = configured(2, &["a", "b", "c"]);
-        let a = acks.attach("a");
-        let b = acks.attach("b");
-        let c = acks.attach("c");
+        let a = acks.attach("a", None);
+        let b = acks.attach("b", None);
+        let c = acks.attach("c", None);
         a.ack(Pos::commit(9));
         assert_eq!(
             acks.status(&replicas(&["a", "b", "c"])).0,
@@ -1543,8 +1881,8 @@ mod tests {
     #[test]
     fn the_gauge_names_each_acknowledging_replica() {
         let acks = configured(0, &["a", "b"]);
-        let a = acks.attach("a");
-        let _b = acks.attach("b");
+        let a = acks.attach("a", None);
+        let _b = acks.attach("b", None);
         a.ack(Pos::commit(42));
         let mut out = Rendered::default();
         acks.render("p1", &mut out);
@@ -1569,8 +1907,8 @@ mod tests {
     async fn a_write_waits_for_k_acks_of_its_own_position() {
         let acks = configured(2, &["a", "b"]);
         let gate = leased_gate();
-        let a = acks.attach("a");
-        let b = acks.attach("b");
+        let a = acks.attach("a", None);
+        let b = acks.attach("b", None);
         let waiting = {
             let acks = Arc::clone(&acks);
             let gate = Arc::clone(&gate);
@@ -1593,18 +1931,18 @@ mod tests {
     async fn a_wait_ends_unknown_at_its_timeout_or_the_leases_end() {
         let acks = configured(1, &["a"]);
         let gate = leased_gate();
-        let _a = acks.attach("a");
+        let _a = acks.attach("a", None);
         acks.configure(
             AckConfig {
                 timeout: Duration::from_millis(20),
                 ..config(1, &["a"], 2)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         let e = acks.wait(Pos::commit(1), &gate).await.unwrap_err();
         assert_eq!(e.code, "OutcomeUnknown", "{e:?}");
         assert!(e.message.contains("didn't acknowledge"), "{e:?}");
-        acks.configure(config(1, &["a"], 3), || Pos::commit(0));
+        acks.configure(config(1, &["a"], 3), || Pos::commit(0).into());
         let waiting = {
             let acks = Arc::clone(&acks);
             let gate = Arc::clone(&gate);
@@ -1628,13 +1966,13 @@ mod tests {
     async fn one_sweeper_times_out_every_waiter_and_counts_each_once() {
         let acks = configured(1, &["a"]);
         let gate = leased_gate();
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         acks.configure(
             AckConfig {
                 timeout: Duration::from_millis(30),
                 ..config(1, &["a"], 2)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         let spawn = |seqno: u64| {
             let acks = Arc::clone(&acks);
@@ -1671,7 +2009,7 @@ mod tests {
     async fn a_lowered_timeout_wakes_the_sweeper_for_the_earlier_deadline() {
         let acks = configured(1, &["a"]);
         let gate = leased_gate();
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         let long = {
             let acks = Arc::clone(&acks);
             let gate = Arc::clone(&gate);
@@ -1683,7 +2021,7 @@ mod tests {
                 timeout: Duration::from_millis(20),
                 ..config(1, &["a"], 2)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         let started = tokio::time::Instant::now();
         let e = tokio::time::timeout(Duration::from_secs(5), acks.wait(Pos::commit(2), &gate))
@@ -1712,7 +2050,7 @@ mod tests {
     async fn a_write_after_the_sweeper_went_idle_still_times_out() {
         let acks = configured(1, &["a"]);
         let gate = leased_gate();
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         let spawn = |seqno: u64| {
             let acks = Arc::clone(&acks);
             let gate = Arc::clone(&gate);
@@ -1731,7 +2069,7 @@ mod tests {
                 timeout: Duration::from_millis(30),
                 ..config(1, &["a"], 2)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         let kicked = spawn(2);
         tokio::task::yield_now().await;
@@ -1752,13 +2090,13 @@ mod tests {
     async fn a_wait_its_caller_dropped_isnt_counted() {
         let acks = configured(1, &["a"]);
         let gate = leased_gate();
-        let _a = acks.attach("a");
+        let _a = acks.attach("a", None);
         acks.configure(
             AckConfig {
                 timeout: Duration::from_millis(20),
                 ..config(1, &["a"], 2)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         let dropped = {
             let acks = Arc::clone(&acks);
@@ -1792,7 +2130,7 @@ mod tests {
     async fn the_leases_end_answers_every_waiter() {
         let acks = configured(1, &["a"]);
         let gate = leased_gate();
-        let _a = acks.attach("a");
+        let _a = acks.attach("a", None);
         let waiting: Vec<_> = (1..=3)
             .map(|seqno| {
                 let acks = Arc::clone(&acks);
@@ -1859,7 +2197,7 @@ mod tests {
     async fn a_close_answers_every_waiter() {
         let acks = configured(1, &["a"]);
         let gate = leased_gate();
-        let _a = acks.attach("a");
+        let _a = acks.attach("a", None);
         let waiting = {
             let acks = Arc::clone(&acks);
             let gate = Arc::clone(&gate);
@@ -1871,15 +2209,163 @@ mod tests {
         assert!(e.message.contains("closed"), "{e:?}");
     }
 
+    /// D335 PR 4b: a configuration of a cluster that replicates prepares.
+    fn prepares_config(k: u32, of: &[&str], version: u64) -> AckConfig {
+        AckConfig {
+            prepares: true,
+            ..config(k, of, version)
+        }
+    }
+
+    /// A prepare's position on one stream.
+    fn at(seqno: u64, n: u32) -> Pos {
+        Pos { seqno, n }
+    }
+
+    /// D335 PR 4b (ICR 0149's amendment): a vote counts a replica only by an acknowledgement
+    /// at or past the position its own stream gave the share. Another stream's position of
+    /// the same share, or an acknowledgement past it on a stream that never sent it, doesn't
+    /// count.
+    #[tokio::test]
+    async fn a_vote_counts_each_replica_at_its_own_streams_position() {
+        let acks = Arc::new(ReplicaAcks::default());
+        acks.configure(prepares_config(2, &["a", "b", "c"], 1), Head::default);
+        let gate = leased_gate();
+        let (sa, sb, sc) = (
+            acks.prepare_stream().unwrap(),
+            acks.prepare_stream().unwrap(),
+            acks.prepare_stream().unwrap(),
+        );
+        let a = acks.attach("a", Some(&sa));
+        let b = acks.attach("b", Some(&sb));
+        let c = acks.attach("c", Some(&sc));
+        // a's stream sent X after commit 5, b's after commit 6 (it went out after a later
+        // commit there); c's stream never sent it.
+        sa.assigned(b"x", at(5, 1));
+        sb.assigned(b"x", at(6, 1));
+        // A repeat on a stream doesn't move its position.
+        sa.assigned(b"x", at(9, 1));
+        let vote = {
+            let acks = Arc::clone(&acks);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { acks.wait_prepared(b"x", &gate).await })
+        };
+        tokio::task::yield_now().await;
+        a.ack(at(5, 1));
+        c.ack(Pos::commit(100));
+        b.ack(at(5, 9));
+        tokio::task::yield_now().await;
+        assert!(
+            !vote.is_finished(),
+            "c never held it, and b is short of (6, 1)"
+        );
+        b.ack(at(6, 1));
+        assert_eq!(vote.await.unwrap().unwrap(), 2);
+        // Already held: answered at once. The frontier plays no part.
+        assert_eq!(acks.wait_prepared(b"x", &gate).await.unwrap(), 2);
+    }
+
+    /// D335 PR 4b (I1): a share's positions die with their stream. A new stream from the
+    /// same node counts only once it sends the share again (#2189's resume re-delivers one
+    /// in doubt) and acknowledges that.
+    #[tokio::test]
+    async fn a_reopened_stream_holds_a_share_only_once_it_sends_it_again() {
+        let acks = Arc::new(ReplicaAcks::default());
+        acks.configure(prepares_config(1, &["a"], 1), Head::default);
+        let gate = leased_gate();
+        let s1 = acks.prepare_stream().unwrap();
+        let a1 = acks.attach("a", Some(&s1));
+        s1.assigned(b"x", at(3, 1));
+        a1.ack(at(3, 1));
+        assert_eq!(acks.wait_prepared(b"x", &gate).await.unwrap(), 1);
+        drop(a1);
+        drop(s1);
+        let s2 = acks.prepare_stream().unwrap();
+        let a2 = acks.attach("a", Some(&s2));
+        a2.ack(Pos::commit(50));
+        let vote = {
+            let acks = Arc::clone(&acks);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { acks.wait_prepared(b"x", &gate).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!vote.is_finished(), "the new stream never sent x");
+        s2.assigned(b"x", at(50, 1));
+        tokio::task::yield_now().await;
+        assert!(!vote.is_finished(), "sent, not yet acknowledged");
+        a2.ack(at(50, 1));
+        assert_eq!(vote.await.unwrap().unwrap(), 1);
+        // Its decided commit or abort delivered, the stream no longer holds it.
+        s2.resolved(b"x");
+        let vote = {
+            let acks = Arc::clone(&acks);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { acks.wait_prepared(b"x", &gate).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!vote.is_finished());
+        acks.close();
+        assert!(vote.await.unwrap().is_err());
+    }
+
+    /// D335 PR 4b (MUST 2, I2): a change of replicas captures the owner's shares in doubt
+    /// under the lock a vote answers under. It settles only once the frontier reaches the
+    /// commit head AND k of the new replicas hold each captured share. A captured share no
+    /// longer in doubt is swapped for the head read after it.
+    #[test]
+    fn a_change_settles_only_once_the_new_replicas_hold_every_share_in_doubt() {
+        let acks = Arc::new(ReplicaAcks::default());
+        let sa = acks.prepare_stream();
+        assert!(
+            sa.is_none(),
+            "no prepares before the cluster replicates them"
+        );
+        acks.configure(prepares_config(1, &["a"], 1), Head::default);
+        let sa = acks.prepare_stream().unwrap();
+        let a = acks.attach("a", Some(&sa));
+        let sb = acks.prepare_stream().unwrap();
+        let b = acks.attach("b", Some(&sb));
+        sa.assigned(b"x", at(10, 1));
+        sa.assigned(b"y", at(10, 2));
+        a.ack(at(10, 2));
+        let in_doubt = |xs: &[&[u8]], seqno: u64| Head {
+            pos: Pos::commit(seqno),
+            in_doubt: xs.iter().map(|x| Box::<[u8]>::from(*x)).collect(),
+        };
+        assert_eq!(acks.settled_version(|| in_doubt(&[b"x", b"y"], 10)), 1);
+        // b replaces a: x and y were in doubt when the change was read.
+        acks.configure(prepares_config(1, &["b"], 2), || {
+            in_doubt(&[b"x", b"y"], 10)
+        });
+        b.ack(Pos::commit(10));
+        assert_eq!(
+            acks.settled_version(|| in_doubt(&[b"x", b"y"], 10)),
+            1,
+            "b is at the commit head, but holds neither share"
+        );
+        // b's stream sends x, and b acknowledges it.
+        sb.assigned(b"x", at(10, 1));
+        b.ack(at(10, 1));
+        assert_eq!(acks.settled_version(|| in_doubt(&[b"x", b"y"], 10)), 1);
+        // y was decided since (its commit at 12): swapped for a commit target at the head.
+        assert_eq!(
+            acks.settled_version(|| in_doubt(&[b"x"], 12)),
+            1,
+            "b hasn't applied y's commit"
+        );
+        b.ack(Pos::commit(12));
+        assert_eq!(acks.settled_version(|| in_doubt(&[b"x"], 12)), 2);
+    }
+
     #[test]
     fn too_few_healthy_replicas_refuse_a_write() {
         let acks = configured(2, &["a", "b"]);
-        let _a = acks.attach("a");
+        let _a = acks.attach("a", None);
         assert_eq!(acks.admit("p1").unwrap_err().code, "Unavailable");
-        let _b = acks.attach("b");
+        let _b = acks.attach("b", None);
         acks.admit("p1").unwrap();
         // At k = 0 nothing is checked.
-        acks.configure(config(0, &["a", "b"], 2), || Pos::commit(0));
+        acks.configure(config(0, &["a", "b"], 2), || Pos::commit(0).into());
         acks.admit("p1").unwrap();
         let mut out = Rendered::default();
         acks.render("p1", &mut out);
@@ -1889,7 +2375,7 @@ mod tests {
     #[test]
     fn a_replica_that_stops_acknowledging_a_waiting_write_is_unhealthy() {
         let acks = configured(1, &["a"]);
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         a.ack(Pos::commit(1));
         let long_ago = Instant::now() - STALL - Duration::from_millis(1);
         let mut inner = acks.lock();
@@ -1919,8 +2405,8 @@ mod tests {
     #[test]
     fn every_timed_out_write_stays_uncovered_until_the_frontier_passes_it() {
         let acks = configured(1, &["a", "b"]);
-        let a = acks.attach("a");
-        let b = acks.attach("b");
+        let a = acks.attach("a", None);
+        let b = acks.attach("b", None);
         a.ack(Pos::commit(1));
         b.ack(Pos::commit(1));
         let long_ago = Instant::now() - STALL - Duration::from_millis(1);
@@ -1955,7 +2441,7 @@ mod tests {
                 nodes: nodes(&["n1", "n2", "n3"]),
                 ..config(k, &["a"], 1)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         acks
     }
@@ -1998,12 +2484,12 @@ mod tests {
                 nodes: nodes(&["n1", "n2", "n3", "n4", "n5"]),
                 ..config(1, &["a"], 2)
             },
-            || Pos::commit(0),
+            || Pos::commit(0).into(),
         );
         assert!(pending(&acks, &gate, Pos::commit(7)).await);
         // The replica is back, but hasn't acknowledged 6: no clear yet, and a write waits
         // for its acknowledgement as usual.
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         a.ack(Pos::commit(4));
         assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
         a.ack(Pos::commit(6));
@@ -2028,7 +2514,7 @@ mod tests {
     async fn short_again_after_its_clear_went_out_waits_for_the_start_to_be_recorded_again() {
         let acks = fallback(1);
         let gate = leased_gate();
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         a.ack(Pos::commit(3));
         // a stalls: a write waited past STALL for a position it never acknowledged.
         {
@@ -2097,7 +2583,7 @@ mod tests {
         assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
         // The replica attaches and acknowledges its stored token, below what the earlier
         // run may have answered: no clear.
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         a.ack(Pos::commit(9));
         assert_eq!(acks.lease_mark(), Some(Mark::From(Pos::default(), 0)));
         // Once it holds the writes up to the visible seqno at open: the clear.
@@ -2108,7 +2594,7 @@ mod tests {
         let fresh = fallback(1);
         fresh.opened_at(0);
         fresh.admit("p1").unwrap();
-        let a = fresh.attach("a");
+        let a = fresh.attach("a", None);
         a.ack(Pos::commit(1));
         assert_eq!(fresh.lease_mark(), Some(Mark::Clear));
     }
@@ -2119,7 +2605,7 @@ mod tests {
     async fn a_lower_echo_and_a_reopen_cover_more() {
         let acks = fallback(1);
         acks.admit("p1").unwrap();
-        let a = acks.attach("a");
+        let a = acks.attach("a", None);
         a.ack(Pos::commit(9));
         drop(a);
         // Entered at (0, 0) before the ack; a lower echo can't go below it.
@@ -2131,7 +2617,7 @@ mod tests {
         assert_eq!(reopened.lease_mark(), Some(Mark::From(Pos::commit(3), 0)));
         reopened.lower_from(Pos::commit(2));
         assert_eq!(reopened.degraded_from(), Some(Pos::commit(2)));
-        let a = reopened.attach("a");
+        let a = reopened.attach("a", None);
         a.ack(Pos::commit(9));
         assert_eq!(reopened.lease_mark(), Some(Mark::From(Pos::commit(2), 0)));
         a.ack(Pos::commit(10));

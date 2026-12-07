@@ -637,6 +637,19 @@ pub(crate) fn candidates(
         .map(|(_, lp, _)| applied(lp))
         .max()
         .unwrap_or_default();
+    // D335 PR 4b (ICR 0149's I3): the prepares the counted copies hold, each with its
+    // reserved seqno s_X and the first copy that holds it. A share k replicas held when its
+    // branch voted is on one of any `R − k + 1` of them, so the copy promoted must hold every
+    // one, or have applied its outcome: one at M can lack a share another holds, which went
+    // out to it after a later commit.
+    let mut held: Vec<(&str, u64, &str)> = Vec::new();
+    for (r, lp, _) in &counted {
+        for x in &lp.held_prepares {
+            if !held.iter().any(|(h, _, _)| *h == x.xid) {
+                held.push((x.xid.as_str(), x.seqno, r.as_str()));
+            }
+        }
+    }
     let mut at_m = Vec::new();
     let mut eligible = Vec::new();
     let mut why = Vec::new();
@@ -652,6 +665,42 @@ pub(crate) fn candidates(
         // #2154: a range move into P past its commit point needs a copy that holds the range.
         if let Err(no) = super::promote::target_copy_holds(map, &p.id, lp) {
             why.push(format!("{r}: {no}"));
+            continue;
+        }
+        // #2375 (cli692, simp724): a copy that resolved X applied its outcome, at an applied
+        // position at or past s_X (a stream's position never goes backwards). Its resolved
+        // list is complete from `resolved_complete_above` up, so if s_X is there and X isn't
+        // listed, the copy never got X; below it, a swept row may have named X: unknown.
+        let (mut lacks, mut unknown) = (Vec::new(), Vec::new());
+        for (x, s, h) in &held {
+            if lp.held_prepares.iter().any(|y| y.xid == *x)
+                || lp.resolved_prepares.iter().any(|y| y.xid == *x)
+            {
+                continue;
+            }
+            let named = format!("{x:?} (held by {h})");
+            if *s >= lp.resolved_complete_above {
+                lacks.push(named);
+            } else {
+                unknown.push(named);
+            }
+        }
+        if !lacks.is_empty() {
+            why.push(format!(
+                "{r}: never got prepared transaction share(s) {} that another replica holds, \
+                 which promoting it would drop though their transactions may commit",
+                lacks.join(", ")
+            ));
+            continue;
+        }
+        if !unknown.is_empty() {
+            why.push(format!(
+                "{r}: can't show it applied the outcome of prepared transaction share(s) {} \
+                 that another replica holds: its record of applied outcomes no longer reaches \
+                 back to them (swept past --txn-outcome-retention or its 1 MiB cap, or it \
+                 bootstrapped after them), so promoting it might drop them",
+                unknown.join(", ")
+            ));
             continue;
         }
         eligible.push((*r).clone());
@@ -1955,6 +2004,106 @@ mod tests {
         assert_eq!(c.to, "r2");
         assert_eq!(c.coverage, Coverage::NotCovered(Pos::default()));
         assert_eq!(c.coverage.lost_from(), None, "from where nobody can say");
+    }
+
+    /// D335 PR 4b (ICR 0149's I3, #2375): the copy promoted must hold every prepare a counted
+    /// copy holds, or have applied its outcome. A k-covered share is on one of any `R − k + 1`;
+    /// one at M can lack it (it went out to M after a later commit), and then P waits, naming
+    /// the shares, rather than drop a share whose transaction may commit. A copy at M that
+    /// resolved it is eligible (cli692's blocker: a lagging copy still holds what M applied);
+    /// one whose resolved list no longer reaches back to the share's reserved seqno is
+    /// unknown, and P waits too.
+    #[test]
+    fn a_covered_failover_promotes_only_a_copy_holding_or_resolving_every_counted_share() {
+        use DegradedState::Clear;
+        let (map, p) = covered_map();
+        let records = ["a", "b", "d"].map(|id| (id, record(5, Clear, None)));
+        let refs = |xs: &[(&str, u64)]| -> Vec<proto::PrepareRef> {
+            xs.iter()
+                .map(|(x, s)| proto::PrepareRef {
+                    xid: (*x).to_owned(),
+                    seqno: *s,
+                })
+                .collect()
+        };
+        // A copy at `at`, holding `held` (xid, reserved seqno) and having resolved `resolved`
+        // (xid, applied position), complete from `floor` up.
+        let copy_at = |at: u64, held: &[(&str, u64)], resolved: &[(&str, u64)], floor: u64| {
+            let mut lp = copy(5, Pos::commit(at));
+            lp.held_prepares = refs(held);
+            lp.resolved_prepares = refs(resolved);
+            lp.resolved_complete_above = floor;
+            lp
+        };
+        let pick =
+            |copies: &[(&str, LocalPartition)]| candidates(&map, &p, &survey(&records, copies));
+        // k = 2, R = 3: two answers. r2 at M holds x (reserved at 30), which r1 holds too.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], &[], 0)),
+            ("r2", copy_at(50, &[("x", 30)], &[], 0)),
+        ])
+        .unwrap();
+        assert_eq!(at.eligible, ["r2"]);
+        // r2 at M applied x's decide (at 45) while r1, at 40, still holds x: eligible. The feed
+        // passed over x's reserved seqno, so r1's position (40) is past it.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], &[], 0)),
+            ("r2", copy_at(50, &[], &[("x", 45)], 0)),
+        ])
+        .unwrap();
+        assert_eq!(at.eligible, ["r2"], "{}", at.why);
+        // An abort applied on M (at its own later seqno) counts the same (simp724).
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], &[], 0)),
+            ("r2", copy_at(50, &[], &[("x", 48)], 31)),
+        ])
+        .unwrap();
+        assert_eq!(at.eligible, ["r2"], "{}", at.why);
+        // r2 at M neither holds nor resolved x, and its list is complete from 0: it never
+        // got x. None eligible, x named with its holder.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], &[], 0)),
+            ("r2", copy_at(50, &[], &[], 0)),
+        ])
+        .unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(at.why.contains(r#"never got"#), "{}", at.why);
+        assert!(at.why.contains(r#""x" (held by r1)"#), "{}", at.why);
+        // Its list was swept past x's reserved seqno (complete from 47 up): unknown, so P
+        // waits rather than guess.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], &[], 0)),
+            ("r2", copy_at(50, &[], &[], 47)),
+        ])
+        .unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(at.why.contains("no longer reaches back"), "{}", at.why);
+        // r2 re-bootstrapped at 40, after x's decide: its list is complete from 41 up, with no
+        // row for x, which came in its copy (simp724's and cli692's finding): unknown, never
+        // "never got", so 4b-2 won't transfer it.
+        let at = pick(&[
+            ("r1", copy_at(35, &[("x", 30)], &[], 0)),
+            ("r2", copy_at(50, &[], &[], 41)),
+        ])
+        .unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(!at.why.contains("never got"), "{}", at.why);
+        assert!(at.why.contains("no longer reaches back"), "{}", at.why);
+        // Of two at M, the one holding or resolving the union.
+        let at = pick(&[
+            ("r1", copy_at(50, &[("x", 30), ("y", 33)], &[], 0)),
+            ("r2", copy_at(50, &[("y", 33)], &[], 0)),
+            ("r3", copy_at(40, &[("x", 30)], &[], 0)),
+        ])
+        .unwrap();
+        assert_eq!(at.eligible, ["r1"]);
+        // A share no counted copy holds (decided everywhere) plays no part.
+        let at = pick(&[
+            ("r1", copy_at(40, &[], &[], 0)),
+            ("r2", copy_at(50, &[], &[], 0)),
+        ])
+        .unwrap();
+        assert_eq!(at.eligible, ["r2"]);
     }
 
     /// Design §8's candidate rule: `R − k + 1` replicas answer in P's history, and only the

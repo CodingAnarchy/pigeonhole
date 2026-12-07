@@ -236,7 +236,7 @@ impl Node {
             if let Some(part) = service.part_opt() {
                 part.acks.configure(
                     crate::serve::acks::AckConfig::of(map, id, self.peers.replica_ack_timeout),
-                    || crate::serve::acks::feed_head(&part.db),
+                    || crate::serve::acks::settle_head(&part.db),
                 );
             }
         }
@@ -256,7 +256,7 @@ impl Node {
         let visible = db.visible_seqno();
         acks.configure(
             crate::serve::acks::AckConfig::of(map, id, self.peers.replica_ack_timeout),
-            || crate::serve::acks::feed_head(db),
+            || crate::serve::acks::settle_head(db),
         );
         acks.set_kick(Arc::clone(&self.fences.kick));
         // Every fallback it enters covers what an earlier run may have answered uncovered,

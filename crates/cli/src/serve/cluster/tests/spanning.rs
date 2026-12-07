@@ -1319,19 +1319,36 @@ fn a_share_prepared_before_a_move_holds_it_until_the_home_decides() {
     });
 }
 
-/// D335 PR 2a (the coordinator, after simp724's P1 on #2238): until PR 4 replicates
-/// prepares, a spanning transaction that writes and touches a partition whose map sets
-/// `replica_acks` is refused at its commit, before any prepare, and stays open; committed
-/// again opted down (`REPLICATION_MODE_ASYNC`), it's answered uncovered, `replica_acks` 0.
-/// A single-partition write there waits. PR 4 flips this test.
+/// D335 PR 4b (flips PR 2a's refusal, simp724's P1 on #2238): once the cluster adopts
+/// `replicated_prepares`, a spanning transaction that writes a partition whose map sets
+/// `replica_acks` commits covered. Its branch there votes yes only once the replica holds its
+/// prepare, and its home's decision row waits for its own acks. The replica's inert prepare
+/// goes with the decided commit's apply.
 #[test]
-fn a_spanning_transaction_on_a_partition_with_replica_acks_is_refused_unless_opted_down() {
+fn a_spanning_transaction_on_a_partition_with_replica_acks_commits_covered() {
     let t = Three::start(["", "", ""]);
     let [a, b, c] = t.ports;
     t.rt.block_on(async {
         // p2 (b's) gets a replica on c, and waits for one acknowledgement.
         super::replicas::set_replicas(a, "p2", &["c"]).await;
         super::replicas::set_acks(a, "p2", 1).await.unwrap();
+        eventually_within(
+            Duration::from_secs(30),
+            "replicated_prepares to be adopted",
+            async || {
+                client(a)
+                    .await
+                    .get_map(super::super::proto::GetMapRequest {})
+                    .await
+                    .is_ok_and(|m| {
+                        m.into_inner()
+                            .adopted_features
+                            .iter()
+                            .any(|f| f == crate::serve::cluster::REPLICATED_PREPARES_FEATURE)
+                    })
+            },
+        )
+        .await;
         // A write on p2 alone waits for c's copy: acknowledged once the copy follows.
         eventually_within(
             Duration::from_secs(30),
@@ -1349,37 +1366,316 @@ fn a_spanning_transaction_on_a_partition_with_replica_acks_is_refused_unless_opt
             },
         )
         .await;
-        // A spanning transaction homed on p2, writing p1 and p2: refused at its commit,
-        // nothing written, and still open.
+        // A spanning transaction homed on p2, writing p1 and p2: committed, covered.
         let id = begin_spanning(c, "zed").await.unwrap();
         txn_write(a, &id, vec![put_row("alice", "1")], None)
             .await
             .unwrap();
-        let e = commit_parts(b, &id, vec![put_row("zoe", "2")])
+        let commit = commit_parts(b, &id, vec![put_row("zoe", "2")])
             .await
-            .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::FailedPrecondition, "{e:?}");
-        assert!(e.message().contains("D335 PR 4"), "{e:?}");
-        for row in ["alice", "zoe"] {
-            assert_eq!(get_row(c, row).await.unwrap(), None, "{row}");
+            .unwrap()
+            .commit
+            .unwrap();
+        assert!(commit.seqno > 0, "{commit:?}");
+        assert_eq!(commit.replica_acks, 1, "{commit:?}");
+        for (row, v) in [("alice", "1"), ("zoe", "2")] {
+            assert_eq!(get_row(c, row).await.unwrap(), Some(v.as_bytes().to_vec()));
         }
-        // Committed again opted down: committed, and answered uncovered.
-        let reply = txns(b)
+        // c's copy of p2 held the prepare, and drops it with the decided commit.
+        eventually_within(
+            Duration::from_secs(30),
+            "c's copy of p2 to hold no prepare",
+            async || {
+                client(c)
+                    .await
+                    .status(super::super::proto::StatusRequest::default())
+                    .await
+                    .is_ok_and(|st| {
+                        st.into_inner().partitions.iter().any(|lp| {
+                            lp.id == "p2"
+                                && lp.role() == super::super::proto::PartitionRole::Replica
+                                && lp.held_prepares.is_empty()
+                        })
+                    })
+            },
+        )
+        .await;
+    });
+}
+
+/// D335 PR 4b (simp724's test, ICR 0149's amendment): a covered branch's share is on its
+/// replica before the branch votes, so a promote after the home's commit point keeps it.
+/// p2 (b's) has replicas on a and c at `replica_acks` 1; a transaction homed on p1 writes
+/// p1 and p2 and stops before its decides. The operator fences b and promotes c: b's share in doubt
+/// is one c holds, so the promote is COVERED. The home's decide then reaches c, whose
+/// promote made the held prepare a share in doubt, and c commits it.
+#[test]
+fn a_promoted_copy_completes_a_share_its_fenced_owner_held_in_doubt() {
+    promoted_copy_completes(false);
+}
+
+/// D335 PR 4b's MUST 3: as [`a_promoted_copy_completes_a_share_its_fenced_owner_held_in_doubt`],
+/// with the share prepared at `replica_acks` 0 (no vote waited for it) and still in doubt
+/// across a raise to 1. The raise settles only once c holds it (MUST 2's capture), and the
+/// covered promote then keeps it.
+#[test]
+fn a_share_prepared_at_k0_and_in_doubt_across_a_raise_survives_a_covered_promote() {
+    promoted_copy_completes(true);
+}
+
+/// Node `port`'s replica copy of p2.
+async fn copy_of(port: u16) -> Option<super::super::proto::LocalPartition> {
+    client(port)
+        .await
+        .status(super::super::proto::StatusRequest::default())
+        .await
+        .ok()?
+        .into_inner()
+        .partitions
+        .into_iter()
+        .find(|lp| lp.id == "p2" && lp.role() == super::super::proto::PartitionRole::Replica)
+}
+
+/// Node `port`'s own p2.
+async fn owned_p2(port: u16) -> Option<super::super::proto::LocalPartition> {
+    client(port)
+        .await
+        .status(super::super::proto::StatusRequest::default())
+        .await
+        .ok()?
+        .into_inner()
+        .partitions
+        .into_iter()
+        .find(|lp| lp.id == "p2" && lp.role() != super::super::proto::PartitionRole::Replica)
+}
+
+/// The two tests above; `raise`: prepared at k = 0, raised to 1 while in doubt. On leased
+/// nodes over [`three_way`](super::three_way) (p1 on a below "g", p2 on b to "m"), whose
+/// map's writer (a) takes a raise's second step, which a promote's coverage reads.
+fn promoted_copy_completes(raise: bool) {
+    use crate::serve::cluster::spanning::seams::Step;
+    use crate::serve::proto::{GetMapRequest, SetMapRequest};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    // No resolver pass before the test is done: the decide reaches p2 from its home.
+    let limits = crate::serve::config::Limits {
+        txn_resolve_delay: Duration::from_secs(3600),
+        ..crate::serve::server_tests::limits()
+    };
+    // Every node keeps a feed: the new owner's is read across the converted share's decide.
+    let (_stops, ports) =
+        super::replicas::three_leased_with([&rt, &rt, &rt], &dirs, limits, Some(16 << 20));
+    let [a, b, c] = [ports[0], ports[1], ports[2]];
+    // Raised and settled: the writer took the second step.
+    let settled = async |k: u32| {
+        eventually_why(
+            Duration::from_secs(30),
+            "the writer to finish setting replica_acks",
+            async || {
+                let m = client(a)
+                    .await
+                    .get_map(GetMapRequest {})
+                    .await
+                    .map_err(|e| format!("{e:?}"))?
+                    .into_inner();
+                let p = m.partitions.iter().find(|p| p.id == "p2");
+                if p.is_some_and(|p| p.replica_acks == k && p.replica_acks_failover.is_none()) {
+                    return Ok(());
+                }
+                let owner = owned_p2(b).await;
+                Err(format!(
+                    "map v{} {p:?}; b's p2: head {:?} settled {:?} in doubt {:?} acked {:?}",
+                    m.map_version,
+                    owner.as_ref().map(|lp| lp.feed_head),
+                    owner.as_ref().map(|lp| lp.acks_settled_version),
+                    owner.as_ref().map(|lp| lp.in_doubt_shares.clone()),
+                    owner.as_ref().map(|lp| lp.acked_position),
+                ))
+            },
+        )
+        .await;
+    };
+    rt.block_on(async {
+        // Writer terms, which a promote under replica_acks needs; retried while the nodes
+        // still take their peers' maps after starting.
+        eventually_why(Duration::from_secs(30), "writer terms on", async || {
+            let mut m = client(a)
+                .await
+                .get_map(GetMapRequest {})
+                .await
+                .map_err(|e| format!("{e:?}"))?
+                .into_inner();
+            let expected = m.map_version;
+            m.map_version += 1;
+            m.failover = true;
+            client(a)
+                .await
+                .set_map(SetMapRequest {
+                    force: false,
+                    expected_map_version: expected,
+                    map: Some(m),
+                    copies: Vec::new(),
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+        })
+        .await;
+        // Two replicas, so the promote leaves one for k = 1.
+        super::replicas::set_replicas(a, "p2", &["a", "c"]).await;
+        let k = u32::from(!raise);
+        super::replicas::set_acks(a, "p2", k).await.unwrap();
+        eventually_within(
+            Duration::from_secs(30),
+            "a write on p2 to reach its replicas, with prepares adopted",
+            async || {
+                let adopted = client(a)
+                    .await
+                    .get_map(GetMapRequest {})
+                    .await
+                    .is_ok_and(|m| {
+                        m.into_inner()
+                            .adopted_features
+                            .iter()
+                            .any(|f| f == crate::serve::cluster::REPLICATED_PREPARES_FEATURE)
+                    });
+                adopted
+                    && data(b)
+                        .await
+                        .mutate(super::super::proto::MutateRequest {
+                            writes: Some(put_row("hal", "1")),
+                            durability: 0,
+                            replication: 0,
+                        })
+                        .await
+                        .is_ok_and(|r| r.into_inner().commit.is_some_and(|c| c.replica_acks == k))
+                    && copy_of(a).await.is_some_and(|lp| {
+                        lp.replica_state() == super::super::proto::ReplicaState::Following
+                    })
+                    && copy_of(c).await.is_some_and(|lp| {
+                        lp.replica_state() == super::super::proto::ReplicaState::Following
+                    })
+            },
+        )
+        .await;
+        settled(k).await;
+        // Retried while p1's lease is still being granted after the start (Windows CI on
+        // #2375 began before it).
+        let mut id = String::new();
+        eventually_why(
+            Duration::from_secs(30),
+            "a spanning transaction to begin",
+            async || {
+                id = begin_spanning(a, "alice")
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(())
+            },
+        )
+        .await;
+        txn_write(
+            a,
+            &id,
+            vec![put_row("alice", "1"), put_row("hank", "2")],
+            None,
+        )
+        .await
+        .unwrap();
+        // Every branch voted (at k = 1, p2's once a replica held its share), the home's row
+        // committed.
+        let (pause, commit) = paused_commit(a, &id, Step::Decide).await;
+        if raise {
+            // The raise captures the share in doubt: it settles once a replica holds it.
+            super::replicas::set_acks(a, "p2", 1).await.unwrap();
+            settled(1).await;
+        }
+        // c holds the share (at k = 1 the vote needed one of a and c).
+        eventually_why(
+            Duration::from_secs(30),
+            "c's copy to hold the share",
+            async || {
+                let copy = copy_of(c).await;
+                if copy
+                    .as_ref()
+                    .is_some_and(|lp| lp.held_prepares.iter().any(|h| h.xid == id))
+                {
+                    return Ok(());
+                }
+                Err(format!("{copy:?}"))
+            },
+        )
+        .await;
+        let owner = owned_p2(b).await;
+        assert!(
+            owner
+                .as_ref()
+                .is_some_and(|lp| lp.in_doubt_shares.iter().any(|s| s.xid == id)),
+            "p2's share isn't in doubt on b: {owner:?}"
+        );
+        set_fence(b, "p2", true).await;
+        let r = super::super::promote::promote(
+            &super::replicas::args_at(a),
+            "p2",
+            "c",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            r.document
+                .get("coverage")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("covered")),
+            "{:?}",
+            r.document
+        );
+        // #2375: a feed of the new owner from here delivers the converted share's decided
+        // commit once. The stamp's open logged its prepare with the feed on; without it, the
+        // feed found the commit's share missing and expired.
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{c}"))
+            .unwrap()
+            .connect()
             .await
-            .commit(super::super::proto::TxnCommitRequest {
-                txn_id: id,
-                rows: vec![put_row("zoe", "2")],
-                replication: super::super::proto::ReplicationMode::Async as i32,
+            .unwrap();
+        let mut sub = crate::serve::proto::feed_client::FeedClient::new(channel)
+            .subscribe(crate::serve::proto::SubscribeRequest {
+                tables: vec!["users".into()],
+                ..Default::default()
             })
             .await
             .unwrap()
             .into_inner();
-        let commit = reply.commit.unwrap();
-        assert!(commit.seqno > 0, "{commit:?}");
-        assert_eq!(commit.replica_acks, 0, "{commit:?}");
-        for (row, v) in [("alice", "1"), ("zoe", "2")] {
-            assert_eq!(get_row(c, row).await.unwrap(), Some(v.as_bytes().to_vec()));
+        // The decides go on, p2's now to c.
+        pause.go.send(false).unwrap();
+        let _ = commit.await.unwrap();
+        eventually_within(
+            Duration::from_secs(30),
+            "the share to be committed on c",
+            async || get_row(a, "hank").await.ok().flatten() == Some(b"2".to_vec()),
+        )
+        .await;
+        assert_eq!(get_row(a, "alice").await.unwrap(), Some(b"1".to_vec()));
+        let mut mine = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), sub.message()).await {
+                Ok(Ok(Some(ev))) => mine += usize::from(ev.xid == id.as_bytes()),
+                Ok(Err(e)) => panic!("the new owner's feed across the decide: {e:?}"),
+                _ => break,
+            }
         }
+        assert_eq!(
+            mine, 1,
+            "the converted share's commit in the new owner's feed"
+        );
+        let owned = owned_p2(c).await;
+        assert!(
+            owned
+                .as_ref()
+                .is_some_and(|lp| lp.in_doubt_shares.is_empty()),
+            "{owned:?}"
+        );
     });
 }
 

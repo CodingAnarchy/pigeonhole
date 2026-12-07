@@ -411,9 +411,9 @@ pub(crate) async fn promote(
 ///   moving: the copy is waited for (`timeout`, else [`ACK_WAIT`]) until it applied through
 ///   it. Not its acked position (#2333): that's the frontier of the streams attached now,
 ///   which falls when the replica that acknowledged the newest writes detaches, so a copy
-///   behind it would pass as COVERED. Its in-doubt shares refuse it: until D335 PR 4 replicas don't hold
-///   prepares, so the promote would drop them (simp724's S3). So does a fallback it
-///   answered writes in without their acks.
+///   behind it would pass as COVERED. A share it holds in doubt that the copy doesn't hold
+///   (`held_prepares`, D335 PR 4b) refuses it: the promote would drop it (simp724's S3).
+///   So does a fallback it answered writes in without their acks.
 /// - **Otherwise** (the owner unreachable, closed, or fenced for its lease: what it
 ///   acknowledged isn't known or isn't final), the candidate rule decides, as the writer's
 ///   failover does: `to` must be a replica at M, and a majority must know P clear.
@@ -464,24 +464,6 @@ async fn covered(
     if let Some(lp) = owner
         .filter(|lp| lp.state() == S::Fenced && lp.fence_reason() == proto::FenceReason::Operator)
     {
-        if lp.in_doubt > 0 {
-            // Forced, the event names the shares dropped, as a failover's does (feed1248's
-            // N2 on #2305).
-            return refuse(
-                format!(
-                    "node {:?} holds {} transaction share(s) of {} in doubt (oldest {}): \
-                     replicas don't hold prepares yet, so the promote would drop them. Decide \
-                     them first (phdb cluster txn-decide)",
-                    p.node, lp.in_doubt, p.id, lp.in_doubt_oldest_xid
-                ),
-                None,
-            )
-            .map(|c| Checked {
-                in_doubt_xids: lp.in_doubt_shares.iter().map(|s| s.xid.clone()).collect(),
-                in_doubt_count: u64::from(lp.in_doubt),
-                ..c
-            });
-        }
         if let Some(from) = &lp.degraded_from {
             let from = Pos::from(from);
             return refuse(
@@ -511,14 +493,47 @@ async fn covered(
         let wait = timeout.unwrap_or(ACK_WAIT);
         let since = tokio::time::Instant::now();
         loop {
-            let at = row_on(args, to_url, &p.id)
-                .await?
-                .and_then(|lp| lp.replica_applied_position)
+            let row = row_on(args, to_url, &p.id).await?;
+            let at = row
                 .as_ref()
+                .and_then(|lp| lp.replica_applied_position.as_ref())
                 .map(Pos::from)
                 .unwrap_or_default();
+            // D335 PR 4b: the owner's shares in doubt the copy doesn't hold, read in the same
+            // answer as its position. The owner's in-doubt list is from an earlier read, so a
+            // share decided since may show here as lacking though the copy applied its
+            // commit: the promote then refuses, the safe outcome, and its owner (fenced, alive)
+            // still holds it (cli692 on #2375). Its fence keeps the owner from preparing more.
+            // Forced, the event names them, as a failover's does (feed1248's N2 on #2305).
+            let held = row.map(|lp| lp.held_prepares).unwrap_or_default();
+            let lacks: Vec<String> = lp
+                .in_doubt_shares
+                .iter()
+                .filter(|s| !held.iter().any(|h| h.xid == s.xid))
+                .map(|s| s.xid.clone())
+                .collect();
+            let naming = |c: Checked| Checked {
+                in_doubt_count: lacks.len() as u64,
+                in_doubt_xids: lacks.clone(),
+                ..c
+            };
             if at >= target {
-                return ok(Coverage::Covered);
+                if lacks.is_empty() {
+                    return ok(Coverage::Covered);
+                }
+                return refuse(
+                    format!(
+                        "node {:?} holds {} transaction share(s) of {} in doubt that node \
+                         {to:?}'s copy doesn't hold (first {}), so the promote would drop \
+                         them. Decide them first (phdb cluster txn-decide)",
+                        p.node,
+                        lacks.len(),
+                        p.id,
+                        lacks[0]
+                    ),
+                    None,
+                )
+                .map(naming);
             }
             if since.elapsed() > wait {
                 return refuse(
@@ -530,7 +545,8 @@ async fn covered(
                         failover::shown(target)
                     ),
                     Some(failover::past(at)),
-                );
+                )
+                .map(naming);
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
