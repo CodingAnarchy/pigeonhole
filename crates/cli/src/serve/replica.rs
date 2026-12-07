@@ -471,6 +471,10 @@ fn pump(
         } else {
             caught_up = true;
         }
+        // #2385: the stamp is read before the frontier, so every commit durable at the
+        // stamp is at or below it. Not at the send: a batch `send_within` holds for room
+        // would read fresher by the hold (cli692's read).
+        let frontier_cut_us = stamp_now_us(db);
         let batch = proto::ReplicationBatch {
             events,
             // The durable frontier, which this feed can deliver up to, not the visible
@@ -480,13 +484,62 @@ fn pump(
             // The catalog at the feed's position, after these events (#1853 part C2).
             catalog_digest: feed.catalog_digest(),
             event_n,
+            frontier_cut_us,
         };
-        if !send_within(tx, batch, idle)? {
+        // #2385 (cli692's (1) on #2392): a batch held for room is cut again before it goes,
+        // the stamp first as at the cut, so no stamp counts a hold.
+        let recut = |b: &mut proto::ReplicationBatch| {
+            b.frontier_cut_us = stamp_now_us(db);
+            b.primary_seqno = db.replication_frontier();
+        };
+        if !send_within(tx, batch, idle, recut)? {
             // The replica went away.
             return Ok(());
         }
     }
 }
+
+/// The owner's wall clock in microseconds since the Unix epoch, for a batch's
+/// `frontier_cut_us` (#2385); at least 1, as 0 means an owner that doesn't stamp. Under
+/// `cfg(test)`, shifted by the step [`STAMP_SKEW`] holds for `db`'s path (an owner whose
+/// clock stepped), or 0 under a path in [`UNSTAMPED`].
+fn stamp_now_us(db: &Pigeonhole) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+    #[cfg(test)]
+    if UNSTAMPED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|d| db.path().starts_with(d))
+    {
+        return 0;
+    }
+    #[cfg(test)]
+    let now = {
+        let skew = STAMP_SKEW
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(d, _)| db.path().starts_with(d))
+            .map_or(0, |&(_, s)| s);
+        now.saturating_add_signed(skew)
+    };
+    #[cfg(not(test))]
+    let _ = db;
+    now.max(1)
+}
+
+/// Fault seam (#2385): owners whose database is under a path here stamp their batches
+/// shifted by its microseconds, as a wall clock stepped forward (positive) or back.
+#[cfg(test)]
+pub(crate) static STAMP_SKEW: Mutex<Vec<(PathBuf, i64)>> = Mutex::new(Vec::new());
+
+/// Fault seam (#2385): owners whose database is under a path here send no stamp, as a
+/// 1.3.x owner doesn't.
+#[cfg(test)]
+pub(crate) static UNSTAMPED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// The longest a follower waits between tries while its replica's buffer is full.
 const SEND_RETRY: Duration = Duration::from_millis(5);
@@ -510,6 +563,7 @@ fn send_within(
     tx: &mpsc::Sender<Result<proto::ReplicationBatch, ApiError>>,
     batch: proto::ReplicationBatch,
     idle: Duration,
+    mut recut: impl FnMut(&mut proto::ReplicationBatch),
 ) -> Result<bool, ApiError> {
     let deadline = Instant::now() + idle;
     let mut item = Ok(batch);
@@ -528,6 +582,9 @@ fn send_within(
                 item = back;
                 std::thread::sleep(retry);
                 retry = next_retry(retry);
+                if let Ok(b) = &mut item {
+                    recut(b);
+                }
             }
         }
     }
@@ -621,9 +678,10 @@ struct Status {
     /// that stops says where).
     bootstrap_phase: &'static str,
     bootstrap_bytes: u64,
-    /// A cluster replica copy's freshness (D328), on its own clock: the arrival of the
-    /// newest message whose `primary_seqno` (the owner's durable frontier at its send) the
-    /// copy has applied through. So the copy then held every commit the owner had made
+    /// A cluster replica copy's freshness (D328), on its own clock: when the owner's
+    /// frontier was current for the newest message whose `primary_seqno` (the owner's
+    /// durable frontier at its send) the copy has applied through, never later than that
+    /// message's arrival (its owner's stamp on the stream's [`OwnerClock`], #2385). So the copy then held every commit the owner had made
     /// durable when that message left, whether or not it said `caught_up`, and under
     /// sustained writes it keeps moving (simp724's note on #1974, D330's M2). The owner
     /// sends a message at least once a second while idle, so it ages from the moment the
@@ -663,6 +721,91 @@ impl Status {
             }
             self.fresh_at = Some(self.fresh_at.map_or(at, |f| f.max(at)));
             self.pending_fresh.pop_front();
+        }
+    }
+}
+
+/// How long [`OwnerClock`]'s samples count toward its offset (#2385).
+const OFFSET_WINDOW: Duration = Duration::from_secs(30);
+
+/// How fast [`OwnerClock`]'s offset may rise, in parts per million of the time since it was
+/// last set: NTP's maximum slew, so no real offset between two clocks rises faster (#2385).
+const OFFSET_RISE_PPM: u64 = 500;
+
+/// A follow stream's estimate of when, on this replica's clock, its owner's stamps
+/// (`ReplicationBatch.frontier_cut_us`) were made (#2385, ICR 0112's amendment).
+///
+/// A batch is fresh as of `stamp + offset`. Each sample is `arrival - stamp`, its arrival
+/// taken when the loop gets to the batch, so any delay, in the network, in the replica's
+/// runtime or behind an apply, only raises it. The offset is the smallest sample of the
+/// last [`OFFSET_WINDOW`], with the batch's own sample counted first, and it rises no faster
+/// than [`OFFSET_RISE_PPM`], so a replica starved for a whole window can't raise it either.
+/// That makes `stamp + offset` no later than the arrival of the batch, or of any earlier one
+/// on the stream, moved forward by its time since at no more than the drift bound: a stall
+/// never makes the copy look fresher than its fastest sample says (the ICR's argument).
+///
+/// One per stream: the owner's clock means nothing across a reconnect, a restart or a
+/// failover.
+#[derive(Debug)]
+struct OwnerClock {
+    /// This clock's zero: arrivals and offsets are in microseconds since it.
+    base: Instant,
+    /// The window's samples that could still be its smallest: `(arrival, sample)`,
+    /// arrivals and samples both rising.
+    window: std::collections::VecDeque<(Instant, i64)>,
+    /// The offset last used, and when.
+    offset: Option<(i64, Instant)>,
+}
+
+impl OwnerClock {
+    fn new(base: Instant) -> Self {
+        Self {
+            base,
+            window: std::collections::VecDeque::new(),
+            offset: None,
+        }
+    }
+
+    /// When the owner's frontier, stamped `stamp` (its wall clock's microseconds), was
+    /// current, on this replica's clock, for a batch that arrived at `arrival`: never later
+    /// than `arrival`. `None` if that's before this clock's zero by more than an `Instant`
+    /// can say.
+    fn fresh_at(&mut self, stamp: u64, arrival: Instant) -> Option<Instant> {
+        let stamp = i64::try_from(stamp).unwrap_or(i64::MAX);
+        let since = arrival.saturating_duration_since(self.base);
+        let arrived = i64::try_from(since.as_micros()).unwrap_or(i64::MAX);
+        let sample = arrived.saturating_sub(stamp);
+        while self.window.back().is_some_and(|&(_, s)| s >= sample) {
+            self.window.pop_back();
+        }
+        self.window.push_back((arrival, sample));
+        while self
+            .window
+            .front()
+            .is_some_and(|&(at, _)| arrival.saturating_duration_since(at) > OFFSET_WINDOW)
+        {
+            self.window.pop_front();
+        }
+        // This batch's own sample is in the window, so the minimum is at most it.
+        let smallest = self.window.front().map_or(sample, |&(_, s)| s);
+        let offset = match self.offset {
+            Some((last, at)) => {
+                let elapsed = arrival.saturating_duration_since(at).as_micros();
+                let rise = u64::try_from(elapsed)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(OFFSET_RISE_PPM)
+                    / 1_000_000;
+                smallest.min(last.saturating_add(i64::try_from(rise).unwrap_or(i64::MAX)))
+            }
+            None => smallest,
+        };
+        self.offset = Some((offset, arrival));
+        let at = stamp.saturating_add(offset);
+        match u64::try_from(at) {
+            Ok(after) => self.base.checked_add(Duration::from_micros(after)),
+            Err(_) => self
+                .base
+                .checked_sub(Duration::from_micros(at.unsigned_abs())),
         }
     }
 }
@@ -816,6 +959,12 @@ pub(crate) static FAIL_PROMOTE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// promote while it's listed drops what it held unapplied.
 #[cfg(test)]
 pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The tests' hold seam (#2281): a replica copy whose database is under one of these
+/// directories takes this much longer over each apply, its thread blocked as a slow inline
+/// apply blocks it: a copy that applies more slowly than its owner's messages arrive.
+#[cfg(test)]
+pub(crate) static SLOW_APPLIES: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
 
 /// The tests' fault seam: a replica copy on the node over one of these directories finds
 /// its owner's stream ended while it waits for the next message, as when the owner's
@@ -1854,8 +2003,25 @@ impl Replica {
         // the loop got to it after an apply or a stall (#2162 item 1: a stall of D made a
         // copy look D fresher than it was).
         let mut waited_at = Instant::now();
+        // #2385: what the copy's freshness takes from a batch. Its owner's stamp, on this
+        // stream's estimate of the owner's clock; or, from an owner that doesn't stamp
+        // (1.3.x), the end of the wait before the last one. Whatever reaches the copy while
+        // it applies is read at the next wait's end, the connection being a task on this
+        // thread's runtime, so `waited_at` can be later than it arrived; it can't have been
+        // waiting when the wait before ended, or it would have been read then.
+        let mut owner_clock = OwnerClock::new(waited_at);
+        let mut before_wait = waited_at;
+        // Whether the stream has had a batch read after a wait. Until then every sample may
+        // be late, by a backlog in the socket, and so may the wait before: the copy's
+        // freshness stays where it was (cli692's should-fix on #2392). A batch the owner held
+        // for room is cut again before it goes (`send_within`), so no sample counts that
+        // hold; at a stream's start the copy waits on an empty pipeline, so its first batch
+        // opens this. `caught_up` isn't asked for: under sustained writes it can stay false,
+        // which would hold a reconnected copy stale while it's milliseconds behind.
+        let mut prompt = false;
         'follow: loop {
             let queued = peeked.take().or_else(|| ready(&mut stream));
+            let waited = queued.is_none();
             let (next, at) = match queued {
                 Some(m) => (m, waited_at),
                 None => {
@@ -1900,6 +2066,7 @@ impl Replica {
                             }
                         }
                     };
+                    before_wait = waited_at;
                     waited_at = Instant::now();
                     (m, waited_at)
                 }
@@ -1924,10 +2091,21 @@ impl Replica {
                     return halt;
                 }
             };
+            prompt |= waited;
+            let fresh = if batch.frontier_cut_us == 0 {
+                Some(before_wait)
+            } else {
+                owner_clock.fresh_at(batch.frontier_cut_us, Instant::now())
+            }
+            .filter(|_| prompt);
             {
                 let mut s = self.status();
                 s.primary_seqno = s.primary_seqno.max(batch.primary_seqno);
-                s.heard(batch.primary_seqno, at);
+                // None: no prompt batch on the stream yet, or a stamp too far back for an
+                // `Instant`. The frontier is left unheard, so the copy only looks staler.
+                if let Some(fresh) = fresh {
+                    s.heard(batch.primary_seqno, fresh);
+                }
             }
             let quiet = batch.events.is_empty();
             for (i, bytes) in batch.events.iter().enumerate() {
@@ -2273,7 +2451,18 @@ impl Replica {
         let seen = events.len();
         let db = db.clone();
         let rearm = self.ranges.pending().then(|| db.clone());
+        #[cfg(test)]
+        let slow = SLOW_APPLIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(d, _)| db.path().starts_with(d))
+            .map(|(_, d)| *d);
         let apply = move || {
+            #[cfg(test)]
+            if let Some(d) = slow {
+                std::thread::sleep(d);
+            }
             let token = events.last().map(|e| e.token().clone());
             match token {
                 Some(t) => db.apply_replicated(&events, &t),
@@ -2898,7 +3087,7 @@ mod tests {
         tx.try_send(Ok(proto::ReplicationBatch::default())).unwrap();
         let idle = Duration::from_millis(40);
         let t = Instant::now();
-        let e = send_within(&tx, proto::ReplicationBatch::default(), idle).unwrap_err();
+        let e = send_within(&tx, proto::ReplicationBatch::default(), idle, |_| {}).unwrap_err();
         let took = t.elapsed();
         assert_eq!(e.code, "DeadlineExceeded", "{e:?}");
         assert!(took >= idle, "{took:?}");
@@ -2907,27 +3096,146 @@ mod tests {
             "{took:?}"
         );
 
-        // Room made while it waits: the batch goes.
+        // Room made while it waits: the batch goes, cut again after the hold (#2385,
+        // cli692's (1) on #2392): its stamp and frontier are from when it went, so no
+        // replica's sample counts the hold.
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(Ok(proto::ReplicationBatch::default())).unwrap();
+        let begun = Instant::now();
         let taker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             let first = rx.blocking_recv();
             (first, rx)
         });
-        let sent = send_within(
-            &tx,
-            proto::ReplicationBatch {
-                primary_seqno: 7,
-                ..Default::default()
-            },
-            Duration::from_secs(10),
-        )
-        .unwrap();
+        let batch = proto::ReplicationBatch {
+            primary_seqno: 7,
+            frontier_cut_us: 1,
+            caught_up: true,
+            ..Default::default()
+        };
+        let recut = |b: &mut proto::ReplicationBatch| {
+            b.frontier_cut_us = u64::try_from(begun.elapsed().as_micros()).unwrap();
+            b.primary_seqno = 8;
+        };
+        let sent = send_within(&tx, batch.clone(), Duration::from_secs(10), recut).unwrap();
         assert!(sent);
         let (first, mut rx) = taker.join().unwrap();
         assert!(first.is_some());
-        assert_eq!(rx.blocking_recv().unwrap().unwrap().primary_seqno, 7);
+        let went = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(went.primary_seqno, 8);
+        assert!(went.frontier_cut_us >= 20_000, "{}", went.frontier_cut_us);
+        // What the cut said of the feed stays.
+        assert!(went.caught_up);
+
+        // Room at once: sent as cut.
+        let mut recuts = 0;
+        assert!(send_within(&tx, batch, Duration::from_secs(10), |_| recuts += 1).unwrap());
+        assert_eq!(recuts, 0);
+        let went = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!((went.primary_seqno, went.frontier_cut_us), (7, 1));
+    }
+
+    /// An owner's wall clock at the copy's `t` microseconds since `base`, as
+    /// [`OwnerClock`]'s tests stamp: an epoch well past 2026.
+    const WALL: u64 = 1_800_000_000_000_000;
+
+    fn us(us: u64) -> Duration {
+        Duration::from_micros(us)
+    }
+
+    /// #2385 (cli692's note 1): a batch's own sample counts before its freshness is taken,
+    /// so `stamp + offset` is never past its arrival, an owner's clock stepping forward
+    /// included: the old offset with the stepped stamp would read a second fresher.
+    #[test]
+    fn an_owner_clocks_freshness_is_never_past_the_batchs_arrival() {
+        let base = Instant::now();
+        let mut clock = OwnerClock::new(base);
+        for i in 0..100u64 {
+            let cut = i * 10_000;
+            let step = if i >= 50 { 1_000_000 } else { 0 };
+            let arrival = base + us(cut + 100);
+            let fresh = clock.fresh_at(WALL + cut + step, arrival).unwrap();
+            assert!(fresh <= arrival, "batch {i}: {fresh:?} past {arrival:?}");
+            assert!(
+                arrival - fresh <= us(100),
+                "batch {i}: {:?}",
+                arrival - fresh
+            );
+        }
+    }
+
+    /// #2385: a copy whose reads are all late, for longer than the window, can't raise its
+    /// offset faster than the drift bound: it stays as fresh as its last prompt read said,
+    /// not as its late reads would (a plain window minimum would rise to them after 30 s).
+    #[test]
+    fn an_owner_clocks_offset_rises_no_faster_than_drift_however_late_the_reads() {
+        let base = Instant::now();
+        let mut clock = OwnerClock::new(base);
+        // A prompt read: 100 µs after the cut.
+        clock.fresh_at(WALL, base + us(100)).unwrap();
+        for i in 1..=600u64 {
+            let cut = i * 100_000;
+            // Every read 200 ms late, for 60 s.
+            let fresh = clock
+                .fresh_at(WALL + cut, base + us(cut + 200_000))
+                .unwrap();
+            let past_cut = fresh.saturating_duration_since(base + us(cut + 100));
+            // The rise since the prompt read, at most.
+            let allowed = us((cut + 200_000) * OFFSET_RISE_PPM / 1_000_000 + 1);
+            assert!(past_cut <= allowed, "batch {i}: {past_cut:?} > {allowed:?}");
+        }
+    }
+
+    /// #2385 (cli692's note 2): an owner's clock stepped back makes its stamps earlier while
+    /// the offset rises only at the drift bound: the copy reads staler by the step, the safe
+    /// direction, until the window has dropped the samples before it and the offset has
+    /// risen by it (30 s and 2000 s for a second), then as fresh as before.
+    #[test]
+    fn an_owner_clock_stepped_back_reads_staler_until_the_offset_catches_up() {
+        let base = Instant::now();
+        let mut clock = OwnerClock::new(base);
+        let stale = |clock: &mut OwnerClock, t: u64, step: u64| {
+            let arrival = base + us(t + 100);
+            arrival - clock.fresh_at(WALL + t - step, arrival).unwrap()
+        };
+        assert!(stale(&mut clock, 1_000_000, 0) <= us(100));
+        let step = 1_000_000;
+        for s in 2..=2_200u64 {
+            let lag = stale(&mut clock, s * 1_000_000, step);
+            // The pre-step sample (at 1 s) holds the window's minimum for 30 s; the rise
+            // starts once it ages out, at 32 s.
+            let risen = s.saturating_sub(31) * 1_000_000 * OFFSET_RISE_PPM / 1_000_000;
+            if risen + 1_000 < step {
+                assert!(lag >= us(step - risen - 1_000), "at {s} s: {lag:?}");
+            } else if risen > step + 1_000 {
+                assert!(lag <= us(1_000), "at {s} s: {lag:?}");
+            }
+        }
+    }
+
+    /// #2385: an owner's clock that drifts within the bound is followed: running slow (the
+    /// offset rising) the copy reads staler by at most the window's drift, and running fast
+    /// as fresh as each batch's arrival.
+    #[test]
+    fn an_owner_clock_drifting_within_the_bound_is_followed() {
+        for ppm in [400i64, -400] {
+            let base = Instant::now();
+            let mut clock = OwnerClock::new(base);
+            for s in 0..3_600u64 {
+                let t = s * 1_000_000;
+                let drift = i64::try_from(t).unwrap() * ppm / 1_000_000;
+                let stamp = (WALL + t).checked_add_signed(-drift).unwrap();
+                let arrival = base + us(t + 100);
+                let fresh = clock.fresh_at(stamp, arrival).unwrap();
+                assert!(fresh <= arrival, "{ppm} ppm at {s} s");
+                // A window's worth of 400 ppm: 12 ms.
+                assert!(
+                    arrival - fresh <= us(13_000),
+                    "{ppm} ppm at {s} s: {:?}",
+                    arrival - fresh
+                );
+            }
+        }
     }
 
     fn status() -> Status {
