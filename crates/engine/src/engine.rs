@@ -2603,7 +2603,7 @@ impl Engine {
         self.inner.shared.clock.seed_ts(max_ts);
         self.inner.shared.refuse_blocking_on_driver("commit")?;
         self.inner
-            .commit_blocking_with(batch, Some(Durability::GroupSync), xid)
+            .commit_blocking_with(batch, Some(Durability::Buffered), xid)
     }
 
     /// Appends a replicated prepare's inert row, or with `None` its delete, to a replicated
