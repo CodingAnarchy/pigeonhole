@@ -449,12 +449,15 @@ impl Coverage {
 }
 
 /// The replica a down partition fails over to, and what the failover can claim.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Choice {
     pub(crate) to: String,
     /// [`Coverage::Unspecified`] when it finishes a pending promote: that promote's event
     /// already says.
     pub(crate) coverage: Coverage,
+    /// D335 PR 4b-2: the shares `to` never got, as a counted copy's survey answer holds
+    /// them, which its stamp transfers before the promote.
+    pub(crate) transfers: Vec<proto::HeldPrepare>,
 }
 
 /// What a failover of `p` can claim, from the survey's records of its fallback at its epoch
@@ -535,14 +538,28 @@ pub(crate) fn shown(p: Pos) -> String {
 }
 
 /// Design §8's candidate rule for a covered partition: the replicas at M that can take it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AtM {
     /// The highest applied position among the counted answers.
     pub(crate) m: Pos,
     /// The replicas at M that pass D330's other checks, in map order.
     pub(crate) eligible: Vec<String>,
+    /// D335 PR 4b-2: per eligible replica that never got some union shares, those shares as
+    /// a counted copy answered them, to transfer at its stamp.
+    pub(crate) transfers: Vec<(String, Vec<proto::HeldPrepare>)>,
     /// Why none does, when `eligible` is empty.
     pub(crate) why: String,
+}
+
+impl AtM {
+    /// The shares eligible replica `to` takes by transfer at its stamp (none for most).
+    pub(crate) fn transfers_to(&self, to: &str) -> Vec<proto::HeldPrepare> {
+        self.transfers
+            .iter()
+            .find(|(r, _)| r == to)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Why the candidate rule has too few answers.
@@ -652,6 +669,7 @@ pub(crate) fn candidates(
     }
     let mut at_m = Vec::new();
     let mut eligible = Vec::new();
+    let mut transfers = Vec::new();
     let mut why = Vec::new();
     for (r, lp, st) in counted.iter().filter(|(_, lp, _)| applied(lp) == m) {
         at_m.push(r.as_str());
@@ -678,19 +696,47 @@ pub(crate) fn candidates(
             {
                 continue;
             }
-            let named = format!("{x:?} (held by {h})");
             if *s >= lp.resolved_complete_above {
-                lacks.push(named);
+                lacks.push((*x, *s, *h));
             } else {
-                unknown.push(named);
+                unknown.push(format!("{x:?} (held by {h})"));
             }
         }
-        if !lacks.is_empty() {
-            why.push(format!(
-                "{r}: never got prepared transaction share(s) {} that another replica holds, \
-                 which promoting it would drop though their transactions may commit",
-                lacks.join(", ")
-            ));
+        // Unknown first: a share M may have applied is never transferred (it could commit
+        // twice).
+        if unknown.is_empty() && !lacks.is_empty() {
+            // D335 PR 4b-2: a share M never got moves with the promote, from a counted copy's
+            // answer in this survey (the answer's history and epoch counted it), if its
+            // checksum holds. A share no answer carries (past the holder's in-doubt byte cap,
+            // or a node before 1.4.0) keeps P down, named.
+            let mut moved = Vec::new();
+            let mut missing = Vec::new();
+            for (x, s, h) in &lacks {
+                let answer = counted
+                    .iter()
+                    .flat_map(|(_, lp, _)| &lp.held_prepare_shares)
+                    .find(|hp| {
+                        hp.xid == *x
+                            && hp.seqno == *s
+                            && super::prepare_transfer::verified(hp).is_ok()
+                    });
+                match answer {
+                    Some(hp) => moved.push(hp.clone()),
+                    None => missing.push(format!("{x:?} (held by {h})")),
+                }
+            }
+            if !missing.is_empty() {
+                why.push(format!(
+                    "{r}: never got prepared transaction share(s) {} that another replica \
+                     holds, and no surveyed replica answered their shares to transfer (past its \
+                     --txn-max-in-doubt-wal-bytes, or a node before 1.4.0), so promoting it would \
+                     drop them though their transactions may commit",
+                    missing.join(", ")
+                ));
+                continue;
+            }
+            transfers.push(((*r).clone(), moved));
+            eligible.push((*r).clone());
             continue;
         }
         if !unknown.is_empty() {
@@ -708,6 +754,7 @@ pub(crate) fn candidates(
     Ok(AtM {
         m,
         eligible,
+        transfers,
         why: format!(
             "replica {} holds the newest writes, at {}, but {}",
             at_m.join(" and "),
@@ -798,6 +845,7 @@ pub(crate) fn qualify(
             return Ok(Choice {
                 to: e.to.clone(),
                 coverage: Coverage::Unspecified,
+                transfers: Vec::new(),
             });
         }
     }
@@ -826,6 +874,7 @@ pub(crate) fn qualify(
                     .map(|to| Choice {
                         to: to.clone(),
                         coverage,
+                        transfers: at.transfers_to(to),
                     })
                     .ok_or(at.why);
             }
@@ -943,8 +992,12 @@ pub(crate) fn qualify(
             best = Some((lp.replica_applied_seqno, r.clone()));
         }
     }
-    best.map(|(_, to)| Choice { to, coverage })
-        .ok_or_else(|| format!("no fresh replica ({})", why.join("; ")))
+    best.map(|(_, to)| Choice {
+        to,
+        coverage,
+        transfers: Vec::new(),
+    })
+    .ok_or_else(|| format!("no fresh replica ({})", why.join("; ")))
 }
 
 /// A partition the writer finds down: its map entry, and when its owner's grant here ran
@@ -1126,14 +1179,15 @@ impl Node {
                 None => s.push((self.dir.clone(), 1)),
             }
         }
+        // D335 PR 4b-2: with the replica copies' held prepares' shares, for a transfer.
         let mut statuses: HashMap<String, NodeStatus> = self
-            .survey(&map)
+            .survey_shares(&map)
             .await
             .into_iter()
             .filter_map(|(id, st)| st.map(|st| (id, st)))
             .collect();
         let node = Arc::clone(self);
-        if let Ok(mine) = tokio::task::spawn_blocking(move || node.status()).await {
+        if let Ok(mine) = tokio::task::spawn_blocking(move || node.status_with_shares()).await {
             statuses.insert(self.id.clone(), mine);
         }
         // The survey took time: still the writer, with its lease, at the same map (simp724's
@@ -1223,7 +1277,15 @@ impl Node {
         // The ones the survey left blocked are due again as above, or on a map change.
         due.retain(|(id, _)| blocked.contains_key(id));
         self.failovers.note_surveyed(due, map.map_version);
-        let Some((d, Choice { to, coverage })) = chosen else {
+        let Some((
+            d,
+            Choice {
+                to,
+                coverage,
+                transfers,
+            },
+        )) = chosen
+        else {
             self.failovers.set_blocked(blocked);
             return;
         };
@@ -1235,6 +1297,7 @@ impl Node {
             in_doubt_xids: d.in_doubt_xids,
             in_doubt_count: d.in_doubt_count,
             coverage,
+            transfers,
         };
         match promote::run(&ops, &map, &d.p.id, &to, &how).await {
             Ok(done) => {
@@ -1455,9 +1518,9 @@ impl Promoter for NodeOps {
         let node = self.node()?;
         let map = node.get_map().map_err(|e| Failure::usage(&e.message))?;
         let mut statuses: HashMap<String, Option<NodeStatus>> =
-            node.survey(&map).await.into_iter().collect();
+            node.survey_shares(&map).await.into_iter().collect();
         let own = Arc::clone(&node);
-        let mine = tokio::task::spawn_blocking(move || own.status())
+        let mine = tokio::task::spawn_blocking(move || own.status_with_shares())
             .await
             .map_err(|e| Failure::usage(&e.to_string()))?;
         statuses.insert(node.id.clone(), Some(mine));
@@ -2104,6 +2167,89 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(at.eligible, ["r2"]);
+    }
+
+    /// D335 PR 4b-2 (ICR 0149's amendment): a copy at M that never got a share another
+    /// counted copy holds takes it by transfer, from that copy's answer in this survey, when
+    /// its checksum holds. Without a valid answer (past the holder's cap, an older node, a
+    /// corrupted share) P waits, naming the share. An unknown share is never transferred.
+    #[test]
+    fn a_copy_at_m_that_never_got_a_share_takes_it_from_a_counted_copys_answer() {
+        use DegradedState::Clear;
+        let (map, p) = covered_map();
+        let records = ["a", "b", "d"].map(|id| (id, record(5, Clear, None)));
+        let refs = |xs: &[(&str, u64)]| -> Vec<proto::PrepareRef> {
+            xs.iter()
+                .map(|(x, s)| proto::PrepareRef {
+                    xid: (*x).to_owned(),
+                    seqno: *s,
+                })
+                .collect()
+        };
+        let copy_at = |at: u64, held: &[(&str, u64)], floor: u64, answer: bool| {
+            let mut lp = copy(5, Pos::commit(at));
+            lp.held_prepares = refs(held);
+            lp.resolved_complete_above = floor;
+            if answer {
+                lp.held_prepare_shares = held
+                    .iter()
+                    .map(|(x, s)| {
+                        super::super::prepare_transfer::held(
+                            x.as_bytes(),
+                            *s,
+                            vec![format!("share of {x}").into_bytes()],
+                        )
+                    })
+                    .collect();
+            }
+            lp
+        };
+        let pick =
+            |copies: &[(&str, LocalPartition)]| candidates(&map, &p, &survey(&records, copies));
+        // r1 (at 40) holds x and answered its shares; r2 at M never got it: r2 takes it.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], 0, true)),
+            ("r2", copy_at(50, &[], 0, false)),
+        ])
+        .unwrap();
+        assert_eq!(at.eligible, ["r2"], "{}", at.why);
+        let moved = at.transfers_to("r2");
+        assert_eq!(moved.len(), 1);
+        assert_eq!((moved[0].xid.as_str(), moved[0].seqno), ("x", 30));
+        assert!(super::super::prepare_transfer::verified(&moved[0]).is_ok());
+        // A copy holding everything moves nothing.
+        assert!(at.transfers_to("r1").is_empty());
+        // The holder didn't answer (over its cap, or an older node): r2 waits, x named.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], 0, false)),
+            ("r2", copy_at(50, &[], 0, false)),
+        ])
+        .unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(
+            at.why.contains("no surveyed replica answered"),
+            "{}",
+            at.why
+        );
+        // An answer whose checksum fails doesn't count.
+        let mut bad = copy_at(40, &[("x", 30)], 0, true);
+        bad.held_prepare_shares[0].shares[0] = b"tampered".to_vec().into();
+        let at = pick(&[("r1", bad), ("r2", copy_at(50, &[], 0, false))]).unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        // An answer for another reserved seqno doesn't count either.
+        let mut other = copy_at(40, &[("x", 30)], 0, true);
+        other.held_prepare_shares[0] =
+            super::super::prepare_transfer::held(b"x", 31, vec![b"share of x".to_vec()]);
+        let at = pick(&[("r1", other), ("r2", copy_at(50, &[], 0, false))]).unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        // Unknown on r2 (its record starts at 41): never transferred, though r1 answered.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], 0, true)),
+            ("r2", copy_at(50, &[], 41, false)),
+        ])
+        .unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(at.transfers.is_empty(), "{at:?}");
     }
 
     /// Design §8's candidate rule: `R − k + 1` replicas answer in P's history, and only the

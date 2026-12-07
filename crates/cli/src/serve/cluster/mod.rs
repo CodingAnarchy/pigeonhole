@@ -31,6 +31,7 @@ mod moves;
 pub(crate) mod moving;
 pub(crate) mod open;
 pub(crate) mod position;
+mod prepare_transfer;
 pub(crate) mod promote;
 pub(crate) mod range_copy;
 pub(crate) mod range_drop;

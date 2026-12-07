@@ -161,12 +161,19 @@ No position of a prepare is compared with another stream's acknowledgements.
 - **Reconnect:** a copy whose stream ends after it acknowledged X follows again from its token. #2189's resume rule re-delivers X while it's in doubt, so the new stream gives it a position and the copy acknowledges it again.
 
 **M lacks a union share (4b-2):** the copy at M (the highest position) can lack a share X that another surveyed copy H holds, since X went out to M after a later commit c. M promotes with X transferred from H:
-- the shares travel in the survey's own answers (`StatusRequest.held_prepare_shares = 2`, `LocalPartition.held_prepare_shares = 46`, `HeldPrepare { xid = 1; repeated bytes shares = 2; fixed64 checksum = 3 }`);
-- each share is checked by xid, by its owner history and epoch from the same answer, and by its checksum;
-- M makes them durable and holds their locks before it admits any write;
-- if any check fails, M isn't promoted.
+- **Which shares transfer:** only those the I3 rule says M *never got* (s_X ≥ M's `resolved_complete_above`, and X neither held nor resolved at M), taken from a **counted** copy's answer. An unknown share (below M's floor) or a resolved one is never transferred, so it can't be committed twice.
+- **On the wire** (numbers recorded in numbers.md):
+  - The survey asks for the shares with `StatusRequest.held_prepare_shares = 2`, and a copy answers in `LocalPartition.held_prepare_shares = 46`.
+  - Each share is a `HeldPrepare { xid = 1; repeated bytes shares = 2; fixed64 checksum = 3; uint64 seqno = 4 }`, where `seqno` is s_X. The checksum is xxh3 over the xid's length and bytes, s_X (LE), then each share's length and bytes.
+  - The promoter carries them to M in `StampRequest.transfer_prepares = 12`.
+  - The answer comes from the same snapshot as the copy's position and held list (`replica_holdings`), up to `--txn-max-in-doubt-wal-bytes`. Past that the copy answers none, and the failover blocks, naming the xids at stake.
+- **At M's stamp:**
+  - M rechecks each share's checksum and xid, and that every body is an `ExternalShare` of that xid.
+  - It then writes them as its own inert prepares, durably and in one commit (`Engine::hold_transferred_prepares`), **before** `db.promote()`.
+  - The promote's conversion then takes them with the rest, so their locks are held before any write and they appear in the converted list the resolver defers under a PENDING tail.
+  - If any check fails, or M already holds that xid, the stamp is refused, nothing is written, and M stays a replica.
 
-The transfer is valid because c committed under X's holds on the old owner, so c touches none of X's rows. Over `--txn-max-in-doubt-bytes`, a copy answers no shares and the failover blocks, naming the xids at stake.
+The transfer is valid because c committed under X's holds on the old owner, so c touches none of X's rows. Tests: the four `spanning` cases (k1/R2 and k2/R3, each committed and aborted), each checking the new owner's feed delivers the decided commit once; `a_promote_refuses_a_transferred_share_that_fails_its_checks`; and the failover unit case `a_copy_at_m_that_never_got_a_share_takes_it_from_a_counted_copys_answer`.
 - Rejected: waiting on a share not yet in doubt instead of passing it over. A feed could then hang on a prepare that never reaches in doubt.
 - Rejected: promoting H after catching it up from M. That needs copy-to-copy following, which D328 doesn't have.
 

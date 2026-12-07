@@ -899,6 +899,24 @@ fn stamp_files(
                     .map(|t| t.as_bytes().to_vec())
                     .unwrap_or_default();
                 write_fork(dir, p, &token)?;
+                // D335 PR 4b-2: the shares this copy never got that the promoter's survey
+                // read from another copy, each checked by its checksum and its own share
+                // bodies' xid, then written durably as inert prepares in one commit, so the
+                // promote below makes them shares in doubt, their locks held, before any
+                // write. One that fails a check refuses the stamp: P isn't promoted.
+                if !req.transfer_prepares.is_empty() {
+                    let moved = req
+                        .transfer_prepares
+                        .iter()
+                        .map(super::prepare_transfer::verified)
+                        .collect::<Result<Vec<_>, String>>()
+                        .map_err(|e| ApiError::invalid(format!("promote {p}: {e}")))?;
+                    db.hold_transferred_prepares(&moved).map_err(|e| {
+                        ApiError::invalid(format!(
+                            "promote {p}: the transferred prepared shares: {e}"
+                        ))
+                    })?;
+                }
                 // D335 PR 4b: the inert prepares the promote converts, for the resolver's
                 // deferral while the old owner's tail is PENDING.
                 let converted: Vec<Vec<u8>> = db
@@ -1068,6 +1086,7 @@ mod tests {
             create: false,
             create_move: String::new(),
             create_version: 0,
+            transfer_prepares: Vec::new(),
         }
     }
 
@@ -1191,6 +1210,46 @@ mod tests {
         );
         std::fs::write(promote_converted(&d, "p1"), "not hex\n").unwrap();
         assert_eq!(read_converted(&d, "p1"), None);
+    }
+
+    /// D335 PR 4b-2: a promote's stamp writes the shares it transfers only once each one's
+    /// checksum holds and its bodies are shares of its xid. One that fails refuses the stamp,
+    /// and the copy stays a replica: P isn't promoted.
+    #[test]
+    fn a_promote_refuses_a_transferred_share_that_fails_its_checks() {
+        let d = dir();
+        replica_copy(&d);
+        let still_replica = |d: &Path| {
+            let db = pigeonhole::Pigeonhole::open(
+                main_file(d, "p1"),
+                pigeonhole::Options::default().shards(1).pin_threads(false),
+            )
+            .unwrap();
+            let following = db.replicated_seqno().unwrap().is_some();
+            db.close().unwrap();
+            following
+        };
+        // A checksum that doesn't match its bytes.
+        let mut bad = super::super::prepare_transfer::held(b"x1", 30, vec![b"body".to_vec()]);
+        bad.checksum ^= 1;
+        let mut req = promote(1, 3);
+        req.transfer_prepares = vec![bad];
+        let e = stamp_files(&d, &req, false).unwrap_err();
+        assert!(e.message.contains("checksum"), "{e:?}");
+        assert!(still_replica(&d));
+        // A checksum that holds over bytes that aren't a share of the xid.
+        let mut req = promote(1, 3);
+        req.transfer_prepares = vec![super::super::prepare_transfer::held(
+            b"x1",
+            30,
+            vec![b"not a share".to_vec()],
+        )];
+        let e = stamp_files(&d, &req, false).unwrap_err();
+        assert!(e.message.contains("transferred"), "{e:?}");
+        assert!(still_replica(&d));
+        // Without them, the promote goes on.
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        assert!(!still_replica(&d));
     }
 
     /// cli692's (3) on D336 Amendment 4: no fork token is never an error. A file at the
@@ -1401,6 +1460,7 @@ mod tests {
             create: true,
             create_move: move_id.into(),
             create_version: version,
+            transfer_prepares: Vec::new(),
             ..req(0)
         }
     }

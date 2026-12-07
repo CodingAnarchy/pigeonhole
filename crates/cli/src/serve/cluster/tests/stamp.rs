@@ -32,6 +32,7 @@ async fn stamp(
             create: false,
             create_move: String::new(),
             create_version: 0,
+            transfer_prepares: Vec::new(),
         })
         .await
         .map(tonic::Response::into_inner)
@@ -479,6 +480,7 @@ fn a_move_run_again_after_its_stamp_copies_and_checks_the_set_again() {
                 create: false,
                 create_move: String::new(),
                 create_version: 0,
+                transfer_prepares: Vec::new(),
             })
             .await
             .unwrap()

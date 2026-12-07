@@ -9,6 +9,24 @@ impl Node {
     /// [`Self::status`]; with `open_only` (D332's survey, `StatusRequest.open_only`), only
     /// the partitions open here: no closed file is opened to read its identity (perf287).
     pub(super) fn status_with(&self, open_only: bool) -> NodeStatus {
+        self.status_for(&StatusRequest {
+            open_only,
+            ..Default::default()
+        })
+    }
+
+    /// [`Self::status`] for a covered failover's survey (D335 PR 4b-2): each counted replica
+    /// copy answers its held prepares' shares too.
+    pub(super) fn status_with_shares(&self) -> NodeStatus {
+        self.status_for(&StatusRequest {
+            held_prepare_shares: true,
+            ..Default::default()
+        })
+    }
+
+    /// `Cluster.Status` as `req` asks it.
+    pub(super) fn status_for(&self, req: &StatusRequest) -> NodeStatus {
+        let open_only = req.open_only;
         let (version, cluster_id, divergent, map) = {
             let st = self.state();
             (
@@ -129,6 +147,27 @@ impl Node {
                         })
                         .collect();
                     lp.resolved_complete_above = h.complete_above;
+                    // D335 PR 4b-2: a covered failover's survey reads the shares too, from the
+                    // same snapshot, up to `--txn-max-in-doubt-wal-bytes`; past it, none, and
+                    // the failover blocks naming the xids.
+                    if req.held_prepare_shares {
+                        let cap = self.server.get().map_or(16 << 20, |s| s.in_doubt_wal_bytes);
+                        let total: u64 = h
+                            .held_shares
+                            .iter()
+                            .map(|s| super::prepare_transfer::bytes(s))
+                            .sum();
+                        if total <= cap {
+                            lp.held_prepare_shares = h
+                                .held
+                                .iter()
+                                .zip(&h.held_shares)
+                                .map(|((x, s), shares)| {
+                                    super::prepare_transfer::held(x, *s, shares.clone())
+                                })
+                                .collect();
+                        }
+                    }
                 }
                 lp.replica_primary_seqno = c.primary_seqno;
                 lp.replica_lag_ms = c.lag_ms;

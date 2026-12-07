@@ -1106,6 +1106,7 @@ pub(super) async fn relocate_as(
                 create: false,
                 create_move: String::new(),
                 create_version: 0,
+                transfer_prepares: Vec::new(),
             },
             new_token.as_deref(),
         )?)

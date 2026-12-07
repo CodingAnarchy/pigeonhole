@@ -990,6 +990,7 @@ pub(super) async fn add_counter(ports: &[u16], port: u16) {
                 .await
                 .status(StatusRequest {
                     open_only: Default::default(),
+                    held_prepare_shares: false,
                 })
                 .await
                 .unwrap()

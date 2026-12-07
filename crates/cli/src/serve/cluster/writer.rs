@@ -274,6 +274,38 @@ impl Node {
         map: &ClusterMap,
         open_only: bool,
     ) -> Vec<(String, Option<super::proto::NodeStatus>)> {
+        self.survey_for(
+            map,
+            StatusRequest {
+                open_only,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// [`Self::survey`] for a covered failover (D335 PR 4b-2): each replica copy answers its
+    /// held prepares' shares too, so a copy at M that never got one can take it.
+    pub(crate) async fn survey_shares(
+        self: &Arc<Self>,
+        map: &ClusterMap,
+    ) -> Vec<(String, Option<super::proto::NodeStatus>)> {
+        self.survey_for(
+            map,
+            StatusRequest {
+                held_prepare_shares: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// [`Self::survey`], each node asked `req`.
+    async fn survey_for(
+        self: &Arc<Self>,
+        map: &ClusterMap,
+        req: StatusRequest,
+    ) -> Vec<(String, Option<super::proto::NodeStatus>)> {
         let deadline = self.peers.push_timeout.min(self.grants.lease() / 6);
         let mut asks = tokio::task::JoinSet::new();
         for n in map.nodes.iter().filter(|n| n.id != self.id) {
@@ -281,7 +313,7 @@ impl Node {
             asks.spawn(async move {
                 let st = tokio::time::timeout(deadline, async {
                     let mut c = node.client(&address).await?;
-                    c.status(node.request(StatusRequest { open_only })?)
+                    c.status(node.request(req)?)
                         .await
                         .map(tonic::Response::into_inner)
                         .map_err(|s| s.message().to_owned())
@@ -1525,6 +1557,7 @@ mod model {
                 in_doubt_xids: Vec::new(),
                 in_doubt_count: 0,
                 coverage: crate::serve::cluster::failover::Coverage::Unspecified,
+                transfers: Vec::new(),
             };
             let out = block_on(promote::run(&ops, &map, &p.id, &to, &how));
             let world = ops.world.into_inner();

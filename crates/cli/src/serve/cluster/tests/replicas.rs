@@ -379,6 +379,7 @@ fn a_stamp_onto_a_node_holding_the_partitions_replica_is_refused() {
                 create: false,
                 create_move: String::new(),
                 create_version: 0,
+                transfer_prepares: Vec::new(),
             })
             .await
             .unwrap_err();

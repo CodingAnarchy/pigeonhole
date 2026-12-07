@@ -322,9 +322,9 @@ impl proto::cluster_server::Cluster for ClusterGrpc {
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let open_only = req.get_ref().open_only;
+        let asked = *req.get_ref();
         let node = Arc::clone(&self.0);
-        let status = tokio::task::spawn_blocking(move || node.status_with(open_only))
+        let status = tokio::task::spawn_blocking(move || node.status_for(&asked))
             .await
             .map_err(ApiError::from)?;
         Ok(tonic::Response::new(status))
