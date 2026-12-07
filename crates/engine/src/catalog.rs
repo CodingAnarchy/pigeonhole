@@ -792,13 +792,15 @@ impl Catalog {
     /// persisted, D130). In tablet id order, a tablet goes to shard `tablet % shards` when
     /// that fits, else to the shard holding the fewest slots. A tablet in `pins` (an
     /// in-doubt external share's, D329) goes to its pinned shard first, whatever its slots.
+    /// With `one_shard` (D339), every unpinned tablet goes to shard 0, whatever its slots.
     /// Returns the most slots any shard ends up holding, above `max_slots` only when the
-    /// tablets fit no other way.
+    /// tablets fit no other way (or `one_shard` puts them all on one).
     pub(crate) fn place(
         &mut self,
         shards: usize,
         max_slots: usize,
         pins: &HashMap<TabletId, ShardId>,
+        one_shard: bool,
     ) -> usize {
         let shards = shards.max(1);
         let mut slots = vec![0usize; shards];
@@ -822,7 +824,9 @@ impl Catalog {
             }
             let width = widths.get(&t.table).copied().unwrap_or(0);
             let preferred = usize::from(shard_for(t.id, shards).0);
-            let shard = if slots[preferred] + width <= max_slots {
+            let shard = if one_shard {
+                0
+            } else if slots[preferred] + width <= max_slots {
                 preferred
             } else {
                 (0..shards).min_by_key(|&s| slots[s]).unwrap_or(preferred)
