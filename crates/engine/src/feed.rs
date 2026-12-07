@@ -578,6 +578,12 @@ pub(crate) struct Feed {
     /// close, never by the shards' settles, so an idle feed of every table costs the shards
     /// nothing (simp724's P1 on #1539).
     catalog_waiters: WakerList,
+    /// D335 PR 4a (ICR 0149): readers that include prepares, woken when an external
+    /// prepare is logged, which moves no seqno (`note_prepare_logged`).
+    prepare_waiters: WakerList,
+    /// External prepares logged since open (ICR 0149): a reader that includes prepares reads
+    /// its streams again when this moved since its last read.
+    prepares_logged: AtomicU64,
     /// Catalog changes of this session whose Root entry is written (`catalog_roots`).
     catalog_roots: AtomicU64,
     /// A hold seam (`Engine::delay_root_observer`, #1504): nanoseconds each root commit's
@@ -693,6 +699,8 @@ impl Feed {
             catalog_hold_frozen: std::sync::atomic::AtomicBool::new(false),
             hold_waiters: WakerList::default(),
             catalog_waiters: WakerList::default(),
+            prepare_waiters: WakerList::default(),
+            prepares_logged: AtomicU64::new(0),
             catalog_roots: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             root_observer_delay_nanos: AtomicU64::new(0),
@@ -861,10 +869,32 @@ impl Feed {
         self.catalog_waiters.register(key, waker);
     }
 
-    /// Forgets reader `key`'s wakers, on both lists (the reader is dropped, or delivered).
+    /// Forgets reader `key`'s wakers, on every list (the reader is dropped, or delivered).
     pub(crate) fn forget_hold_waiter(&self, key: u64) {
         self.hold_waiters.forget(key);
         self.catalog_waiters.forget(key);
+        self.prepare_waiters.forget(key);
+    }
+
+    /// Registers `waker` (reader `key`, one that includes prepares) to be woken when an
+    /// external prepare is logged (ICR 0149). The caller re-checks
+    /// [`prepares_logged`](Self::prepares_logged) afterwards, as for the other lists.
+    pub(crate) fn wait_for_prepare(&self, key: u64, waker: &std::task::Waker) {
+        self.prepare_waiters.register(key, waker);
+    }
+
+    /// External prepares logged since open (ICR 0149).
+    pub(crate) fn prepares_logged(&self) -> u64 {
+        self.prepares_logged.load(Ordering::Acquire)
+    }
+
+    /// An external prepare's every share is logged (ICR 0149): readers that include
+    /// prepares read their streams again and deliver it. It moves no seqno, so nothing else
+    /// would wake them.
+    #[cold]
+    pub(crate) fn note_prepare_logged(&self) {
+        self.prepares_logged.fetch_add(1, Ordering::Release);
+        self.prepare_waiters.wake_all();
     }
 
     /// After a catalog change's hold is released (`release_catalog`, its Root entry and

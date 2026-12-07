@@ -432,11 +432,13 @@ mod tests {
             nodes: vec![
                 Node {
                     weight: Default::default(),
+                    replication_address: Default::default(),
                     id: "a".into(),
                     address: "127.0.0.1:7001".into(),
                 },
                 Node {
                     weight: Default::default(),
+                    replication_address: Default::default(),
                     id: "b".into(),
                     address: "127.0.0.1:7002".into(),
                 },

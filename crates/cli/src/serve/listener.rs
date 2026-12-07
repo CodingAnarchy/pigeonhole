@@ -221,6 +221,20 @@ pub(crate) struct Bounds {
     pub(crate) first_byte: Duration,
 }
 
+impl Bounds {
+    /// D335: the replication listener's bounds. The same first-byte limit, and a count of
+    /// connections of its own, an eighth of `--max-connections` (at least 16): a flood of
+    /// client connections at `--listen`'s cap can't keep a replica's follower out
+    /// (simp724's S1 on #2352). The open-file limit `--max-connections` leaves to the rest
+    /// of the process is about half, so an eighth more stays well within it.
+    pub(crate) fn for_replication(&self) -> Self {
+        Self {
+            connections: Connections::new((self.connections.max / 8).max(16)),
+            first_byte: self.first_byte,
+        }
+    }
+}
+
 /// Whether an accept failed for want of a resource that a closing connection may free.
 fn exhausted(e: &io::Error) -> bool {
     #[cfg(unix)]

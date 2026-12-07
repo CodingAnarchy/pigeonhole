@@ -599,6 +599,63 @@ pub(crate) struct CopyStatus {
 /// What a replica copy's last error says when its owner's feed is off (S1).
 pub(crate) const OWNER_FEED_OFF: &str = "change feed is off";
 
+/// How long a replica copy follows through its owner's `address` once the owner's
+/// replication listener failed it (D335), before it tries the listener again.
+const LISTENER_RETRY: Duration = Duration::from_secs(30);
+
+/// A replica copy's use of its owner's replication listener (D335).
+#[derive(Debug, Default)]
+struct ListenerUse {
+    /// The listener the last dial went through, until it served: one that never did is put
+    /// aside at the next dial, as one that failed is.
+    unproven: Option<String>,
+    /// The listener put aside, and until when: dials go to the owner's address meanwhile,
+    /// at no dial timeout's cost each.
+    aside: Option<(String, Instant)>,
+    /// The listener a fall back was logged for, until it serves again: logged once.
+    logged: Option<String>,
+}
+
+impl ListenerUse {
+    /// Puts `listener` aside until [`LISTENER_RETRY`] past `now`: whether to log it (the
+    /// first time since it last served).
+    fn put_aside(&mut self, listener: &str, now: Instant) -> bool {
+        self.aside = Some((listener.to_owned(), now + LISTENER_RETRY));
+        let log = self.logged.as_deref() != Some(listener);
+        if log {
+            self.logged = Some(listener.to_owned());
+        }
+        log
+    }
+
+    /// Before a dial at `now`: whether to dial `listener`, and whether it was just put
+    /// aside for serving nothing on the last dial through it (to log). Not while it's
+    /// aside.
+    fn usable(&mut self, listener: &str, now: Instant) -> (bool, bool) {
+        let unserved =
+            self.unproven.take().as_deref() == Some(listener) && self.put_aside(listener, now);
+        let aside = matches!(&self.aside, Some((l, until)) if l == listener && now < *until);
+        (!aside, unserved)
+    }
+
+    /// A dial went through `listener` (`None`: the owner's address).
+    fn dialed(&mut self, listener: Option<&str>) {
+        self.unproven = listener.map(str::to_owned);
+    }
+
+    /// The last dial served the copy: the listener it went through, if a fall back from it
+    /// was logged (to log its end).
+    fn served(&mut self) -> Option<String> {
+        let listener = self.unproven.take()?;
+        if self.logged.as_deref() == Some(listener.as_str()) {
+            self.logged = None;
+            self.aside = None;
+            return Some(listener);
+        }
+        None
+    }
+}
+
 /// A replica server's loop and its state.
 #[derive(Debug)]
 pub(crate) struct Replica {
@@ -607,6 +664,8 @@ pub(crate) struct Replica {
     upstream: Upstream,
     /// A replica copy's owner as last dialled, its id and address (empty before the first).
     now: Mutex<(String, String)>,
+    /// How this copy uses its owner's replication listener (D335).
+    listener: Mutex<ListenerUse>,
     /// When it was made: a copy's lag counts from here until it's first fresh.
     started: Instant,
     status: Mutex<Status>,
@@ -681,6 +740,13 @@ pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static END_STREAM: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The tests' fault seam (#2358): a replica copy on the node over one of these directories
+/// finds its owner's stream ended at the peek after a message's events joined its run, as
+/// when the owner's connection drops right after it sent them. [`END_STREAM`] ends it only
+/// while the copy waits, when nothing is gathered.
+#[cfg(test)]
+pub(crate) static END_AT_PEEK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// The tests' seam: a replica copy on the node over one of these directories gathers runs
 /// at `replica_acks` 0 with these events and wait in place of [`COALESCE_EVENTS`] and
 /// [`COALESCE_WAIT`].
@@ -732,6 +798,12 @@ pub(crate) static BOOTSTRAPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// later break or the bootstrap's end replaces it between two reads.
 #[cfg(test)]
 pub(crate) static BOOTSTRAP_BREAKS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Each dial of a replica copy's follower (D335): its node's cluster directory and the
+/// address it followed through, so a test can tell the replication listener from the main
+/// one.
+#[cfg(test)]
+pub(crate) static DIALS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 /// Each replica copy's range rows as its gate last read them (D331 PR 3): its file's path
 /// and how many moved-away and serving rows it held, so a test can tell the rows reached a
@@ -796,6 +868,7 @@ impl Replica {
             config,
             upstream,
             now: Mutex::new((String::new(), String::new())),
+            listener: Mutex::new(ListenerUse::default()),
             started: Instant::now(),
             status: Mutex::new(Status {
                 state: State::Starting,
@@ -1418,14 +1491,27 @@ impl Replica {
 
     /// A channel to the primary. A cluster node's replica copy (D328) looks its partition's
     /// owner up in the node's map each time, so a break after a move or relocate finds the
-    /// new owner, and dials it as the node dials its peers.
+    /// new owner, and dials it as the node dials its peers: at its replication listener when
+    /// the map names one (D335), and at its address when that can't be reached, which serves
+    /// replication too.
     async fn connect(&self) -> Result<tonic::transport::Channel, String> {
         if let Upstream::Owner { node, partition } = &self.upstream {
             let node = node
                 .upgrade()
                 .ok_or_else(|| "the node is stopping".to_owned())?;
-            let (owner, address) = node.owner_of(partition)?;
-            *self.now.lock().unwrap_or_else(PoisonError::into_inner) = (owner, address.clone());
+            let (owner, address, replication) = node.owner_dial(partition)?;
+            if let Some(listener) = replication
+                && self.listener_usable(&owner, &listener, &address)
+            {
+                match node.peer_channel(&listener).await {
+                    Ok(channel) => {
+                        self.dialed(&node, &owner, &listener, true);
+                        return Ok(channel);
+                    }
+                    Err(e) => self.listener_failed(&owner, &listener, &address, &e),
+                }
+            }
+            self.dialed(&node, &owner, &address, false);
             return node.peer_channel(&address).await;
         }
         let mut endpoint = tonic::transport::Endpoint::from_shared(self.config.primary.clone())
@@ -1441,6 +1527,100 @@ impl Replica {
             .connect()
             .await
             .map_err(|e| format!("connecting to {}: {e}", self.config.primary))
+    }
+
+    /// This copy's partition, for a line in the log (empty for `--replica-of`).
+    fn partition_name(&self) -> &str {
+        match &self.upstream {
+            Upstream::Owner { partition, .. } => partition,
+            Upstream::Url => "",
+        }
+    }
+
+    /// Notes the owner a replica copy dials and where: through its replication listener
+    /// (`via_listener`, D335) or its address.
+    fn dialed(&self, node: &super::cluster::Node, owner: &str, at: &str, via_listener: bool) {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) =
+            (owner.to_owned(), at.to_owned());
+        self.listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dialed(via_listener.then_some(at));
+        #[cfg(test)]
+        DIALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((node.dir().to_path_buf(), at.to_owned()));
+        #[cfg(not(test))]
+        let _ = node;
+    }
+
+    /// Whether to dial the owner's replication `listener` now (D335): not while it's put
+    /// aside. A last dial through it that never served (its follow or download never
+    /// answered: a listener at its connection cap, a port another server took) puts it
+    /// aside now, as a failed dial does (feed1248 on #2352).
+    fn listener_usable(&self, owner: &str, listener: &str, address: &str) -> bool {
+        let (usable, unserved) = self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .usable(listener, Instant::now());
+        if unserved {
+            self.log_fallback(
+                owner,
+                listener,
+                address,
+                "it served nothing on the last dial",
+            );
+        }
+        usable
+    }
+
+    /// A dial of the owner's replication `listener` failed with `why` (D335): it's put aside,
+    /// and this dial and the next ones go to `address`.
+    fn listener_failed(&self, owner: &str, listener: &str, address: &str, why: &str) {
+        let log = self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put_aside(listener, Instant::now());
+        if log {
+            self.log_fallback(owner, listener, address, why);
+        }
+    }
+
+    /// Logs a fall back from the owner's replication `listener` to its `address`.
+    fn log_fallback(&self, owner: &str, listener: &str, address: &str, why: &str) {
+        eprintln!(
+            "phdb serve: the replica copy of {}: node {owner}'s replication listener at \
+             {listener} failed it ({why}): following through its address {address}, and \
+             trying the listener again every {} s",
+            self.partition_name(),
+            LISTENER_RETRY.as_secs()
+        );
+    }
+
+    /// The dial since served the copy (its follow opened, or its download sent data): a
+    /// listener it went through is proven, and a fall back logged for it is over.
+    fn listener_served(&self) {
+        let ended = self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .served();
+        if let Some(listener) = ended {
+            let owner = self
+                .now
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+                .clone();
+            eprintln!(
+                "phdb serve: the replica copy of {}: following through node {owner}'s \
+                 replication listener at {listener} again",
+                self.partition_name()
+            );
+        }
     }
 
     /// For a replica copy (D328): why its token can't resume, when the map says partition P's
@@ -1558,6 +1738,7 @@ impl Replica {
             Ok(o) => o,
             Err(halt) => return halt,
         };
+        self.listener_served();
         self.set_state(State::Following);
         // D335 PR 2b: what the copy already holds, at once (its stored token's position,
         // durable), so an owner that reopened, with nothing new to apply here, still learns
@@ -1631,11 +1812,11 @@ impl Replica {
                         Err(status) => halt_of(&status),
                         _ => Halt::Failed(format!("{} ended the stream", self.primary())),
                     };
-                    // A run held for more applies before the stream's end returns, as every
-                    // run it heard did before holding: an owner that died or was fenced
-                    // leaves this copy, promoted say, with every write it had received
-                    // (feed1248's S1 on #2313).
-                    if held.take().is_some() {
+                    // What the copy gathered applies before the stream's end returns: an
+                    // owner that died or was fenced leaves this copy, promoted say, with
+                    // every write it had received (feed1248's S1 on #2313). Held for more,
+                    // or not held because the peek after it found this end (#2358).
+                    if !run.events.is_empty() {
                         if let Err(halt) = self.apply_run(&db, &mut run).await {
                             return halt;
                         }
@@ -1701,7 +1882,7 @@ impl Replica {
             // `COALESCE_EVENTS` events or `COALESCE_WAIT` (item 3 on #2267).
             held = None;
             if !run.events.is_empty() {
-                peeked = ready(&mut stream);
+                peeked = self.peek_after_run(&mut stream);
                 if peeked.is_none() {
                     match self.hold_until(&run) {
                         Some(until) => {
@@ -1898,6 +2079,28 @@ impl Replica {
         }
         #[cfg(not(test))]
         stream.message().await
+    }
+
+    /// The peek at the latency bound, with a run gathered: the owner's next message if one is
+    /// ready now. In tests, the stream's end once the copy's node is listed in
+    /// [`END_AT_PEEK`].
+    fn peek_after_run(
+        &self,
+        stream: &mut tonic::Streaming<proto::ReplicationBatch>,
+    ) -> Option<Result<Option<proto::ReplicationBatch>, tonic::Status>> {
+        #[cfg(test)]
+        if let Upstream::Owner { node, .. } = &self.upstream
+            && node.upgrade().is_some_and(|n| {
+                END_AT_PEEK
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .any(|d| n.dir() == d)
+            })
+        {
+            return Some(Ok(None));
+        }
+        ready(stream)
     }
 
     /// Records into [`WATCHED`]'s entry for this copy's node, if a test listed it.
@@ -2165,7 +2368,10 @@ impl Replica {
         // stays `bootstrapping`.
         let step = |s: Step<'_>| match s {
             Step::Waiting => self.set_bootstrap("waiting for the primary's copy", 0),
-            Step::Data(bytes) => self.set_bootstrap("downloading", bytes),
+            Step::Data(bytes) => {
+                self.listener_served();
+                self.set_bootstrap("downloading", bytes);
+            }
             Step::Resuming(broke) => {
                 broke_with(format!("downloading the bootstrap copy: {broke}"));
             }
@@ -2391,6 +2597,45 @@ fn side_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D335 (feed1248 and simp724 on #2352): a replication listener that fails a copy is put
+    /// aside for [`LISTENER_RETRY`], whether its dial failed or it accepted the connection
+    /// and served nothing (a listener at its cap, a port another server took). Logged once
+    /// until it serves again, and once when it does.
+    #[test]
+    fn a_listener_that_failed_the_copy_is_put_aside_and_tried_again_later() {
+        let t0 = Instant::now();
+        let (l, other) = ("h:1", "h:2");
+        let mut u = ListenerUse::default();
+        // A dial that served: nothing put aside, nothing logged.
+        assert_eq!(u.usable(l, t0), (true, false));
+        u.dialed(Some(l));
+        assert_eq!(u.served(), None);
+        assert_eq!(u.usable(l, t0), (true, false));
+        // Accepted, but served nothing before the next dial: aside, logged once.
+        u.dialed(Some(l));
+        assert_eq!(u.usable(l, t0), (false, true));
+        u.dialed(None);
+        assert_eq!(u.usable(l, t0 + LISTENER_RETRY / 2), (false, false));
+        // Tried again once the wait is over; a failed dial puts it aside again, unlogged.
+        let later = t0 + LISTENER_RETRY;
+        assert_eq!(u.usable(l, later), (true, false));
+        assert!(!u.put_aside(l, later));
+        assert_eq!(u.usable(l, later), (false, false));
+        // Another listener (the map named a new one): dialed at once.
+        assert_eq!(u.usable(other, later), (true, false));
+        // Served again: the fall back's end is logged, and a later failure logs again.
+        let again = later + LISTENER_RETRY;
+        assert_eq!(u.usable(l, again), (true, false));
+        u.dialed(Some(l));
+        assert_eq!(u.served().as_deref(), Some(l));
+        assert_eq!(u.usable(l, again), (true, false));
+        assert!(u.put_aside(l, again));
+        // A dial through the address proves nothing of the listener.
+        let mut fresh = ListenerUse::default();
+        fresh.dialed(None);
+        assert_eq!(fresh.served(), None);
+    }
 
     #[test]
     fn a_ready_run_is_held_until_its_event_count_or_its_first_events_wait() {

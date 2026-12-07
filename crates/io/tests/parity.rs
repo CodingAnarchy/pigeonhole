@@ -128,6 +128,19 @@ fn lengths_and_allocation(b: &Backend) {
     assert_eq!(f.len().unwrap(), 4096, "zero-length allocate is a no-op");
     f.allocate(8192, 100).unwrap();
     assert_eq!(f.len().unwrap(), 8292);
+    // #2284: an empty range past the end grows the file to its offset, and one inside it
+    // leaves the length alone.
+    f.allocate(16384, 0).unwrap();
+    assert_eq!(f.len().unwrap(), 16384, "zero-length allocate extends");
+    f.allocate(8192, 0).unwrap();
+    assert_eq!(
+        f.len().unwrap(),
+        16384,
+        "zero-length allocate never shrinks"
+    );
+    let mut tail = [0xFFu8; 64];
+    f.read_at(&mut tail, 16384 - 64).unwrap();
+    assert_eq!(tail, [0; 64], "the extension reads as zeros");
 }
 
 fn submitted_io(b: &Backend) {

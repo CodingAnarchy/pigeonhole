@@ -1950,6 +1950,11 @@ impl WalStream {
     /// FUSE filesystems). Elsewhere it is extended sparsely: APFS has no unwritten extents, so
     /// preallocating there writes the whole slot (64 MiB per shard per open, measured), and
     /// its holes read as zeros by design. `SimVfs` records the same operation either way.
+    ///
+    /// Neither can shorten the file. The sparse extension is an empty allocate at the slot's
+    /// end, which only grows the length, in order with the handle's other growths; a
+    /// `set_len` would cut back a file anything had grown since `new_slot` read its length,
+    /// as #2279's allocate did (#2284). Nothing grows the file during an open today.
     fn extend_at_open(&self, slot: usize) -> Result<()> {
         let (start, end) = (
             slot as u64 * self.segment_size,
@@ -1958,7 +1963,7 @@ impl WalStream {
         if cfg!(any(target_os = "linux", target_os = "android")) {
             self.file.allocate(start, self.segment_size)?;
         } else {
-            self.file.set_len(end)?;
+            self.file.allocate(end, 0)?;
         }
         Ok(())
     }

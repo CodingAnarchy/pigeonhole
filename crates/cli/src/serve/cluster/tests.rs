@@ -82,10 +82,33 @@ fn node_leased(dir: &Path, id: &str, tokens: &str, lease: Duration) -> Arc<Node>
                 .iter()
                 .find(|(d, _)| d == dir)
                 .map_or(Duration::from_secs(3600), |(_, b)| *b),
+            replication_address: REPLICATION_LISTENERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find(|(d, _)| d == dir)
+                .map_or_else(String::new, |(_, l)| l.local_addr().unwrap().to_string()),
         },
         state,
         super::read_voted(dir).unwrap(),
     )
+}
+
+/// D335: the replication listener the node in each directory starts with, as
+/// `--cluster-replication-listen` gives one: [`replication_on`] binds it, and the node's
+/// next start takes it, so a later restart runs without it.
+static REPLICATION_LISTENERS: std::sync::Mutex<Vec<(PathBuf, std::net::TcpListener)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Gives the node in `dir` a replication listener at its next start: its port.
+pub(super) fn replication_on(dir: &Path) -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    REPLICATION_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dir.to_path_buf(), l));
+    port
 }
 
 /// Serves `node` on `listener` until the sender is dropped or fired.
@@ -148,6 +171,7 @@ fn the_map(version: u64, ports: &[u16; 3]) -> ClusterMap {
             .zip(ports)
             .map(|(id, port)| MapNode {
                 weight: Default::default(),
+                replication_address: Default::default(),
                 id: (*id).into(),
                 address: format!("127.0.0.1:{port}"),
             })
@@ -1067,6 +1091,7 @@ fn an_election_counts_a_majority_of_the_newest_maps_nodes_too() {
     let mut newer = the_map(2, &ports);
     newer.nodes.push(MapNode {
         weight: Default::default(),
+        replication_address: Default::default(),
         id: "d".into(),
         address: format!("127.0.0.1:{pd}"),
     });
@@ -1913,8 +1938,44 @@ fn data_node_served(
         .cluster
         .as_ref()
         .map(|c| Arc::clone(&c.range_follows));
-    let app = crate::serve::http::router(shared);
     let connections = crate::serve::listener::Connections::new(64);
+    // D335: the node's replication listener, if it starts with one, served until the main
+    // one's stop, as `run` serves it (here on the same runtime).
+    let replication = {
+        let mut ls = REPLICATION_LISTENERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ls.iter()
+            .position(|(d, _)| d == dir)
+            .map(|i| ls.remove(i).1)
+    };
+    let (stop_replication, mut replication_stopped) = tokio::sync::watch::channel(false);
+    if let Some(l) = replication {
+        let app = crate::serve::http::router(Arc::clone(&shared));
+        // Its own count, as `run` bounds it.
+        let bounds = crate::serve::listener::Bounds {
+            connections: Arc::clone(&connections),
+            first_byte: Duration::from_secs(5),
+        }
+        .for_replication();
+        rt.spawn(async move {
+            l.set_nonblocking(true).unwrap();
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            crate::serve::listener::serve(
+                l,
+                None,
+                app,
+                async move {
+                    let _ = replication_stopped.wait_for(|s| *s).await;
+                },
+                Duration::from_millis(100),
+                None,
+                bounds,
+            )
+            .await;
+        });
+    }
+    let app = crate::serve::http::router(shared);
     SERVED.lock().unwrap().push((
         listener.local_addr().unwrap().port(),
         Arc::clone(&connections),
@@ -1928,6 +1989,7 @@ fn data_node_served(
             app,
             async {
                 let _ = stopped.await;
+                let _ = stop_replication.send(true);
                 if let Some(follows) = follows {
                     follows.stop_all().await;
                 }
@@ -2636,6 +2698,8 @@ fn a_partition_takes_every_option_a_single_node_does() {
         "cluster-failover-after-ms",
         "cluster-failover-max-lag-ms",
         "cluster-replica-ack-timeout-ms",
+        // D335's replication listener: the node's, never an engine option.
+        "cluster-replication-listen",
         "balance-window",
         "tls-key",
         "tls-cert",
@@ -4934,6 +4998,7 @@ fn split_nodes(
             .enumerate()
             .map(|(i, port)| MapNode {
                 weight: Default::default(),
+                replication_address: Default::default(),
                 id: format!("n{i}"),
                 address: format!("127.0.0.1:{port}"),
             })
@@ -5759,6 +5824,7 @@ mod moving;
 mod open;
 mod range_moves;
 mod replicas;
+mod replication;
 mod restore;
 mod several;
 mod spanning;

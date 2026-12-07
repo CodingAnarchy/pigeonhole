@@ -205,6 +205,18 @@ pub enum FeedEvent {
     #[cfg(feature = "__unstable-replication")]
     #[doc(hidden)]
     RangeDrop(crate::replication::RangeDrop),
+    /// An external share in doubt on this primary (D335 PR 4a, D338, ICR 0149), to a
+    /// replica's follower only ([`include_prepares`](Feed::include_prepares)): a replica
+    /// keeps it as an inert row until its decided commit or [`FeedEvent::Aborted`]. Not part
+    /// of the stable API.
+    #[cfg(feature = "__unstable-replicated-prepares")]
+    #[doc(hidden)]
+    Prepared(crate::replication::PreparedShare),
+    /// An external share's abort, at the abort's own seqno (ICR 0149). Not part of the stable
+    /// API.
+    #[cfg(feature = "__unstable-replicated-prepares")]
+    #[doc(hidden)]
+    Aborted(crate::replication::AbortedShare),
 }
 
 /// One change to the database's tables, as a feed of every table delivers it
@@ -490,6 +502,8 @@ impl FeedBuilder {
             xid_out: false,
             progress: FeedProgress::attach(reader_progress),
             include_silent: false,
+            include_prepares: false,
+            follower: false,
         })
     }
 }
@@ -594,6 +608,11 @@ pub struct Feed {
     /// Feed-silent commits are delivered (D331: a replica's follower only), kept across a
     /// resubscribe.
     include_silent: bool,
+    /// D335 PR 4a (ICR 0149): external prepares and aborts too, for a replica's follower.
+    include_prepares: bool,
+    /// `include_silent` or `include_prepares`: the one flag a delivery tests (#2337's
+    /// callgrind).
+    follower: bool,
 }
 
 /// Where a [`Feed`] is, readable from any thread ([`Feed::progress`], D316 A4, ICR 0116): a
@@ -742,7 +761,7 @@ impl Feed {
             match step(&mut self.out, &self.db, self.generation, next, events)? {
                 Step::Ready => {
                     self.note_delivery();
-                    if self.drop_passed(events) {
+                    if self.passed(events) {
                         continue;
                     }
                     return Ok(true);
@@ -750,6 +769,13 @@ impl Feed {
                 // A catalog change a commits-only call passes over, or a superseded
                 // reader's expiry: look again (the engine returns at once if more is ready).
                 Step::Again => continue,
+                // ICR 0149: the reader returned early for a prepared share: take it.
+                Step::Pending if self.prepared_pending() => {
+                    if self.prepared_take(events) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 Step::Pending => {}
             }
             // Out of time, unless a recovery's swap ended the old engine's wait early (look
@@ -777,12 +803,18 @@ impl Feed {
             return match step(&mut self.out, &self.db, self.generation, next, events)? {
                 Step::Ready => {
                     self.note_delivery();
-                    if self.drop_passed(events) {
+                    if self.passed(events) {
                         continue;
                     }
                     Ok(true)
                 }
                 Step::Again => continue,
+                Step::Pending if self.prepared_pending() => {
+                    if self.prepared_take(events) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 Step::Pending => Ok(false),
             };
         }
@@ -818,12 +850,19 @@ impl Feed {
             return match step(&mut self.out, &self.db, self.generation, next, events) {
                 Ok(Step::Ready) => {
                     self.note_delivery();
-                    if self.drop_passed(events) {
+                    if self.passed(events) {
                         continue;
                     }
                     Poll::Ready(Ok(()))
                 }
                 Ok(Step::Again) => continue,
+                // ICR 0149: no waker is left for an early `Pending`: take the share.
+                Ok(Step::Pending) if self.prepared_pending() => {
+                    if self.prepared_take(events) {
+                        return Poll::Ready(Ok(()));
+                    }
+                    continue;
+                }
                 // The engine's `poll_next` returns `Poll::Pending` instead.
                 Ok(Step::Pending) => Poll::Pending,
                 Err(e) => Poll::Ready(Err(e)),
@@ -878,6 +917,7 @@ impl Feed {
     #[doc(hidden)]
     pub fn include_silent(&mut self) {
         self.include_silent = true;
+        self.follower = true;
         self.reader.include_silent();
     }
 
@@ -896,17 +936,26 @@ impl Feed {
     /// reader names ([`FeedReader::range_drop`](pigeonhole_engine::FeedReader::range_drop);
     /// only with `include_silent`). An event call gets it as [`FeedEvent::RangeDrop`]; a
     /// commits-only call passes it over (true).
+    /// An abort comes the same way (ICR 0149; only with `include_prepares`), as
+    /// [`FeedEvent::Aborted`].
     #[inline(always)]
-    fn drop_passed(&mut self, events: bool) -> bool {
-        // One flag for a commit (#2089's callgrind): only a feed that includes feed-silent
-        // records gets a drop.
-        if !self.include_silent || self.reader.range_drop().is_none() {
-            return false;
-        }
-        self.drop_taken(events)
+    fn passed(&mut self, events: bool) -> bool {
+        // One flag for a commit (#2089's callgrind, and #2337's): only a replica's follower
+        // gets a drop or an abort.
+        self.follower && self.follower_passed(events)
     }
 
-    /// [`drop_passed`](Self::drop_passed) for a delivery that is a drop's.
+    /// [`passed`](Self::passed) for a replica's follower.
+    #[cold]
+    #[inline(never)]
+    fn follower_passed(&mut self, events: bool) -> bool {
+        if self.include_silent && self.reader.range_drop().is_some() {
+            return self.drop_taken(events);
+        }
+        self.include_prepares && self.abort_taken(events)
+    }
+
+    /// [`passed`](Self::passed) for a delivery that is a drop's.
     #[cold]
     #[inline(never)]
     fn drop_taken(&mut self, events: bool) -> bool {
@@ -930,6 +979,88 @@ impl Feed {
         }
         // Without the feature no feed includes feed-silent records, so none gets a drop.
         #[cfg(not(feature = "__unstable-replication"))]
+        true
+    }
+
+    /// Delivers external prepares and aborts too (D335 PR 4a, D338, ICR 0149): a replica's
+    /// follower keeps each [`FeedEvent::Prepared`] as an inert row until its decided commit
+    /// or [`FeedEvent::Aborted`]. Call it before the first event: refused after. A
+    /// commits-only call passes them over. Not part of the stable API.
+    #[cfg(feature = "__unstable-replicated-prepares")]
+    #[doc(hidden)]
+    pub fn include_prepares(&mut self) -> Result<()> {
+        self.reader.include_prepares()?;
+        self.include_prepares = true;
+        self.follower = true;
+        Ok(())
+    }
+
+    /// External shares with some participant records read and not all (test hook, ICR
+    /// 0149).
+    #[cfg(all(feature = "__unstable-replicated-prepares", feature = "__engine-hooks"))]
+    #[doc(hidden)]
+    pub fn prepare_parts_pending(&self) -> usize {
+        self.reader.prepare_parts_pending()
+    }
+
+    /// A prepared share the reader holds back its next commit for (ICR 0149), delivered into
+    /// `self.out` as an event (true), or passed over by a commits-only call. One flag for a
+    /// feed without prepares.
+    #[cold]
+    #[inline(never)]
+    fn prepared_take(&mut self, events: bool) -> bool {
+        loop {
+            let Some(_p) = self.reader.take_prepared() else {
+                return false;
+            };
+            if !events {
+                continue;
+            }
+            #[cfg(feature = "__unstable-replicated-prepares")]
+            {
+                self.out.event = Some(FeedEvent::Prepared(crate::replication::PreparedShare {
+                    xid: _p.xid,
+                    shares: _p.shares,
+                }));
+                // At the stream's position after the last delivery: before == after.
+                self.span = (self.span.1, self.span.1);
+                return true;
+            }
+            #[cfg(not(feature = "__unstable-replicated-prepares"))]
+            unreachable!("no feed includes prepares without the feature");
+        }
+    }
+
+    /// Whether the reader returned `Pending` early for a prepared share (ICR 0149).
+    #[inline(always)]
+    fn prepared_pending(&self) -> bool {
+        self.include_prepares && self.reader.has_prepared()
+    }
+
+    /// The abort the reader delivered as an empty commit (ICR 0149): an event call gets it
+    /// as [`FeedEvent::Aborted`]; a commits-only call passes it over (true).
+    #[cold]
+    #[inline(never)]
+    fn abort_taken(&mut self, events: bool) -> bool {
+        let Some(_xid) = self.reader.aborted().cloned() else {
+            return false;
+        };
+        if !events {
+            return true;
+        }
+        #[cfg(feature = "__unstable-replicated-prepares")]
+        {
+            let seqno = match &self.out.event {
+                Some(FeedEvent::Commit(c)) => c.seqno(),
+                _ => return false,
+            };
+            self.out.event = Some(FeedEvent::Aborted(crate::replication::AbortedShare {
+                seqno,
+                xid: _xid,
+            }));
+            false
+        }
+        #[cfg(not(feature = "__unstable-replicated-prepares"))]
         true
     }
 
@@ -1035,6 +1166,10 @@ impl Feed {
         reader.set_progress(Arc::clone(&self.progress.covered));
         if self.include_silent {
             reader.include_silent();
+        }
+        // A new reader has delivered nothing, so this can't be refused (ICR 0149).
+        if self.include_prepares {
+            reader.include_prepares()?;
         }
         self.reader = reader;
         self.generation = generation;
