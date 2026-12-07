@@ -86,6 +86,8 @@ pub struct Options {
     /// `change_feed_keep_last` (#1786): not part of the stable API.
     feed_keep_last: bool,
     feed_tables: Option<Vec<String>>,
+    /// `tablets_on_one_shard` (D339, ICR 0150): not part of the stable API.
+    one_shard: bool,
 }
 
 /// How much committed history the change feed keeps (D310, [`Options::change_feed`]).
@@ -324,6 +326,7 @@ impl Default for Options {
             feed_off: false,
             feed_keep_last: false,
             feed_tables: None,
+            one_shard: false,
         }
     }
 }
@@ -952,6 +955,19 @@ impl Options {
     #[doc(hidden)]
     pub fn change_feed_keep_last(mut self, keep: bool) -> Self {
         self.feed_keep_last = keep;
+        self
+    }
+
+    /// Every tablet on one shard (D339, ICR 0150): for a database that applies another's
+    /// commits, so its applies never span shards. For the open, every tablet goes to one
+    /// shard and stays there; the shard count stays as set, so an open without it spreads
+    /// them again. Has no effect with tablet changes off.
+    ///
+    /// **A serve-only hook, not part of the stable API, with no 1.x promise:** `phdb serve`
+    /// sets it on a cluster replica copy (D328) it opens.
+    #[doc(hidden)]
+    pub fn tablets_on_one_shard(mut self, on: bool) -> Self {
+        self.one_shard = on;
         self
     }
 
@@ -2035,6 +2051,7 @@ impl Options {
         o.feed_inherit = self.change_feed.is_none() && !self.feed_off;
         o.feed_keep_last = self.feed_keep_last;
         o.tablet_changes = self.tablet_changes;
+        o.tablets_on_one_shard = self.one_shard;
         o.balance_pack = self.tablet_packing;
         if let Some(window) = self.commit_spin {
             o.commit_spin_nanos = u64::try_from(window.as_nanos()).unwrap_or(u64::MAX);

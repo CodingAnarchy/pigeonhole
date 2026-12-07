@@ -5326,3 +5326,20 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
 
 **Rejected.**
 - *Failing on any header the chain doesn't reach:* it would refuse files that a pre-D337 build already reopened, whose data is no more recoverable by refusing.
+
+<a id="d339"></a>
+## D339 — A cluster replica copy keeps every tablet on one shard (cli692; owner, 2026-11-30, the D335 bar ruling; cli, engine, ICR 0150) · D139, D328, D335
+
+**Problem.** D335's bar measured a k=1 write's ack round. Most of a replica copy's apply cost is the cross-shard commit a run makes when its rows' tablets are on several shards. The 3b ceiling (a copy opened on one shard) brought t256 k1 to 0.90× of k0. The owner's ruling: build it, with the copy's tablets on one shard of its usual count, so the file keeps its shard count (its feed records it, ICR 0132).
+
+**Decided:**
+- **The engine option `tablets_on_one_shard`** (hidden in `pigeonhole::Options`, ICR 0150), read only with tablet changes on:
+  - **At open,** every tablet goes to shard 0, whatever its slots (D139's placement, with every tablet preferring shard 0). An in-doubt external share's pinned tablet still goes to its shard first (D329); a copy holds none (its prepares are inert rows, D338). D140's open-time chunk sizing counts all the slots on shard 0.
+  - **For the open,** the balancer hands no tablet to another shard: no move, and a split only onto its own shard. Size splits and merges still run. A table created during the open goes to shard 0 too.
+- **`phdb serve` sets it on every cluster replica copy it opens** (at start and while serving), and only there: not on a `--replica-of` server (the coordinator, 2026-11-30). A bootstrap's swap reopens the copy with its own options, so it keeps it.
+- **A promote spreads the tablets at once.** A cluster promote closes the copy, stamps its file and opens it as the partition, without the option, so D139 places its tablets over every shard at that open. The ruling's "the balancer spreads them after a promote" happens sooner, at the open. No runtime call is needed.
+- **Memory:** memtable arenas are per shard (`memtable_budget / shards`), fixed at open, so a copy's writes get one shard's share. The coordinator's call (2026-11-30): measure it on the AX102. If it costs, a larger arena for shard 0 comes to the owner as a follow-up.
+
+**Rejected.**
+- *A copy opened with one shard* (the 3b ceiling): its feed records the shard count, which every later open keeps (ICR 0132), so a promoted owner would serve from one shard for good.
+- *A runtime call to end it at a promote:* a cluster promote reopens the file, so it would have no caller.
