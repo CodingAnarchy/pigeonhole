@@ -386,9 +386,21 @@ pub(crate) async fn promote(
         ],
         Value::Null,
     );
+    // #2390: finished by the writer's map first: the coverage its event records, which is
+    // what this promote recorded in it unless it resumed another's.
+    let coverage = done.finished_by_another.unwrap_or(coverage);
     if coverage != Coverage::Unspecified {
         r.document
             .insert("coverage".into(), json!(coverage.describe()));
+    }
+    if done.finished_by_another.is_some() {
+        r.document.insert(
+            "finished_by".into(),
+            json!(
+                "the map's writer: it finished this pending promote first, as its duties do, \
+                 so this run's last map wasn't needed"
+            ),
+        );
     }
     if !done.warnings.is_empty() {
         r.document.insert("warnings".into(), json!(done.warnings));
@@ -683,6 +695,9 @@ pub(crate) struct Promoted {
     /// What the promote couldn't check, for the caller to report (#2152: no node reported
     /// its lease, so the time between the surveys of the old owner's grants went unbounded).
     pub(crate) warnings: Vec<String>,
+    /// #2390: another map finished this promote first (the writer finishing a pending
+    /// promote, as its duties do), with the coverage its event records.
+    pub(crate) finished_by_another: Option<Coverage>,
 }
 
 /// A planned map change: its version, and how many of its nodes hold it, the writer
@@ -1319,6 +1334,20 @@ pub(crate) async fn run(
     // owner at its epoch, and `to` not back in its replicas. Anything else (a set-map,
     // relocate or promote since) is not overwritten (simp724's M1 on #2007).
     let mut m2 = ops.map().await?;
+    // #2390 (feed1248's WIP): the writer's duties finish a pending promote too, and may have
+    // done so since step 1. Done, as the map says, rather than "the map changed".
+    if let Some((map_version, coverage)) = finished_in(&m2, partition, to, target) {
+        ops.wait_serving(to, partition, target).await?;
+        return Ok(Promoted {
+            epoch: target,
+            applied,
+            primary,
+            replica,
+            map_version,
+            warnings,
+            finished_by_another: Some(coverage),
+        });
+    }
     let Some(now) = m2.partitions.iter().find(|q| q.id == partition) else {
         return Err(Failure::usage(&format!(
             "the map (version {}) no longer has partition {partition}",
@@ -1414,7 +1443,7 @@ pub(crate) async fn run(
         }
         discard_past_cap(&mut m2, partition);
     }
-    let map_version = match ops.set_map(m2).await {
+    let set = match ops.set_map(m2).await {
         // The install's `tail_replay` gate, by its whole refusal (cli692's Q2 on #2239): a
         // map set's error reaches here as text alone (both paths make it a usage failure).
         Err(f) if !fork.is_empty() && f.message().contains(&super::tail_replay_refusal()) => {
@@ -1425,9 +1454,30 @@ pub(crate) async fn run(
                  answer (phdb cluster set-map), so a later promote records its tail",
                 super::TAIL_REPLAY_FEATURE
             ));
-            ops.set_map(plain).await?.version
+            ops.set_map(plain).await
         }
-        r => r?.version,
+        r => r,
+    };
+    let mut finished_by_another = None;
+    let map_version = match set {
+        Ok(set) => set.version,
+        // #2390: the writer finishes a pending promote too, and may have set its finishing
+        // map between this run's read and its set, which then fails ("map_version N isn't
+        // newer than this node's N"). The promote happened if the map now gives P to `to`
+        // at the target epoch with this promote's event DONE: that's reported as done, with
+        // the event's coverage. Anything else is the failure it was.
+        Err(f) => match ops
+            .map()
+            .await
+            .ok()
+            .and_then(|m| finished_in(&m, partition, to, target))
+        {
+            Some((version, coverage)) => {
+                finished_by_another = Some(coverage);
+                version
+            }
+            None => return Err(f),
+        },
     };
     // 4. Serving on ID, as a move waits for its new node (#2035): done means P takes reads
     // and writes there.
@@ -1439,7 +1489,33 @@ pub(crate) async fn run(
         replica,
         map_version,
         warnings,
+        finished_by_another,
     })
+}
+
+/// #2390: whether map `m`, set by another (the writer's duties finish a pending promote
+/// too), finished the promote of `partition` to `to` at `target`: it gives the partition to
+/// `to` at `target`, with the promote's event DONE. Its map version and the event's
+/// coverage; `None` otherwise.
+fn finished_in(
+    m: &proto::ClusterMap,
+    partition: &str,
+    to: &str,
+    target: u64,
+) -> Option<(u64, Coverage)> {
+    use proto::{FailoverKind as K, FailoverState as St};
+    let p = m.partitions.iter().find(|q| q.id == partition)?;
+    if p.node != to || p.epoch != target {
+        return None;
+    }
+    let e = m.failovers.iter().find(|e| {
+        e.kind() == K::Partition
+            && e.partition == partition
+            && e.to == to
+            && e.to_epoch == target
+            && e.state() == St::Done
+    })?;
+    Some((m.map_version, Coverage::of_event(e)))
 }
 
 /// The most old owners' tails one partition keeps PENDING (D336, the owner's Q5).
@@ -1692,6 +1768,9 @@ mod tests {
 
     type Survey = HashMap<String, Option<NodeStatus>>;
 
+    /// Another's change to the map a promote was about to set (#2390).
+    type Theirs = fn(&mut ClusterMap);
+
     /// A scripted [`Promoter`]: each survey answers the next of `surveys`, each `set_map`
     /// reaches `held` nodes, and each clock read moves `step` ns on. Nothing waits.
     struct Fake {
@@ -1703,6 +1782,13 @@ mod tests {
         stamped: Cell<bool>,
         /// The next run stops after its stamp, before its map (as `STOP_AFTER_STAMP`).
         stop_after_stamp: Cell<bool>,
+        /// #2390: another's map got in first. The map that finishes a promote isn't set;
+        /// this one's change to it is, at the same version, and the set fails as a node
+        /// refuses a map no newer than its own.
+        first: Cell<Option<Theirs>>,
+        /// #2390: the writer finished the promote before step 3 read the map: the first
+        /// read after the stamp finds its finishing map.
+        finished_before_read: Cell<bool>,
     }
 
     impl Promoter for Fake {
@@ -1724,11 +1810,31 @@ mod tests {
         }
 
         async fn map(&self) -> Result<ClusterMap, Failure> {
+            if self.stamped.get() && self.finished_before_read.replace(false) {
+                let mut m = self.map.borrow_mut();
+                m.map_version += 1;
+                m.partitions[0].node = "b".into();
+                m.partitions[0].epoch = 4;
+                m.partitions[0].replicas.clear();
+                for e in &mut m.failovers {
+                    e.set_state(S::Done);
+                }
+            }
             Ok(self.map.borrow().clone())
         }
 
         async fn set_map(&self, m: ClusterMap) -> Result<Set, Failure> {
             let version = m.map_version;
+            if m.failovers.iter().any(|e| e.state() == S::Done)
+                && let Some(theirs) = self.first.take()
+            {
+                let mut m = m;
+                theirs(&mut m);
+                *self.map.borrow_mut() = m;
+                return Err(Failure::usage(&format!(
+                    "http://a: map_version {version} isn't newer than this node's {version}"
+                )));
+            }
             *self.map.borrow_mut() = m;
             Ok(Set {
                 version,
@@ -1833,6 +1939,8 @@ mod tests {
             step: u64::try_from(step.as_nanos()).unwrap(),
             stamped: Cell::new(false),
             stop_after_stamp: Cell::new(false),
+            first: Cell::new(None),
+            finished_before_read: Cell::new(false),
         }
     }
 
@@ -1858,6 +1966,91 @@ mod tests {
         assert_eq!(e.tail_state(), proto::TailState::Pending);
         assert_eq!(&e.fork_token[..], b"fork");
         assert_eq!((e.from_history_epoch, e.from_epoch), (1, 3));
+    }
+
+    /// #2390: the writer set the map that finishes a pending promote between this run's read
+    /// and its set. The run reports the promote done, as the writer finished it, with the
+    /// coverage its event records, at the writer's map version; then it waits for the
+    /// partition to serve, as any completion does.
+    #[test]
+    fn a_promote_the_writer_finished_first_reports_done_with_its_events_coverage() {
+        let how = How::Manual {
+            old_unreachable: true,
+            count_exact: false,
+            coverage: Coverage::Covered,
+            in_doubt_xids: Vec::new(),
+            in_doubt_count: 0,
+        };
+        let f = fake(
+            vec![quiet(10_000), quiet(10_000)],
+            2,
+            Duration::from_millis(10),
+        );
+        // The writer's finishing map: the same change (its duties finish a pending promote
+        // as step 3 does), without this run's tail fields.
+        f.first.set(Some(|m| {
+            for e in &mut m.failovers {
+                e.fork_token = Default::default();
+                e.set_tail_state(proto::TailState::Unspecified);
+            }
+        }));
+        let done = block_on(run(&f, &three(), "p3", "b", &how)).unwrap();
+        assert_eq!(done.finished_by_another, Some(Coverage::Covered));
+        let m = f.map.borrow();
+        assert_eq!(done.map_version, m.map_version);
+        assert_eq!((done.epoch, m.partitions[0].node.as_str()), (4, "b"));
+        assert_eq!(m.failovers[0].state(), S::Done);
+        // Finished before step 3's read (feed1248's case): done, at the writer's version,
+        // where it was "the map changed during the promote".
+        let f = fake(
+            vec![quiet(10_000), quiet(10_000)],
+            2,
+            Duration::from_millis(10),
+        );
+        f.finished_before_read.set(true);
+        let done = block_on(run(&f, &three(), "p3", "b", &how)).unwrap();
+        assert_eq!(done.finished_by_another, Some(Coverage::Covered));
+        assert_eq!(done.map_version, f.map.borrow().map_version);
+        // A promote that set its own last map says nothing of another's.
+        let f = fake(
+            vec![quiet(10_000), quiet(10_000)],
+            2,
+            Duration::from_millis(10),
+        );
+        let done = block_on(run(&f, &three(), "p3", "b", &how)).unwrap();
+        assert_eq!(done.finished_by_another, None);
+    }
+
+    /// #2390: any other map in first still fails the promote with its conflict: one that
+    /// abandoned it, one that left it pending, or one that finished it somewhere else.
+    #[test]
+    fn a_promote_whose_last_map_lost_to_any_other_change_still_fails() {
+        let cases: [(&str, Theirs); 3] = [
+            ("abandoned", |m| {
+                m.failovers[0].set_state(S::Abandoned);
+                m.partitions[0].node = "c".into();
+                m.partitions[0].epoch = 3;
+            }),
+            ("still pending", |m| {
+                m.failovers[0].set_state(S::Pending);
+                m.partitions[0].node = "c".into();
+                m.partitions[0].epoch = 3;
+            }),
+            ("done at another epoch", |m| {
+                m.partitions[0].epoch = 5;
+                m.failovers[0].to_epoch = 5;
+            }),
+        ];
+        for (case, theirs) in cases {
+            let f = fake(
+                vec![quiet(10_000), quiet(10_000)],
+                2,
+                Duration::from_millis(10),
+            );
+            f.first.set(Some(theirs));
+            let e = block_on(run(&f, &three(), "p3", "b", &failover())).unwrap_err();
+            assert!(e.message().contains("isn't newer than"), "{case}: {e:?}");
+        }
     }
 
     fn failover() -> How {
