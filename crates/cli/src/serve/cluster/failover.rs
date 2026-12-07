@@ -441,6 +441,20 @@ impl Coverage {
         }
     }
 
+    /// What failover event `e` recorded (#2390): the coverage a promote reports when another
+    /// map finished it.
+    pub(crate) fn of_event(e: &proto::FailoverEvent) -> Self {
+        use proto::FailoverCoverage as C;
+        let from = e.lost_from.as_ref().map(Pos::from);
+        match e.coverage() {
+            C::Unspecified => Self::Unspecified,
+            C::Covered => Self::Covered,
+            C::NotCovered => Self::NotCovered(from.unwrap_or_default()),
+            C::Unknown => Self::Unknown,
+            C::ForcedLoss => Self::ForcedLoss(from),
+        }
+    }
+
     /// The event's `lost_from`: where acknowledged writes may be lost from, when known. A
     /// flag recorded without its position is from an unknown start, not from (0, 0)
     /// (feed1248's N1 on #2305).
