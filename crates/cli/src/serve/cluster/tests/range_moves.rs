@@ -2075,6 +2075,7 @@ fn a_hand_over_doesnt_wait_out_the_feeds_quiet_interval_on_a_source_busy_outside
             try_put(c, &format!("d{i:02}"), "0").await.unwrap();
         }
         let (stop, writer) = keep_writing(c, "a");
+        let begun = tokio::time::Instant::now();
         let driver = spawn_move(a);
         driver.await.unwrap().unwrap();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2086,11 +2087,12 @@ fn a_hand_over_doesnt_wait_out_the_feeds_quiet_interval_on_a_source_busy_outside
             .lock()
             .unwrap()
             .iter()
-            .filter(|(n, ..)| *n == node)
+            // An earlier test in the process may have had a driver on this port: only this
+            // move's entries (a stale one would give a saturated `took` of 0, cli692 on #2383).
+            .filter(|(n, _, at)| *n == node && *at >= begun)
             .map(|(_, p, at)| (*p, *at))
             .collect();
-        // The last of each: an earlier test in the process may have had a driver on this port.
-        let at = |p: MovePhase| seen.iter().rev().find(|(q, _)| *q == p).map(|(_, at)| *at);
+        let at = |p: MovePhase| seen.iter().find(|(q, _)| *q == p).map(|(_, at)| *at);
         let fenced = at(MovePhase::HandingOver).unwrap_or_else(|| panic!("{seen:?}"));
         let handed = at(MovePhase::HandedOver).unwrap_or_else(|| panic!("{seen:?}"));
         let took = handed - fenced;
