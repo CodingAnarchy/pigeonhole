@@ -198,7 +198,7 @@ const PROMOTE_PASSES: usize = 2;
 /// `phdb cluster promote`. A pass whose first map lost a race with another change of the
 /// map ([`Failure::map_changed`], #2399: the writer's own duties set maps at any time) is
 /// run once more from the new map, every check and survey again, so nothing it decided from
-/// the old map (the coverage claim, the transfers, the target) is reused.
+/// the old map (the coverage claim, the transfers, the target) is reused ([`in_passes`]).
 pub(crate) async fn promote(
     args: &NodeArgs,
     partition: &str,
@@ -207,30 +207,65 @@ pub(crate) async fn promote(
     allow_loss: bool,
     timeout: Option<Duration>,
 ) -> Result<Report, Failure> {
-    let mut first = None;
-    let mut pass = 1;
-    loop {
-        match promote_pass(
+    let first = std::cell::RefCell::new(None);
+    in_passes(|| {
+        promote_pass(
             args,
             partition,
             to,
             old_unreachable,
             allow_loss,
             timeout,
-            &mut first,
+            &first,
         )
-        .await
-        {
-            Err(f) if f.code() == "MapChanged" && pass < PROMOTE_PASSES => {
+    })
+    .await
+}
+
+/// Runs `pass` up to [`PROMOTE_PASSES`] times while it fails with `MapChanged`, its first
+/// map having lost a race (#2399). That code stays internal: when the last pass loses too,
+/// the failure is the map's `Conflict`, one of the codes `phdb` reports (cli692's S2 on
+/// #2400). A third race means the map is churning, for an operator to look at.
+async fn in_passes<T, F, Fut>(mut pass: F) -> Result<T, Failure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Failure>>,
+{
+    let mut n = 1;
+    loop {
+        match pass().await {
+            Err(f) if f.code() == "MapChanged" => {
+                if n == PROMOTE_PASSES {
+                    return Err(Failure::conflict(f.message()));
+                }
                 eprintln!(
                     "phdb cluster promote: {}; running it again from the new map",
                     f.message()
                 );
-                pass += 1;
+                n += 1;
             }
             r => return r,
         }
     }
+}
+
+/// Why a later pass of a promote of `partition` to `to` stops: a promote of it to another
+/// node pending in `m` that the first pass's map (`before`, [`others_pending`]) didn't
+/// hold, which this pass's first map would abandon (feed1248's point 4 on #2399). A pending
+/// promote to `to` itself is joined, as a rerun joins it: its target is `to`'s.
+fn begun_since(
+    before: &[(String, u64)],
+    m: &proto::ClusterMap,
+    partition: &str,
+    to: &str,
+) -> Option<String> {
+    let others = others_pending(m, partition, to);
+    let (node, epoch) = others.iter().find(|o| !before.contains(o))?;
+    Some(format!(
+        "a promote of {partition} to node {node:?} (epoch {epoch}) began while this one's \
+         first map was refused: this promote stops rather than take it over. Check phdb \
+         cluster status, then run it again if it's still wanted"
+    ))
 }
 
 /// The promotes of `partition` pending in `m`, to other nodes than `to`: `(to, to_epoch)`.
@@ -252,8 +287,7 @@ fn others_pending(m: &proto::ClusterMap, partition: &str, to: &str) -> Vec<(Stri
 }
 
 /// One pass of [`promote`]. `first` holds the first pass's other pending promotes of the
-/// partition: a later pass that finds another one begun since stops, rather than let its
-/// first map abandon it (feed1248's point 4 on #2399).
+/// partition: a later pass that finds another one begun since stops ([`begun_since`]).
 async fn promote_pass(
     args: &NodeArgs,
     partition: &str,
@@ -261,17 +295,15 @@ async fn promote_pass(
     old_unreachable: bool,
     allow_loss: bool,
     timeout: Option<Duration>,
-    first: &mut Option<Vec<(String, u64)>>,
+    first: &std::cell::RefCell<Option<Vec<(String, u64)>>>,
 ) -> Result<Report, Failure> {
     let m = map_of(args).await?;
-    let others = others_pending(&m, partition, to);
-    match first {
-        None => *first = Some(others),
+    let before = first.borrow().clone();
+    match before {
+        None => *first.borrow_mut() = Some(others_pending(&m, partition, to)),
         Some(before) => {
-            if let Some((node, epoch)) = others.iter().find(|o| !before.contains(o)) {
-                return Err(Failure::usage(&format!(
-                    "a promote of {partition} to node {node:?} (epoch {epoch}) began while this                      one's first map was refused: this promote stops rather than take it over.                      Check phdb cluster status, then run it again if it's still wanted"
-                )));
+            if let Some(why) = begun_since(&before, &m, partition, to) {
+                return Err(Failure::usage(&why));
             }
         }
     }
@@ -2136,6 +2168,54 @@ mod tests {
         ];
         assert_eq!(others_pending(&m, "p3", "b"), [("c".to_owned(), 5)]);
         assert!(others_pending(&three(), "p3", "b").is_empty());
+        // A later pass stops on one begun since, naming it; one there before, or one to b
+        // itself (joined, as a rerun joins it), doesn't stop it.
+        let before = others_pending(&three(), "p3", "b");
+        assert_eq!(
+            begun_since(&before, &m, "p3", "b").as_deref(),
+            Some(
+                "a promote of p3 to node \"c\" (epoch 5) began while this one's first map was \
+                 refused: this promote stops rather than take it over. Check phdb cluster \
+                 status, then run it again if it's still wanted"
+            )
+        );
+        assert_eq!(
+            begun_since(&others_pending(&m, "p3", "b"), &m, "p3", "b"),
+            None
+        );
+        let mut joins = three();
+        joins.failovers = vec![event("p3", "b", 6, S::Pending)];
+        assert_eq!(begun_since(&before, &joins, "p3", "b"), None);
+    }
+
+    /// #2399: the CLI's passes. A pass that lost its first map's race runs again; one that
+    /// succeeds, or fails otherwise, ends them; and when the last pass loses too, the failure
+    /// is the map's `Conflict`, never the internal `MapChanged` (cli692's S2 on #2400).
+    #[test]
+    fn promote_passes_run_again_once_and_end_on_conflict() {
+        let lost =
+            || Failure::map_changed("the cluster map changed during the promote's first step");
+        let script = |answers: Vec<Result<u8, Failure>>| {
+            let answers = RefCell::new(answers);
+            let calls = Cell::new(0);
+            let out = block_on(in_passes(|| {
+                calls.set(calls.get() + 1);
+                let next = answers.borrow_mut().remove(0);
+                async move { next }
+            }));
+            (out, calls.get())
+        };
+        let (out, calls) = script(vec![Err(lost()), Ok(7)]);
+        assert_eq!((out.unwrap(), calls), (7, 2));
+        let (out, calls) = script(vec![Ok(7)]);
+        assert_eq!((out.unwrap(), calls), (7, 1));
+        let (out, calls) = script(vec![Err(Failure::usage("refused")), Ok(7)]);
+        let e = out.unwrap_err();
+        assert_eq!((e.code(), e.message(), calls), ("Usage", "refused", 1));
+        let (out, calls) = script(vec![Err(lost()), Err(lost()), Ok(7)]);
+        let e = out.unwrap_err();
+        assert_eq!((e.code(), calls), ("Conflict", PROMOTE_PASSES));
+        assert!(e.message().contains("first step"), "{}", e.message());
     }
 
     /// D336 (cli692's Q1 on #2239): a promote stopped after its stamp, before its map, is run
