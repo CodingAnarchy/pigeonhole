@@ -2904,6 +2904,68 @@ fn a_copy_behind_its_owner_never_reads_fresher_than_what_it_applied() {
         .retain(|(d, _)| *d != dirs[0]);
 }
 
+/// #2385 (cli692's should-fix on #2392): a copy behind its owner whose stream ends and
+/// reconnects, 1.5 s of writes later, into the backlog. A batch queued in the socket before
+/// the copy first waits on the new stream may be late, and the owner cuts a batch it held
+/// for room again before sending it, so the copy's freshness takes nothing before a batch
+/// read after a wait. It never reads fresher than what it applied, from the new stream's
+/// first batch on.
+#[test]
+fn a_copy_reconnecting_into_a_backlog_never_reads_fresher_than_what_it_applied() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    super::REPLICA_RUN
+        .lock()
+        .unwrap()
+        .push((dirs[0].clone(), 2));
+    let (dirs, ports, _stops, _dbs) = following_in(&rt, &rt, dirs);
+    let a = dirs[0].clone();
+    let mut released = None;
+    with_slow_applies(&dirs[0], Duration::from_millis(150), || {
+        never_reads_fresher(&rt, &ports, 10, || {
+            crate::serve::replica::HOLD_FOLLOWS
+                .lock()
+                .unwrap()
+                .push(a.clone());
+            crate::serve::replica::END_STREAM
+                .lock()
+                .unwrap()
+                .push(a.clone());
+            released = Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                crate::serve::replica::END_STREAM
+                    .lock()
+                    .unwrap()
+                    .retain(|d| *d != a);
+                crate::serve::replica::HOLD_FOLLOWS
+                    .lock()
+                    .unwrap()
+                    .retain(|d| *d != a);
+            }));
+        });
+    });
+    released.take().unwrap().join().unwrap();
+    super::REPLICA_RUN
+        .lock()
+        .unwrap()
+        .retain(|(d, _)| *d != dirs[0]);
+    // It did follow again: it catches up with the last write.
+    rt.block_on(async {
+        let last = put_in(ports[2], "r", "last").await;
+        eventually_why(FOLLOW, "a's copy of p3 to follow c again", async || {
+            let lp = copy_of(ports[0], "p3").await;
+            if lp
+                .as_ref()
+                .is_some_and(|lp| lp.replica_applied_seqno >= last)
+            {
+                return Ok(());
+            }
+            Err(format!("past {last}: {}", copy_why(lp.as_ref())))
+        })
+        .await;
+    });
+}
+
 /// #2385's fallback: from an owner that doesn't stamp (1.3.x), a copy busy applying (but
 /// keeping up) stamps each message with the end of the wait before the one it was read at,
 /// so it too never reads fresher than what it applied. A copy behind its owner is the

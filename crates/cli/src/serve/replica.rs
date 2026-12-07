@@ -486,7 +486,13 @@ fn pump(
             event_n,
             frontier_cut_us,
         };
-        if !send_within(tx, batch, idle)? {
+        // #2385 (cli692's (1) on #2392): a batch held for room is cut again before it goes,
+        // the stamp first as at the cut, so no stamp counts a hold.
+        let recut = |b: &mut proto::ReplicationBatch| {
+            b.frontier_cut_us = stamp_now_us(db);
+            b.primary_seqno = db.replication_frontier();
+        };
+        if !send_within(tx, batch, idle, recut)? {
             // The replica went away.
             return Ok(());
         }
@@ -557,6 +563,7 @@ fn send_within(
     tx: &mpsc::Sender<Result<proto::ReplicationBatch, ApiError>>,
     batch: proto::ReplicationBatch,
     idle: Duration,
+    mut recut: impl FnMut(&mut proto::ReplicationBatch),
 ) -> Result<bool, ApiError> {
     let deadline = Instant::now() + idle;
     let mut item = Ok(batch);
@@ -575,6 +582,9 @@ fn send_within(
                 item = back;
                 std::thread::sleep(retry);
                 retry = next_retry(retry);
+                if let Ok(b) = &mut item {
+                    recut(b);
+                }
             }
         }
     }
@@ -2001,8 +2011,17 @@ impl Replica {
         // waiting when the wait before ended, or it would have been read then.
         let mut owner_clock = OwnerClock::new(waited_at);
         let mut before_wait = waited_at;
+        // Whether the stream has had a batch read after a wait. Until then every sample may
+        // be late, by a backlog in the socket, and so may the wait before: the copy's
+        // freshness stays where it was (cli692's should-fix on #2392). A batch the owner held
+        // for room is cut again before it goes (`send_within`), so no sample counts that
+        // hold; at a stream's start the copy waits on an empty pipeline, so its first batch
+        // opens this. `caught_up` isn't asked for: under sustained writes it can stay false,
+        // which would hold a reconnected copy stale while it's milliseconds behind.
+        let mut prompt = false;
         'follow: loop {
             let queued = peeked.take().or_else(|| ready(&mut stream));
+            let waited = queued.is_none();
             let (next, at) = match queued {
                 Some(m) => (m, waited_at),
                 None => {
@@ -2072,16 +2091,18 @@ impl Replica {
                     return halt;
                 }
             };
+            prompt |= waited;
             let fresh = if batch.frontier_cut_us == 0 {
                 Some(before_wait)
             } else {
                 owner_clock.fresh_at(batch.frontier_cut_us, Instant::now())
-            };
+            }
+            .filter(|_| prompt);
             {
                 let mut s = self.status();
                 s.primary_seqno = s.primary_seqno.max(batch.primary_seqno);
-                // None: a stamp too far back for an `Instant`; the frontier is left unheard,
-                // so the copy only looks staler.
+                // None: no prompt batch on the stream yet, or a stamp too far back for an
+                // `Instant`. The frontier is left unheard, so the copy only looks staler.
                 if let Some(fresh) = fresh {
                     s.heard(batch.primary_seqno, fresh);
                 }
@@ -3066,7 +3087,7 @@ mod tests {
         tx.try_send(Ok(proto::ReplicationBatch::default())).unwrap();
         let idle = Duration::from_millis(40);
         let t = Instant::now();
-        let e = send_within(&tx, proto::ReplicationBatch::default(), idle).unwrap_err();
+        let e = send_within(&tx, proto::ReplicationBatch::default(), idle, |_| {}).unwrap_err();
         let took = t.elapsed();
         assert_eq!(e.code, "DeadlineExceeded", "{e:?}");
         assert!(took >= idle, "{took:?}");
@@ -3075,27 +3096,43 @@ mod tests {
             "{took:?}"
         );
 
-        // Room made while it waits: the batch goes.
+        // Room made while it waits: the batch goes, cut again after the hold (#2385,
+        // cli692's (1) on #2392): its stamp and frontier are from when it went, so no
+        // replica's sample counts the hold.
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(Ok(proto::ReplicationBatch::default())).unwrap();
+        let begun = Instant::now();
         let taker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             let first = rx.blocking_recv();
             (first, rx)
         });
-        let sent = send_within(
-            &tx,
-            proto::ReplicationBatch {
-                primary_seqno: 7,
-                ..Default::default()
-            },
-            Duration::from_secs(10),
-        )
-        .unwrap();
+        let batch = proto::ReplicationBatch {
+            primary_seqno: 7,
+            frontier_cut_us: 1,
+            caught_up: true,
+            ..Default::default()
+        };
+        let recut = |b: &mut proto::ReplicationBatch| {
+            b.frontier_cut_us = u64::try_from(begun.elapsed().as_micros()).unwrap();
+            b.primary_seqno = 8;
+        };
+        let sent = send_within(&tx, batch.clone(), Duration::from_secs(10), recut).unwrap();
         assert!(sent);
         let (first, mut rx) = taker.join().unwrap();
         assert!(first.is_some());
-        assert_eq!(rx.blocking_recv().unwrap().unwrap().primary_seqno, 7);
+        let went = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(went.primary_seqno, 8);
+        assert!(went.frontier_cut_us >= 20_000, "{}", went.frontier_cut_us);
+        // What the cut said of the feed stays.
+        assert!(went.caught_up);
+
+        // Room at once: sent as cut.
+        let mut recuts = 0;
+        assert!(send_within(&tx, batch, Duration::from_secs(10), |_| recuts += 1).unwrap());
+        assert_eq!(recuts, 0);
+        let went = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!((went.primary_seqno, went.frontier_cut_us), (7, 1));
     }
 
     /// An owner's wall clock at the copy's `t` microseconds since `base`, as
