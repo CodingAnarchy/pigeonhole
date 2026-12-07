@@ -1914,6 +1914,7 @@ fn data_node_served(
                 .iter()
                 .find(|(d, _)| d == dir)
                 .map_or(256, |(_, n)| *n),
+            ack_coalesce: Duration::ZERO,
         },
     );
     // A restart with a map: the node takes its peers' newer maps, as `run` has it. D329's

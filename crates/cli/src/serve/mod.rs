@@ -177,6 +177,7 @@ fn replica(args: &ServeArgs) -> Result<Option<Arc<replica::Replica>>, Failure> {
         primary: primary.trim_end_matches('/').to_owned(),
         token,
         run_events: args.replica_run.max(1),
+        ack_coalesce: Duration::ZERO,
     })))
 }
 

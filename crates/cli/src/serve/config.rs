@@ -416,6 +416,20 @@ pub(crate) struct ServeArgs {
         conflicts_with = "file"
     )]
     pub cluster_replica_ack_timeout_ms: u64,
+    /// At `replica_acks` 1 or more, how long a replica copy may hold a small run for more of
+    /// its owner's writes before it applies and acknowledges them, in microseconds (D335 C1).
+    /// It holds only while writes arrive faster than this and its last run was small, so a
+    /// copy at low load applies each write at once. Fewer, larger applies cost the copy's
+    /// node less CPU per write; each held write waits up to this much longer for its
+    /// acknowledgement. 0 never holds.
+    #[arg(
+        long,
+        value_name = "US",
+        default_value_t = 0,
+        requires = "cluster",
+        conflicts_with = "file"
+    )]
+    pub cluster_replica_ack_coalesce_us: u64,
     /// A second listener for replication (D335): the `FollowAcked` streams of replica copies
     /// following this node's partitions, on connections served by a runtime of their own, so
     /// replication's acknowledgements never queue behind client calls. Followers dial it once
