@@ -219,6 +219,11 @@ pub(crate) struct ReplicaAcks {
     /// timeout passed, or all of them at the lease's end, so a write arms no timer of its
     /// own. Started by the first write that waits.
     sweeping: AtomicBool,
+    /// The gate the sweeper watches, the first waiting write's: the partition's own, as this
+    /// table and its gate are made together at each open (feed1248's nit on #2386). Checked
+    /// against every later write's in debug builds.
+    #[cfg(debug_assertions)]
+    sweep_gate: std::sync::OnceLock<usize>,
     /// Wakes the sweeper: a waiter with an earlier deadline than it sleeps for, the close,
     /// and the drop. Its own `Arc`, so the sleeping sweeper holds no [`ReplicaAcks`].
     sweep_kick: Arc<Notify>,
@@ -618,6 +623,15 @@ impl ReplicaAcks {
     /// Starts the partition's sweeper ([`sweep`]) once, on the first write that waits,
     /// with that write's gate: the partition's own, which lives as long as this table.
     fn start_sweeper(self: &Arc<Self>, gate: &Arc<WriteGate>) {
+        #[cfg(debug_assertions)]
+        {
+            let at = Arc::as_ptr(gate) as usize;
+            debug_assert_eq!(
+                *self.sweep_gate.get_or_init(|| at),
+                at,
+                "one partition's writes wait under one gate"
+            );
+        }
         if self.sweeping.load(Ordering::Relaxed) || self.sweeping.swap(true, Ordering::AcqRel) {
             return;
         }
