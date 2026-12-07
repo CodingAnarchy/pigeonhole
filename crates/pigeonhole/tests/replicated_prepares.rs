@@ -566,3 +566,38 @@ fn an_application_owned_open_of_a_file_left_mid_promote_refuses_until_promote() 
         t.join().unwrap().unwrap();
     }
 }
+
+/// #2375 (simp724's and cli692's question): a promote by an open that doesn't mention the
+/// feed, as `phdb promote` and a stamp on a node without `--change-feed` open, inherits the
+/// feed the copy's file records (D310's amendment). So the promoted file's feed delivers
+/// the converted share's decided commit, with no gap that would expire it.
+#[test]
+fn a_promote_by_an_open_that_doesnt_mention_the_feed_keeps_the_files_feed() {
+    let (mut p, rv) = pair(95);
+    p.prepare(b"x");
+    p.sync();
+    drop(p.replica);
+    let unmentioned = Options::default()
+        .vfs(Arc::clone(&rv) as _)
+        .shards(2)
+        .memtable_budget(4 << 20);
+    let r = Pigeonhole::open("/r/data.phdb", unmentioned).unwrap();
+    assert!(
+        r.info().unwrap().feed.is_some(),
+        "the recorded feed is inherited"
+    );
+    r.promote().unwrap();
+    r.close().unwrap();
+    let r = Pigeonhole::open("/r/data.phdb", options(&rv)).unwrap();
+    let mut feed = r.feed().open().unwrap();
+    r.decide(b"x", true).unwrap().unwrap();
+    let mut commits = 0;
+    while feed
+        .next_event(Duration::from_millis(300))
+        .unwrap()
+        .is_some()
+    {
+        commits += 1;
+    }
+    assert_eq!(commits, 1, "the converted share's decided commit");
+}

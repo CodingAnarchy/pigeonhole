@@ -2792,6 +2792,9 @@ impl Engine {
     /// It stores no resolved-rows floor (0), as before D335 PR 4b: for a caller whose replica
     /// doesn't replicate prepares. [`begin_replication_with`](Self::begin_replication_with) is
     /// the form that sets one, which `pigeonhole`'s replication uses.
+    /// Don't use this one for a replica that applies replicated prepares: with floor 0, the
+    /// copy would claim a resolved list complete below its bootstrap snapshot, which it
+    /// isn't (ICR 0149's bootstrap floor).
     pub fn begin_replication(&self, state: &[u8], own_tables: bool) -> Result<CommitInfo> {
         self.begin_replication_with(state, own_tables, 0)
     }

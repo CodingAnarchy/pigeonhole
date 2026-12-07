@@ -1209,6 +1209,91 @@ mod tests {
         assert!(fork.is_empty());
     }
 
+    /// #2375 (simp724's question): a promote's stamp on a node without `--change-feed`
+    /// (`feed` false) opens without mentioning the feed, so it inherits the feed the copy's
+    /// file records (D310's amendment). The promoted file keeps it, and it delivers the
+    /// converted share's decided commit.
+    #[test]
+    fn a_promotes_stamp_without_the_flag_keeps_the_copys_recorded_feed() {
+        use std::time::Duration;
+
+        let d = dir();
+        let src = crate::test_dir::fresh("phdb-stamp-primary-");
+        let fed = || {
+            pigeonhole::Options::default()
+                .create_if_missing(true)
+                .shards(1)
+                .pin_threads(false)
+                .change_feed(pigeonhole::FeedRetention::bytes(16 << 20))
+        };
+        let primary = pigeonhole::Pigeonhole::open(main_file(&src, "p1"), fed()).unwrap();
+        identity::write(
+            &primary,
+            &identity::Identity {
+                cluster_id: "c1".into(),
+                partition_id: "p1".into(),
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        let t = primary
+            .table("t")
+            .unwrap()
+            .family("f", pigeonhole::Family::default())
+            .create()
+            .unwrap();
+        let snap = primary.snapshot().unwrap();
+        let mut feed = primary.feed().from_snapshot(&snap).open().unwrap();
+        feed.include_prepares().unwrap();
+        let token = feed.token();
+        primary.backup_at(&snap, main_file(&d, "p1")).unwrap();
+        drop(snap);
+        // The copy's file records a feed, as one that served as an owner with it does.
+        let copy = pigeonhole::Pigeonhole::open(main_file(&d, "p1"), fed()).unwrap();
+        copy.begin_replication(&token).unwrap();
+        let mut txn = primary.transaction().unwrap();
+        txn.put(&t, b"a", "f", b"q", b"x");
+        txn.prepare(b"x", pigeonhole::Durability::GroupSync)
+            .unwrap();
+        let mut events = Vec::new();
+        while feed
+            .next_event(Duration::from_millis(200))
+            .unwrap()
+            .is_some()
+        {
+            events.push(feed.replicated().expect("an event was delivered"));
+        }
+        assert!(events.iter().all(|e| !e.is_catalog()), "{events:?}");
+        copy.apply_replicated(&events, events.last().unwrap().token())
+            .unwrap();
+        copy.close().unwrap();
+        drop((t, feed));
+        primary.close().unwrap();
+
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        assert_eq!(read_converted(&d, "p1"), Some(vec![b"x".to_vec()]));
+        let db = pigeonhole::Pigeonhole::open(
+            main_file(&d, "p1"),
+            pigeonhole::Options::default().shards(1).pin_threads(false),
+        )
+        .unwrap();
+        assert!(
+            db.info().unwrap().feed.is_some(),
+            "the recorded feed is kept"
+        );
+        let mut feed = db.feed().open().unwrap();
+        db.decide(b"x", true).unwrap().unwrap();
+        let mut commits = 0;
+        while feed
+            .next_event(Duration::from_millis(300))
+            .unwrap()
+            .is_some()
+        {
+            commits += 1;
+        }
+        assert_eq!(commits, 1, "the converted share's decided commit");
+    }
+
     #[test]
     fn hex_round_trips() {
         let bytes: Vec<u8> = (0..=255).collect();
