@@ -552,7 +552,10 @@ pub(super) fn open_partitions(
                 None => {}
             }
             if replica {
-                open_replica_copy(dir, cluster_id, id, o).map(Some)
+                // D339: a replica copy keeps every tablet on one shard, so its applies commit
+                // on one shard, never across. A promote opens the file as its partition,
+                // without it, and its tablets spread over the shards then (D139).
+                open_replica_copy(dir, cluster_id, id, o.tablets_on_one_shard(true)).map(Some)
             } else {
                 open_partition(dir, cluster_id, id, *epoch, o)
             }
