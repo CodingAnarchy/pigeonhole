@@ -375,10 +375,18 @@ impl Service {
     /// held until its decide). A read-only one holds its reads in memory, under the lease
     /// term it was taken in, kept in `spanning` for the release (for twice the request
     /// timeout at most: its release round is one call).
+    ///
+    /// D335 PR 4b: a `covered` writing branch (not opted down) on a partition whose map sets
+    /// `replica_acks` k votes yes only once k of its replicas hold its prepared share
+    /// ([`ReplicaAcks::wait_prepared`](crate::serve::acks::ReplicaAcks::wait_prepared)), so a
+    /// failover after the home's commit point can't lose it. Its admission is checked first,
+    /// as a write's (REFUSE while short), and its wait's failure refuses the vote: the home
+    /// aborts, and the share is aborted here.
     pub(crate) async fn prepare_branch(
         &self,
         xid: &str,
         read_only: bool,
+        covered: bool,
         spanning: &Arc<super::super::cluster::spanning::Spanning>,
         partition: &str,
     ) -> Result<proto::BranchPrepared, ApiError> {
@@ -416,6 +424,10 @@ impl Service {
             return prepared;
         }
         let held = gate.enter()?;
+        let waits = covered && self.part()?.acks.k() > 0;
+        if waits {
+            self.part()?.acks.admit(partition)?;
+        }
         // D331 PR 5 (cli692's M1 on #2130): a local commit's range rule, under the held
         // count. A branch whose transaction began before a range fence or hand-over here may
         // hold rows of that range written before it: refused (retry-safe), as a local
@@ -442,7 +454,14 @@ impl Service {
             .err()
             .cloned()
             .unwrap_or_else(prepared_mark)));
-        prepared.map(|_| proto::BranchPrepared { hold: 0, term: 0 })
+        prepared?;
+        if waits {
+            self.part()?
+                .acks
+                .wait_prepared(xid.as_bytes(), gate)
+                .await?;
+        }
+        Ok(proto::BranchPrepared { hold: 0, term: 0 })
     }
 
     /// Decides branch `xid` (D329). With `hold`, a read-only branch's release: whether its
@@ -782,6 +801,22 @@ impl Service {
                 return Err(e);
             }
         };
+        // D335 PR 4b: the decision row is an ordinary covered commit on a home whose map sets
+        // `replica_acks` (not opted down): held by k of its replicas before any branch is
+        // decided, so a failover of the home after a decide can't lose the row and have the
+        // resolver abort what a branch already committed. Not acknowledged in time: unknown,
+        // and the branches stay in doubt until the resolver reads the row (D329 PR 2b).
+        let mut replica_acks = 0;
+        if driver.replication != proto::ReplicationMode::Async as i32
+            && let Ok(part) = self.part()
+            && part.acks.k() > 0
+        {
+            part.acks.committed(|| info.seqno);
+            replica_acks = part
+                .acks
+                .wait(crate::serve::acks::Pos::commit(info.seqno), gate)
+                .await?;
+        }
         #[cfg(test)]
         {
             use super::super::cluster::spanning::seams;
@@ -812,8 +847,10 @@ impl Service {
                 applied: false,
             })),
         }
+        let mut commit = convert::commit_info(info);
+        commit.replica_acks = replica_acks;
         Ok(proto::TxnCommitResponse {
-            commit: Some(convert::commit_info(info)),
+            commit: Some(commit),
             parts,
         })
     }

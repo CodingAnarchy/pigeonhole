@@ -5294,10 +5294,12 @@ A version 2 token (minted by 1.2.x) is resumed as before, with #1857's guard onl
    - 2a: `Partition.replica_acks`, the wait, opt-down (`ReplicationMode` on the write requests and the `x-pigeonhole-replication` header, carried on a forward), the timeout, lease loss, and `REFUSE` (ICR 0146's PR 2a section). The ack count is reported on `CommitInfo.replica_acks`, one field for every write's response, not one per response. Until PR 4, a spanning transaction that writes on a partition with `replica_acks` is refused at its commit, before any prepare, unless it opted down, which answers it uncovered (`replica_acks` 0); simp724's P1, the coordinator's ruling.
    - 2b: `ASYNC`, with the durable recorded fallback (§7), reviewed by simp724 on its own.
 3. Failover and promote: the candidate rule, two-step config changes, range moves.
-4. Spanning transactions.
+4. Spanning transactions: 4a, the engine's replicated prepares (D338, #2337); 4b-1, the cluster's use (below); 4b-2, the transfer at promote.
 5. The guide and perf287's numbers.
 
 **Design:** the note on #2149 (rev 2, with simp724's and feed1248's reviews, mapped point by point in its §16).
+
+**Amendment (coordinator, 2026-12-06; D335 PR 4b; simp724, cli692):** a prepare's position is its own stream's, `(s, n)`, never compared across streams. A covered branch votes yes only once k replicas hold its share, each by an acknowledgement at or past the position its own stream gave it. The home's decision row waits for its own k before any decide. A change of replicas or k also waits for k of the new replicas to hold each share in doubt. A covered failover promotes only a copy holding the union of the counted copies' `held_prepares` (I3). The resolver defers a partition's shares while it has a PENDING tail (MUST 4, option A). In 4b-1, a copy at M lacking a union share keeps P down, naming the shares; 4b-2 transfers them from another copy's survey answer, under a size cap. ICR 0149's amendment has the detail.
 
 <a id="d338"></a>
 ## D338 — A replica's inert prepares, and their conversion at promote (feed1248; coordinator, 2026-11-30; reviewed by simp724, perf2 and cli692; engine, pigeonhole, #2149, ICR 0149) · D315, D329, D335

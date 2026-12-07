@@ -637,6 +637,18 @@ pub(crate) fn candidates(
         .map(|(_, lp, _)| applied(lp))
         .max()
         .unwrap_or_default();
+    // D335 PR 4b (ICR 0149's I3): the prepares the counted copies hold, each with the first
+    // copy that holds it. A share k replicas held when its branch voted is on one of any
+    // `R − k + 1` of them, so the copy promoted must hold every one: one at M can lack a
+    // share another holds, which went out to it after a later commit.
+    let mut held: Vec<(&str, &str)> = Vec::new();
+    for (r, lp, _) in &counted {
+        for x in &lp.held_prepares {
+            if !held.iter().any(|(h, _)| h == x) {
+                held.push((x.as_str(), r.as_str()));
+            }
+        }
+    }
     let mut at_m = Vec::new();
     let mut eligible = Vec::new();
     let mut why = Vec::new();
@@ -652,6 +664,19 @@ pub(crate) fn candidates(
         // #2154: a range move into P past its commit point needs a copy that holds the range.
         if let Err(no) = super::promote::target_copy_holds(map, &p.id, lp) {
             why.push(format!("{r}: {no}"));
+            continue;
+        }
+        let lacks: Vec<String> = held
+            .iter()
+            .filter(|(x, _)| !lp.held_prepares.iter().any(|h| h == x))
+            .map(|(x, h)| format!("{x:?} (held by {h})"))
+            .collect();
+        if !lacks.is_empty() {
+            why.push(format!(
+                "{r}: lacks prepared transaction share(s) {} that another replica holds, \
+                 which promoting it would drop though their transactions may commit",
+                lacks.join(", ")
+            ));
             continue;
         }
         eligible.push((*r).clone());
@@ -1955,6 +1980,42 @@ mod tests {
         assert_eq!(c.to, "r2");
         assert_eq!(c.coverage, Coverage::NotCovered(Pos::default()));
         assert_eq!(c.coverage.lost_from(), None, "from where nobody can say");
+    }
+
+    /// D335 PR 4b (ICR 0149's I3): the copy promoted must hold every prepare a counted copy
+    /// holds. A k-covered share is on one of any `R − k + 1`; one at M can lack it (it went
+    /// out to M after a later commit), and then P waits, naming the shares, rather than
+    /// drop a share whose transaction may commit.
+    #[test]
+    fn a_covered_failover_promotes_only_a_copy_holding_every_counted_copys_prepares() {
+        use DegradedState::Clear;
+        let (map, p) = covered_map();
+        let records = ["a", "b", "d"].map(|id| (id, record(5, Clear, None)));
+        let holding = |at: u64, held: &[&str]| {
+            let mut lp = copy(5, Pos::commit(at));
+            lp.held_prepares = held.iter().map(|x| (*x).to_owned()).collect();
+            lp
+        };
+        let pick =
+            |copies: &[(&str, LocalPartition)]| candidates(&map, &p, &survey(&records, copies));
+        // k = 2, R = 3: two answers. r2 at M holds x, which r1 holds too.
+        let at = pick(&[("r1", holding(40, &["x"])), ("r2", holding(50, &["x"]))]).unwrap();
+        assert_eq!(at.eligible, ["r2"]);
+        // r2 at M lacks x, which r1 holds: none eligible, x named with its holder.
+        let at = pick(&[("r1", holding(40, &["x"])), ("r2", holding(50, &[]))]).unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(at.why.contains(r#""x" (held by r1)"#), "{}", at.why);
+        // Of two at M, the one holding the union.
+        let at = pick(&[
+            ("r1", holding(50, &["x", "y"])),
+            ("r2", holding(50, &["y"])),
+            ("r3", holding(40, &["x"])),
+        ])
+        .unwrap();
+        assert_eq!(at.eligible, ["r1"]);
+        // A share no counted copy holds (decided everywhere) plays no part.
+        let at = pick(&[("r1", holding(40, &[])), ("r2", holding(50, &[]))]).unwrap();
+        assert_eq!(at.eligible, ["r2"]);
     }
 
     /// Design §8's candidate rule: `R − k + 1` replicas answer in P's history, and only the

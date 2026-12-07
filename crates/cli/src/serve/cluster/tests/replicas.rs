@@ -196,7 +196,7 @@ pub(super) fn following_on(
 }
 
 /// The node args of a `phdb cluster` command through node `port`.
-fn args_at(port: u16) -> super::super::cli::NodeArgs {
+pub(super) fn args_at(port: u16) -> super::super::cli::NodeArgs {
     super::super::cli::NodeArgs {
         own: None,
         node: format!("http://127.0.0.1:{port}"),
@@ -403,6 +403,15 @@ fn three_leased_on(
     rts: [&tokio::runtime::Runtime; 3],
     dirs: &[PathBuf; 3],
 ) -> (Vec<tokio::sync::oneshot::Sender<()>>, Vec<u16>) {
+    three_leased_with(rts, dirs, crate::serve::server_tests::limits())
+}
+
+/// [`three_leased_on`], each node under `limits`.
+pub(super) fn three_leased_with(
+    rts: [&tokio::runtime::Runtime; 3],
+    dirs: &[PathBuf; 3],
+    limits: crate::serve::config::Limits,
+) -> (Vec<tokio::sync::oneshot::Sender<()>>, Vec<u16>) {
     let listeners: Vec<std::net::TcpListener> = (0..3)
         .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -420,17 +429,7 @@ fn three_leased_on(
         .zip(rts)
     {
         super::super::write_map(dir, &super::super::map::canonical_json(&map)).unwrap();
-        let (stop, _) = data_node_full(
-            rt,
-            dir,
-            id,
-            Some(p),
-            l,
-            "",
-            crate::serve::server_tests::limits(),
-            None,
-            true,
-        );
+        let (stop, _) = data_node_full(rt, dir, id, Some(p), l, "", limits, None, true);
         stops.push(stop);
     }
     (stops, ports)

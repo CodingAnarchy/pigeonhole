@@ -8263,8 +8263,17 @@ pub struct LocalPartition {
     /// of the last event it holds. Fenced, an owner takes no writes, so it can't fall: a planned
     /// promote waits for the target's copy to reach it (`acked_position` falls when the
     /// replica that acknowledged the newest writes detaches). Absent on a build before it.
+    /// D335 PR 4b: below the seqnos its shares in doubt took (a prepare takes its commit's), which
+    /// the feed delivers nothing past until they're decided; a planned promote checks those
+    /// shares by the copy's `held_prepares` instead.
     #[prost(message, optional, tag = "44")]
     pub feed_head: ::core::option::Option<Position>,
+    /// D335 PR 4b (ICR 0149's amendment), on a replica copy: the xids of the external shares
+    /// in doubt on its owner that it holds as inert `prepared/<xid>` rows (each typed as
+    /// `InDoubtShare.xid`), sorted. A promote refuses only on an in-doubt share whose xid its
+    /// target doesn't hold. Empty on an owner, on a copy holding none, and from an older node.
+    #[prost(string, repeated, tag = "45")]
+    pub held_prepares: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// D336 PR 3: an owner's replay of an old owner's tail, as it stands.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -8715,8 +8724,10 @@ pub struct BranchPrepare {
     #[prost(bool, tag = "2")]
     pub read_only: bool,
     /// D335 PR 2b: the commit opted down (`ASYNC`, by field or header). A writing prepare on a
-    /// partition whose map sets `replica_acks` is refused unless it did (D335 PR 4 lifts
-    /// that). An older driver leaves it `DEFAULT`: such a prepare is refused, failing closed.
+    /// partition whose map sets `replica_acks` is refused unless it did, until the cluster
+    /// adopts `replicated_prepares` (D335 PR 4b): from then, one that didn't votes only once
+    /// k of the partition's replicas hold its share. An older driver leaves it `DEFAULT`:
+    /// such a prepare is refused before adoption, failing closed.
     #[prost(enumeration = "ReplicationMode", tag = "3")]
     pub replication: i32,
 }
@@ -13180,7 +13191,9 @@ pub struct FollowStart {
 /// D335: the replica's acknowledgement. Every commit at or before `position` is applied in
 /// its copy and durable there, and the copy's stored token is at `position`. A replica sends
 /// one after each apply that stored a token, never for a batch with no events, and never
-/// past what it stored. While one stream lives, its positions only rise.
+/// past what it stored. While one stream lives, its positions only rise. D335 PR 4b: on a
+/// stream with `event_n`, `position.n` is the `n` of the last event applied, so a copy that
+/// applied a prepare acknowledges it at its position in this stream.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Ack {
     #[prost(message, optional, tag = "1")]
@@ -13215,6 +13228,15 @@ pub struct ReplicationBatch {
     /// doesn't send it (1.2.x).
     #[prost(uint64, optional, tag = "4")]
     pub catalog_digest: ::core::option::Option<u64>,
+    /// D335 PR 4b (ICR 0149's amendment): each event's `n` in its stream's positions
+    /// (`Position`), one per event in `events`: 0 for a commit, and 1, 2, ... for the external
+    /// prepares delivered after the last commit. An event that isn't a prepare carries the
+    /// current `n` (0 once its seqno moved past the last). Positions are this stream's own:
+    /// another stream may number the same prepare differently. Sent only on a `FollowAcked`
+    /// stream once the cluster adopted map feature `replicated_prepares`; empty otherwise,
+    /// where every `n` is 0.
+    #[prost(uint32, repeated, tag = "5")]
+    pub event_n: ::prost::alloc::vec::Vec<u32>,
 }
 /// Generated client implementations.
 pub mod replication_client {

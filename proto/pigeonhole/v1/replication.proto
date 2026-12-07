@@ -48,7 +48,9 @@ message FollowStart {
 // D335: the replica's acknowledgement. Every commit at or before `position` is applied in
 // its copy and durable there, and the copy's stored token is at `position`. A replica sends
 // one after each apply that stored a token, never for a batch with no events, and never
-// past what it stored. While one stream lives, its positions only rise.
+// past what it stored. While one stream lives, its positions only rise. D335 PR 4b: on a
+// stream with `event_n`, `position.n` is the `n` of the last event applied, so a copy that
+// applied a prepare acknowledges it at its position in this stream.
 message Ack {
   Position position = 1;
 }
@@ -76,4 +78,12 @@ message ReplicationBatch {
   // 1.1.x after a rollback), and the replica bootstraps again. Absent from a primary that
   // doesn't send it (1.2.x).
   optional uint64 catalog_digest = 4;
+  // D335 PR 4b (ICR 0149's amendment): each event's `n` in its stream's positions
+  // (`Position`), one per event in `events`: 0 for a commit, and 1, 2, ... for the external
+  // prepares delivered after the last commit. An event that isn't a prepare carries the
+  // current `n` (0 once its seqno moved past the last). Positions are this stream's own:
+  // another stream may number the same prepare differently. Sent only on a `FollowAcked`
+  // stream once the cluster adopted map feature `replicated_prepares`; empty otherwise,
+  // where every `n` is 0.
+  repeated uint32 event_n = 5;
 }

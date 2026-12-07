@@ -26,8 +26,8 @@
 # D335=1 (one SHA only): t256 and l run k0 k1 k1 k0 per repeat, k being every partition's
 # replica_acks in the map (D335, #2238): its bar is k=1 p99 <= k=0 p99 + 1 ms (l) and k=1
 # ops/s >= 0.9 x k=0 (t256). The other shapes run at k=0 (spanning transactions on a k >= 1
-# partition are refused until D335 PR 4). A k=1 run's FUNCTIONAL check: the owners'
-# replica-ack wait histogram counted writes.
+# partition were refused before D335 PR 4b; their k=1 row is a later run's). A k=1 run's
+# FUNCTIONAL check: the owners' replica-ack wait histogram counted writes.
 # CPUs (SCALE=full): n1 0-3,16-19; n2 4-7,20-23; n3 8-11,24-27; client 12-15,28-31. Each node
 # serves with --shards 8 (its partition and its replica copy share them), --change-feed
 # 1 GiB, a backup dir (replicas bootstrap from it), and the session flags below only with

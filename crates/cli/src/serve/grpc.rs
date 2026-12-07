@@ -1043,7 +1043,7 @@ impl proto::replication_server::Replication for ReplicationGrpc {
                 .to_status());
             }
         };
-        let attached = acks.attach(&start.node);
+        let attached = acks.attach(&start.node, batches.prepares());
         #[cfg(test)]
         let reader = tokio::spawn(read_acks(inbound, attached, cluster.node.dir().to_owned()));
         #[cfg(not(test))]

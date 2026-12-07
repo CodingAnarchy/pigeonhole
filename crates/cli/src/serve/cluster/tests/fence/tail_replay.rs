@@ -464,17 +464,18 @@ enum StopAt {
 
 /// The home's (p1, on a) spanning transaction whose p3 share is in c's tail: committed
 /// whole before the failover, so its home's decision row says COMMITTED. With `in_doubt`,
-/// b's p3 then holds a prepare of the same xid (Amendment 5's (b): sent by hand, as a
-/// replicated prepare will once D335 PR 4 lands); without, the replay asks the home (a).
-/// The first replay run stops at `stop`; the rerun finishes the tail.
+/// b's copy held the share's replicated prepare (D335 PR 4b) and not its decided commit, so
+/// b's promote leaves the share in doubt there (Amendment 5's (b)); the resolver defers it
+/// while the tail is PENDING (MUST 4, option A), and the replay decides it. Without, the
+/// replay asks the home (a). The first replay run stops at `stop`; the rerun finishes the
+/// tail.
 fn share_tail(in_doubt: bool, stop: StopAt) {
+    use crate::serve::cluster::spanning::seams::{self as spanning_seams, Step};
     use crate::serve::cluster::tail_replay::seams;
-    use crate::serve::proto::{
-        BranchBegin, BranchPrepare, ForwardRequest, SubscribeRequest, TxnWriteRequest,
-        feed_event::Event, forward_request::Op,
-    };
+    use crate::serve::proto::{SubscribeRequest, feed_event::Event};
     let t = tail_rig(&["t0"]);
     let [a, b, c] = t.ports;
+    let b_dir = t.dirs[1].clone();
     let xid = t.rt.block_on(async {
         let r = crate::serve::proto::BeginRequest {
             durability: 0,
@@ -487,11 +488,45 @@ fn share_tail(in_doubt: bool, stop: StopAt) {
         txn_write(a, &xid, vec![put_row("alice", "home"), share], None)
             .await
             .unwrap();
-        commit(a, &xid, None).await.unwrap();
+        if !in_doubt {
+            commit(a, &xid, None).await.unwrap();
+            return xid;
+        }
+        // b's copy applies the share's prepare, then holds again before its decided commit.
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .retain(|d| *d != b_dir);
+        let pause = spanning_seams::pause(&xid, Step::Decide);
+        let committing = {
+            let xid = xid.clone();
+            tokio::spawn(async move { commit(a, &xid, None).await })
+        };
+        pause.reached.notified().await;
+        eventually_why(
+            Duration::from_secs(20),
+            "b's copy to hold the share's prepare",
+            async || {
+                let lp = replica_row(b, "p3").await;
+                if lp
+                    .as_ref()
+                    .is_some_and(|lp| lp.held_prepares.contains(&xid))
+                {
+                    return Ok(());
+                }
+                Err(format!("{lp:?}"))
+            },
+        )
+        .await;
+        crate::serve::replica::HOLD_APPLIES
+            .lock()
+            .unwrap()
+            .push(b_dir.clone());
+        pause.go.send(false).unwrap();
+        committing.await.unwrap().unwrap();
         xid
     });
     let e = fail_over_to_b(&t);
-    let b_dir = t.dirs[1].clone();
     let asked = |dir: &PathBuf| {
         seams::ASKED_HOME
             .lock()
@@ -526,45 +561,28 @@ fn share_tail(in_doubt: bool, stop: StopAt) {
             .unwrap()
             .into_inner();
         if in_doubt {
-            let fwd = |op: Op| ForwardRequest {
-                partition: "p3".into(),
-                op: Some(op),
-                caller: Some(crate::serve::proto::ForwardedCaller {
-                    scope: "write".into(),
-                    all_namespaces: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let mut stale = put_row("kx", "stale");
-            stale.row.as_mut().unwrap().table = "t0".into();
-            for op in [
-                Op::BranchBegin(BranchBegin {
-                    xid: xid.clone(),
-                    renew: false,
-                }),
-                Op::TxnWrite(TxnWriteRequest {
-                    txn_id: xid.clone(),
-                    rows: vec![stale],
-                }),
-                Op::BranchPrepare(BranchPrepare {
-                    xid: xid.clone(),
-                    read_only: false,
-                    ..Default::default()
-                }),
-            ] {
-                client(b).await.forward(fwd(op)).await.unwrap();
-            }
-            let lp = status_of(b)
-                .await
-                .partitions
-                .into_iter()
-                .find(|lp| lp.id == "p3");
-            assert!(
-                lp.as_ref()
-                    .is_some_and(|lp| lp.in_doubt_shares.iter().any(|s| s.xid == xid)),
-                "{lp:?}"
-            );
+            // b's promote made its held prepare a share in doubt, which the resolver leaves
+            // to the replay while the tail is PENDING.
+            eventually_why(
+                Duration::from_secs(20),
+                "b's p3 to hold the share in doubt, deferred",
+                async || {
+                    let lp = status_of(b)
+                        .await
+                        .partitions
+                        .into_iter()
+                        .find(|lp| lp.id == "p3");
+                    if lp.as_ref().is_some_and(|lp| {
+                        lp.in_doubt_shares
+                            .iter()
+                            .any(|s| s.xid == xid && s.reason.starts_with("deferred"))
+                    }) {
+                        return Ok(());
+                    }
+                    Err(format!("{lp:?}"))
+                },
+            )
+            .await;
         }
         let armed = match stop {
             StopAt::AfterDrop => &seams::STOP_AFTER_DROP,

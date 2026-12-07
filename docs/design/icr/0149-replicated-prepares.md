@@ -128,3 +128,40 @@ The resolver and gate start only after the open, so no xid is decided while its 
   - `feed_head` must count prepares: the pump's highest `(s, n)` assigned;
   - the vote's position is the first send's `(s, n)`, and a re-delivery is never lower;
   - the vote treats an xid with no assigned position yet as wait, never as passed or covered, and the pump's assignment wakes it. Nothing answers the TM from the engine's install, and coverage is never judged by a share's WAL record position: a share passed over while not yet in doubt goes out after commits read after it (simp724 and perf2).
+
+## Amendment (D335 PR 4b, coordinator 2026-12-06/07; simp724, cli692): the cluster's use, with positions per stream
+
+**Asking for prepares.** Map feature `replicated_prepares`, adopted as `tail_replay` is (`ClusterMap.adopted_features`). Once it's adopted, an owner's `FollowAcked` stream turns on `include_prepares` at its start, and every batch carries `ReplicationBatch.event_n = 5`. A plain `Follow` is unchanged, with no `event_n`. A `FollowAcked` stream opened before adoption carries no prepares, so the owner ends it once the cluster adopts the feature (`Unavailable`), and its copy follows again with them: no vote could count it otherwise. Until adoption, a spanning transaction that writes a `replica_acks` partition is still refused at its commit, as in D335 PR 2a.
+
+**Positions are per stream.** This replaces "Not in this ICR"'s second and third bullets. A share that isn't in doubt yet is passed over (above), so two streams can deliver the same share after different commits. A position is therefore an `(s, n)` of one stream:
+- `s` is the stream's position after the event;
+- `n` counts the prepares delivered since `s` was reached;
+- only a prepare moves `n`, and any other event keeps it, or resets it to 0 once `s` moved;
+- the copy acknowledges `(applied, n of the last event applied)`, and resets `n` to 0 at each stream's start.
+
+No position of a prepare is compared with another stream's acknowledgements.
+- **Coverage:** a counted replica holds share X when its live stream gave X a position `p` (its first send on that stream) and it acknowledged `p` or past it. The owner keeps `xid → p` per stream generation. An entry leaves when that stream delivers X's decided commit or abort, and the whole map leaves when the stream ends.
+- **The vote:** a covered writing branch on a partition with `replica_acks` k votes yes only once k counted replicas hold its share (`wait_prepared`), with a write's timeout, lease and close. A share no stream has given a position yet waits, and the pump's assignment wakes it. The frontier and commit waits are unchanged, since commit positions are global.
+- **The home's decision row:** an ordinary covered commit, held by k of the home's replicas before any branch is decided.
+- **feed_head and settle (MUST 2):** `feed_head` stays the last commit's position (this amends numbers.md:576), less the seqnos at its top that shares in doubt took: a prepare takes its commit's seqno, which the feed doesn't deliver until it's decided, so no copy reaches it meanwhile (found by MUST 3's test). The settle target and the `LocalPartition.feed_head` a planned promote waits for both use it. A change of replicas or k also captures the owner's in-doubt xids (`in_doubt()`), read inside the acks lock. It settles once the frontier reaches the commit target AND k of the new replicas hold each captured share. A captured share that is no longer in doubt is swapped for a commit target at the head read after it.
+
+**Invariants (simp724, cli692):**
+- **I1:** an acknowledgement proves what it covers for its generation. A held prepare is durable before its acknowledgement (the inert row rides the run's commit with the token), and every reopen is a new `FollowAcked` call, so a new generation.
+- **I2:** a vote answers only from under the acks lock, with the configuration current then. The settle capture is read under the same lock, and a prepare returns only once it's in doubt. So a vote either counts under the new configuration, or its share is in the capture.
+- **I3:** a covered failover's candidate must hold the union of `LocalPartition.held_prepares = 45` over the copies its R − k + 1 survey read, each taken in the same answer as that copy's position. A k-covered share is on k copies, so one of any R − k + 1 holds it. This is the same argument that covers commits. A copy reads its held prepares after its position, so the list holds every prepare the position covers; a share decided in between has its commit applied, which a later answer shows. A copy whose held prepares can't be read answers its replica state as unspecified, and isn't counted. A copy's reported position keeps `n` at 0: copies are ranked by commits, and their prepares are checked by the union.
+- **Before 4b-2,** a copy at M that lacks a union share keeps P down, naming each share and a copy that holds it ((iii)). `phdb cluster promote` of an operator-fenced owner refuses a copy that lacks a share the owner holds in doubt (unless `--allow-loss`, and the event then names those shares). It no longer refuses one that holds them all.
+- **Reconnect:** a copy whose stream ends after it acknowledged X follows again from its token. #2189's resume rule re-delivers X while it's in doubt, so the new stream gives it a position and the copy acknowledges it again.
+
+**M lacks a union share (4b-2):** the copy at M (the highest position) can lack a share X that another surveyed copy H holds, since X went out to M after a later commit c. M promotes with X transferred from H:
+- the shares travel in the survey's own answers (`StatusRequest.held_prepare_shares = 2`, `LocalPartition.held_prepare_shares = 46`, `HeldPrepare { xid = 1; repeated bytes shares = 2; fixed64 checksum = 3 }`);
+- each share is checked by xid, by its owner history and epoch from the same answer, and by its checksum;
+- M makes them durable and holds their locks before it admits any write;
+- if any check fails, M isn't promoted.
+
+The transfer is valid because c committed under X's holds on the old owner, so c touches none of X's rows. Over `--txn-max-in-doubt-bytes`, a copy answers no shares and the failover blocks, naming the xids at stake.
+- Rejected: waiting on a share not yet in doubt instead of passing it over. A feed could then hang on a prepare that never reaches in doubt.
+- Rejected: promoting H after catching it up from M. That needs copy-to-copy following, which D328 doesn't have.
+
+**Deferred shares (MUST 4, option A):** while P has a PENDING tail (ICR 0147), the resolver doesn't decide P's shares in doubt: the tail may commit one, and the replay's (b) path decides it with its mark in the same commit. The resolver decides the rest once the tail is DONE or DISCARDED. Until then, `Status` gives each one's reason as deferred.
+
+**Engine and library additions (hidden, not part of the stable API):** `Engine::replicated_prepares` (the `prepared/<xid>` rows, which the promote's conversion already read) and `Pigeonhole::held_prepares` (their xids), for `held_prepares`; `Engine::in_doubt_seqnos` and `Pigeonhole::in_doubt_seqnos` (each share in doubt with the seqno its prepare took), for the settle head.

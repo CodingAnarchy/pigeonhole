@@ -112,12 +112,12 @@ The network API (`pigeonhole.v1`), additive:
 - **The write paths that wait:**
   - every call `Service::call` admits as a write on a cluster partition: `Data`'s `Mutate`, `MutateReturning`, `CheckAndMutate` (when it applied) and `Batch`; `Text.Put` and `Text.Delete`; `Vectors.Insert`, `Vectors.Delete` and `Vectors.BulkLoad` (once, after its last chunk); and a `Memory` write where it reaches its partition through `Service::call`;
   - a single-partition transaction's `Commit`, before its outcome is recorded, so a repeated `Commit` or `Transactions.Outcome` never reads it as answered sooner.
-- **Spanning transactions (D329), until D335 PR 4:**
-  - Their writes can't be covered until PR 4 replicates prepares, and no ack wait goes on a decide (simp724's S4).
+- **Spanning transactions (D329), until the cluster adopts `replicated_prepares` (D335 PR 4b, ICR 0149's amendment):**
+  - Their writes can't be covered until replicas hold prepares, and no ack wait goes on a decide (simp724's S4).
   - So a spanning transaction that writes, and touches a partition whose map sets `replica_acks` (its home, a branch, or a partition its commit's rows go to), is refused at its `Commit`: `FailedPrecondition`, before any prepare. Nothing is written and the transaction stays open. This fails closed, like REFUSE (simp724's P1, the coordinator's ruling).
   - Committed opted down (`REPLICATION_MODE_ASYNC`, or the header), it commits uncovered, answered with `replica_acks` 0.
   - A read-only spanning transaction commits as before.
-  - PR 4 lifts the refusal.
+  - D335 PR 4b lifts the refusal once `replicated_prepares` is adopted: a covered branch votes only once k replicas hold its share, and the home's decision row waits for its own k (ICR 0149's amendment).
 - **The write paths that don't wait:**
   - A spanning transaction that opted down: its home's commit, `BranchDecide`'s shares and the resolver's decisions.
   - Work no client waits on: range-move copies, catch-ups, drops and prunes (feed-silent), text index rebuilds and packs, vector rebalances, and a memory store's background loops.

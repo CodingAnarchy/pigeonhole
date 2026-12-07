@@ -1540,6 +1540,15 @@ impl Pigeonhole {
             .collect()
     }
 
+    /// The transactions prepared here and still in doubt (D329), each with the seqno its
+    /// commit will have, which its prepare took: the change feed delivers nothing past it
+    /// until it's decided (D335 PR 4b). Hidden, as [`Pigeonhole::decide`].
+    #[cfg(feature = "__unstable-txn-prepare")]
+    #[doc(hidden)]
+    pub fn in_doubt_seqnos(&self) -> Vec<(Vec<u8>, u64)> {
+        self.engine().in_doubt_seqnos()
+    }
+
     /// [`in_doubt`](Self::in_doubt) with each share's WAL bytes (its batches, as the
     /// in-doubt limit counts them): what `phdb serve`'s `Status` shows. Hidden, as
     /// [`Pigeonhole::decide`].

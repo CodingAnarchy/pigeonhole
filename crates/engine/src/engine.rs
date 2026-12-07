@@ -2816,7 +2816,7 @@ impl Engine {
         }
         #[cfg(feature = "test-hooks")]
         promote_stop(PromoteStop::AfterMark)?;
-        let rows = self.prepared_rows()?;
+        let rows = self.replicated_prepares()?;
         for (xid, shares) in &rows {
             match self.inner.shared.external.lookup(xid) {
                 // Reinstalled at open: converted before the crash.
@@ -2839,8 +2839,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Every `prepared/<xid>` row of the replica state table, with its encoded shares (D338).
-    fn prepared_rows(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    /// Every `prepared/<xid>` row of the replica state table, with its encoded shares (D338):
+    /// the prepares a replica holds inert, which a promote converts. A cluster replica copy
+    /// reports their xids (D335 PR 4b, ICR 0149's I3). Empty on a database that never
+    /// replicated. Not part of the stable API.
+    #[doc(hidden)]
+    pub fn replicated_prepares(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
         use std::ops::Bound;
         let mut end = REPLICA_PREPARED_PREFIX.to_vec();
@@ -3159,6 +3163,21 @@ impl Engine {
     /// ago it was prepared, in nanoseconds.
     pub fn in_doubt(&self) -> Vec<(Vec<u8>, u64)> {
         self.inner.in_doubt()
+    }
+
+    /// The externally prepared transactions in doubt here, each with its commit's seqno,
+    /// which its prepare took (D335 PR 4b): the change feed delivers nothing past it until
+    /// it's decided, so a replica's position stays below it meanwhile. Not part of the
+    /// stable API.
+    #[doc(hidden)]
+    pub fn in_doubt_seqnos(&self) -> Vec<(Vec<u8>, Seqno)> {
+        self.inner
+            .shared
+            .external
+            .in_doubt()
+            .into_iter()
+            .map(|(xid, e)| (xid, e.id))
+            .collect()
     }
 
     /// [`in_doubt`](Self::in_doubt), with each share's batch bytes (what it keeps in the
