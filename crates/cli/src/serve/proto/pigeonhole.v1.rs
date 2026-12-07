@@ -13323,6 +13323,16 @@ pub struct ReplicationBatch {
     /// where every `n` is 0.
     #[prost(uint32, repeated, tag = "5")]
     pub event_n: ::prost::alloc::vec::Vec<u32>,
+    /// \#2385 (an additive amendment to ICR 0112): the owner's wall clock, in microseconds since
+    /// the Unix epoch, read just before it read `primary_seqno`: every commit durable on the
+    /// owner then is at or below `primary_seqno`. Set on every batch, heartbeats included. A
+    /// replica derives its freshness from it (`stamp + offset`, the offset the smallest
+    /// `arrival - stamp` it has seen, rising no faster than clock drift), so a replica busy
+    /// applying, or slow to read, never looks fresher than it is. 0 (absent) from an owner
+    /// that doesn't send it (1.3.x): the replica then stamps by when it last waited for a
+    /// message.
+    #[prost(uint64, tag = "6")]
+    pub frontier_cut_us: u64,
 }
 /// Generated client implementations.
 pub mod replication_client {

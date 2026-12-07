@@ -725,8 +725,13 @@ fn a_split_memory_write_names_what_applied_and_says_when_a_part_may_have() {
         // The closed port stays held (bound, not listening), so a parallel test's node
         // can't take it and answer as b (#2306).
         let _closed = (!silent).then(|| HeldPort::take(ports[1]));
+        // One deadline covers both parts, so it also bounds a's live answer to p1's part:
+        // 800 ms was too short for a on a loaded Windows runner (#2387's job 146747836840),
+        // and the call correctly answered OutcomeUnknown for p1. The closed port needs no
+        // deadline (the server default, as #2242's test). The silent node needs one to
+        // pass, so its case pays a 5 s wait.
         let mut limits = crate::serve::server_tests::limits();
-        limits.request_timeout = std::time::Duration::from_millis(800);
+        limits.request_timeout = std::time::Duration::from_secs(if silent { 5 } else { 30 });
         let start = |dir: &Path, id: &str, local: Option<&str>, listener| {
             let placement = crate::serve::placement::Placement::routes_only(Some(2), Some(2));
             let locals = local.map(|p| (p, None)).into_iter().collect();

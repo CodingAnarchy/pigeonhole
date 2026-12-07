@@ -28559,6 +28559,9 @@ impl serde::Serialize for ReplicationBatch {
         if !self.event_n.is_empty() {
             len += 1;
         }
+        if self.frontier_cut_us != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.ReplicationBatch", len)?;
         if !self.events.is_empty() {
             struct_ser.serialize_field("events", &self.events.iter().map(pbjson::private::base64::encode).collect::<Vec<_>>())?;
@@ -28579,6 +28582,11 @@ impl serde::Serialize for ReplicationBatch {
         if !self.event_n.is_empty() {
             struct_ser.serialize_field("event_n", &self.event_n)?;
         }
+        if self.frontier_cut_us != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("frontier_cut_us", ToString::to_string(&self.frontier_cut_us).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -28598,6 +28606,8 @@ impl<'de> serde::Deserialize<'de> for ReplicationBatch {
             "catalogDigest",
             "event_n",
             "eventN",
+            "frontier_cut_us",
+            "frontierCutUs",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -28607,6 +28617,7 @@ impl<'de> serde::Deserialize<'de> for ReplicationBatch {
             CaughtUp,
             CatalogDigest,
             EventN,
+            FrontierCutUs,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -28633,6 +28644,7 @@ impl<'de> serde::Deserialize<'de> for ReplicationBatch {
                             "caughtUp" | "caught_up" => Ok(GeneratedField::CaughtUp),
                             "catalogDigest" | "catalog_digest" => Ok(GeneratedField::CatalogDigest),
                             "eventN" | "event_n" => Ok(GeneratedField::EventN),
+                            "frontierCutUs" | "frontier_cut_us" => Ok(GeneratedField::FrontierCutUs),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -28657,6 +28669,7 @@ impl<'de> serde::Deserialize<'de> for ReplicationBatch {
                 let mut caught_up__ = None;
                 let mut catalog_digest__ = None;
                 let mut event_n__ = None;
+                let mut frontier_cut_us__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Events => {
@@ -28699,6 +28712,14 @@ impl<'de> serde::Deserialize<'de> for ReplicationBatch {
                                     .into_iter().map(|x| x.0).collect())
                             ;
                         }
+                        GeneratedField::FrontierCutUs => {
+                            if frontier_cut_us__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("frontierCutUs"));
+                            }
+                            frontier_cut_us__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(ReplicationBatch {
@@ -28707,6 +28728,7 @@ impl<'de> serde::Deserialize<'de> for ReplicationBatch {
                     caught_up: caught_up__.unwrap_or_default(),
                     catalog_digest: catalog_digest__,
                     event_n: event_n__.unwrap_or_default(),
+                    frontier_cut_us: frontier_cut_us__.unwrap_or_default(),
                 })
             }
         }
