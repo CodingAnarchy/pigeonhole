@@ -353,6 +353,7 @@ fn opened_off_the_others_cores_alone() {
             id: "a".into(),
             address: format!("127.0.0.1:{port}"),
             weight: Default::default(),
+            replication_address: Default::default(),
         }],
         partitions: vec![part("p1")],
         tables: vec![TablePlacement {
@@ -698,6 +699,7 @@ fn a_run_time_open_resplits_the_engine_memory_and_a_close_gives_it_back() {
         map_version: 1,
         nodes: vec![MapNode {
             weight: Default::default(),
+            replication_address: Default::default(),
             id: "a".into(),
             address: format!("127.0.0.1:{port}"),
         }],
@@ -853,6 +855,7 @@ fn an_open_past_the_engine_memory_is_refused_and_a_restart_serves_it() {
         memory: None,
         nodes: vec![MapNode {
             weight: Default::default(),
+            replication_address: Default::default(),
             id: "a".into(),
             address: format!("127.0.0.1:{port}"),
         }],
@@ -1397,6 +1400,7 @@ fn a_run_time_open_keeps_the_feed_history_its_partition_came_with() {
         map_version: 1,
         nodes: vec![MapNode {
             weight: Default::default(),
+            replication_address: Default::default(),
             id: "a".into(),
             address: format!("127.0.0.1:{port}"),
         }],

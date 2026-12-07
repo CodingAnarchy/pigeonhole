@@ -497,6 +497,7 @@ mod tests {
             memory: None,
             nodes: vec![Node {
                 weight: Default::default(),
+                replication_address: Default::default(),
                 id: "n1".into(),
                 address: "a:1".into(),
             }],

@@ -7755,6 +7755,13 @@ pub struct Node {
     /// D332: the node's capacity relative to the others, for the balancer (0 counts as 1).
     #[prost(uint32, tag = "3")]
     pub weight: u32,
+    /// D335: the node's replication listener, `host:port` (`phdb serve  --cluster-replication-listen`): a replica copy's follower dials it to follow a partition
+    /// this node owns, on connections served by a runtime of their own. Empty: none, and
+    /// followers dial `address`. The writer takes it only as the node reports it
+    /// (`NodeStatus.replication_listen`); a follower that can't reach it dials `address`, which
+    /// serves replication too.
+    #[prost(string, tag = "4")]
+    pub replication_address: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Partition {
@@ -8064,6 +8071,11 @@ pub struct NodeStatus {
     /// absent: unknown.
     #[prost(message, repeated, tag = "19")]
     pub degraded: ::prost::alloc::vec::Vec<DegradedRecord>,
+    /// D335: the address this node's replication listener is reached at, as its
+    /// `--cluster-replication-address` (or `--cluster-replication-listen`) gives it. Empty:
+    /// none (no flag, or an older node). A map sets a node's `replication_address` only to this.
+    #[prost(string, tag = "20")]
+    pub replication_listen: ::prost::alloc::string::String,
 }
 /// D335 PR 2b: a grantor's durable record of a partition's fallback at an epoch.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

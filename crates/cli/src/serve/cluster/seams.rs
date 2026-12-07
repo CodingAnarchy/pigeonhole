@@ -128,6 +128,12 @@ pub(crate) fn hold_install(dir: &Path) {
     }
 }
 
+/// A fault seam (tests): the node in each listed directory follows as a build before D335's
+/// replication listener does: its replica copies dial their owner's `address`, whatever the
+/// map's `replication_address` says.
+#[cfg(test)]
+pub(crate) static IGNORE_REPLICATION_ADDRESS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// Whether the seam `list` names this node's directory `dir`.
 #[cfg(test)]
 pub(crate) fn seam(list: &Mutex<Vec<PathBuf>>, dir: &Path) -> bool {
