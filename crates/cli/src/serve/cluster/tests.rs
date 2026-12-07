@@ -40,6 +40,13 @@ pub(super) static ORPHANED_HAND_OVER: std::sync::Mutex<Vec<(PathBuf, Duration)>>
 pub(super) static REPLICA_RUN: std::sync::Mutex<Vec<(PathBuf, usize)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Fresh nodes over these directories run their lease rounds, and so the writer's duties,
+/// from the moment they serve, as `run` starts them for a node with a map (#2376). Every
+/// other fresh node (not restarted) runs none until a partition opens or a hand-over raises
+/// an epoch on it, or its first map installs.
+pub(super) static ROUNDS_AT_START: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// A node over `dir` (its persisted map loaded, as `run` loads it), without tokens or TLS.
 pub(super) fn node(dir: &Path, id: &str) -> Arc<Node> {
     node_with(dir, id, "")
@@ -1923,12 +1930,24 @@ fn data_node_served(
         Duration::from_millis(500),
     );
     let follows = Arc::clone(&node);
+    // Its lease rounds, as `run` has them once `start_sync`'s sync is done, where a test
+    // asked (#2376): a restarted node's sync starts them itself.
+    let rounds = (!restart
+        && ROUNDS_AT_START
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|d| d == dir))
+    .then(|| Arc::clone(&node));
     let start: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(move || {
         if let Some(sync) = sync {
             sync();
         }
         resolver();
         follows.start_range_follows();
+        if let Some(node) = rounds {
+            node.renew_leases();
+        }
     }));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     // Stopped at the server's stop, before its listener closes, as `run` stops them (D331
@@ -2875,6 +2894,11 @@ impl Three {
         {
             let dir = test_dir();
             super::write_map(&dir, &super::map::canonical_json(&map)).unwrap();
+            // Its lease rounds run, so the writer's duties do (#2376), as `run` has them.
+            ROUNDS_AT_START
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(dir.clone());
             let (stop, db) = data_node_limits(&rt, &dir, id, local, l, tokens, limits);
             stops.push(stop);
             dbs.extend(db);
