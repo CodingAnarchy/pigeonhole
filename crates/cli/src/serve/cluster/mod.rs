@@ -42,6 +42,7 @@ pub(crate) mod range_move;
 pub(crate) mod range_prune;
 mod replay_cli;
 pub(crate) mod replay_tag;
+pub(crate) mod replication;
 mod restore;
 pub(crate) mod route;
 pub(crate) mod schema;
@@ -233,6 +234,9 @@ struct Peers {
     /// orphaned ([`range_move::ORPHANED_HAND_OVER`]; an hour in tests, where many hold a
     /// hand-built move there, and a second in the test of the duty itself).
     orphaned_hand_over: Duration,
+    /// D335: where peers reach this node's replication listener (`NodeStatus.
+    /// replication_listen`): empty without `--cluster-replication-listen`.
+    replication_address: String,
 }
 
 /// A cluster node.

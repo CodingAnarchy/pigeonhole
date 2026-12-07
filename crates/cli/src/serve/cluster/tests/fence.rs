@@ -1090,6 +1090,7 @@ fn a_map_that_changes_the_nodes_cant_also_move_a_partition() {
     let add_d = |m: &mut ClusterMap| {
         m.nodes.push(MapNode {
             weight: Default::default(),
+            replication_address: Default::default(),
             id: "d".into(),
             address: "127.0.0.1:9".into(),
         });
@@ -1180,6 +1181,7 @@ fn a_node_change_holds_back_every_later_map_until_a_majority_before_and_after_it
         for (id, port) in ["d", "e"].into_iter().zip(&new_ports) {
             grown.nodes.push(MapNode {
                 weight: Default::default(),
+                replication_address: Default::default(),
                 id: id.into(),
                 address: format!("127.0.0.1:{port}"),
             });

@@ -313,6 +313,17 @@ impl WriteBatch {
         Ok(())
     }
 
+    /// A logged batch of `builder`'s mutations, kept exactly as they are, timestamps
+    /// unstamped included (D338's conversion, ICR 0149): routed as a logged batch, never
+    /// rewritten, a `None` timestamp stamped at the share's decide as on the primary (perf2).
+    pub(crate) fn from_logged(mut builder: BatchBuilder) -> Self {
+        builder.mark_logged();
+        Self {
+            builder,
+            ..Self::default()
+        }
+    }
+
     /// Appends one change exactly as a primary logged it, **beside** the batch's ordinary
     /// writes (D336, ICR 0147): its kind, explicit timestamp and stored value, as
     /// [`push_logged`](Self::push_logged) takes them, but without marking the batch logged.

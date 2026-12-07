@@ -26,7 +26,7 @@
 //!   isn't in key order (a Decision can follow Singles with larger seqnos in its group), so
 //!   every pass still reads every stream to its end.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -142,6 +142,35 @@ pub enum Next<'a> {
     /// A catalog change (D315), in a feed of every table only: between every commit below
     /// its ceiling and every commit at or above it.
     Catalog(&'a CatalogEvent),
+}
+
+/// An external share in doubt on the primary, as a reader that includes prepares delivers it
+/// (D335 PR 4a, D338, ICR 0149): its xid, and each participant's share as the primary logged
+/// it (`ExternalShare` bodies: participants, reads, mutations). Not part of the stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedEvent {
+    /// The transaction's xid.
+    pub xid: Arc<[u8]>,
+    /// Each participant's share body, by participant stream.
+    pub shares: Vec<Vec<u8>>,
+}
+
+/// One participant record of an external share (ICR 0149): its xid, how many participants
+/// the share has, and the record's share body.
+#[derive(Debug)]
+struct SharePart {
+    xid: Arc<[u8]>,
+    want: usize,
+    body: Vec<u8>,
+}
+
+/// One external share's participant records read so far (ICR 0149).
+#[derive(Debug)]
+struct PrepareParts {
+    xid: Arc<[u8]>,
+    want: usize,
+    got: BTreeMap<usize, Vec<u8>>,
 }
 
 /// A range drop as a feed that includes feed-silent records delivers it (D331): as an empty
@@ -326,6 +355,9 @@ enum Item {
         /// An external share (D329): see [`Held::external`].
         external: bool,
         silent: bool,
+        /// With `include_prepares` (ICR 0149), the share as it was read. Boxed: only a
+        /// replica's follower pays for it.
+        share: Option<Box<SharePart>>,
     },
     Decision {
         id: Seqno,
@@ -343,6 +375,8 @@ enum Item {
     /// delivered at its own seqno.
     Abort {
         id: Seqno,
+        /// With `include_prepares` (ICR 0149), the abort's own seqno and the xid.
+        abort: Option<Box<(Seqno, Arc<[u8]>)>>,
     },
     /// A range drop (D331, type 7), at a seqno of its own, which applies nothing: the
     /// frontier passes it. A reader that includes feed-silent records (a replica's
@@ -798,6 +832,39 @@ pub struct FeedReader {
     /// Range drops queued in `ready` as empty commits, by seqno (D331; only with
     /// `include_silent`).
     drops: BTreeMap<Seqno, RangeDropEvent>,
+    /// D335 PR 4a (ICR 0149): external prepares and aborts delivered too (a replica's
+    /// follower), from [`include_prepares`](Self::include_prepares).
+    include_prepares: bool,
+    /// A reader process, or `include_prepares`: the one flag an emission tests before its
+    /// view (perf2 on #2337; the two never go together, as a reader process refuses
+    /// `include_prepares`).
+    emit_cold: bool,
+    /// Each external share's participant records read so far, by its id.
+    prepare_parts: HashMap<Seqno, PrepareParts>,
+    /// Prepared shares queued in read order, taken with
+    /// [`take_prepared`](Self::take_prepared) once each is takeable
+    /// ([`prepared_takeable`](Self::prepared_takeable)).
+    prepared_out: VecDeque<(Seqno, PreparedEvent)>,
+    /// The ids queued or delivered as prepared, with their xid: an abort of one is delivered.
+    prepared_ids: HashMap<Seqno, Arc<[u8]>>,
+    /// Ids whose Decision or abort was read at or below what was delivered (a resume's
+    /// re-read): a participant record of one read later is passed over. Pruned as the
+    /// delivered seqno passes them.
+    settled: BTreeSet<Seqno>,
+    /// Ids whose Decision was read above what was delivered before every participant record
+    /// was: a later completion is queued (it goes out before the decided commit) but isn't
+    /// kept in `prepared_ids`. Pruned as `settled` is.
+    decided_early: BTreeSet<Seqno>,
+    /// The queue is held until just before the first emission (simp724): by then every
+    /// Decision and abort at or below the resume's token has been read.
+    prepared_released: bool,
+    /// Aborts of delivered prepares, to deliver as empty commits at their own seqnos.
+    aborts: BTreeMap<Seqno, Arc<[u8]>>,
+    out_aborted: Option<Arc<[u8]>>,
+    aborted_seqno: Seqno,
+    /// The writer's `prepares_logged` when the streams were last read (ICR 0149): the idle
+    /// shortcut holds only while it hasn't moved.
+    prepares_seen: u64,
     expired: Option<Expiry>,
     /// An error that ended the reader once a commit was already taken (a blob value that
     /// couldn't be read): every later call fails, since going on would skip that commit.
@@ -935,6 +1002,7 @@ impl FeedReader {
         let history = read_history(&shared, session, &tables)?;
         let key = (3 << 62) | NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let db_id = shared.pager.db_id();
+        let emit_cold = origin.writer.is_none();
         let mut this = FeedReader {
             tables,
             prefix: spec.prefix,
@@ -998,6 +1066,18 @@ impl FeedReader {
             out_drop: None,
             drop_seqno: 0,
             drops: BTreeMap::new(),
+            include_prepares: false,
+            emit_cold,
+            prepare_parts: HashMap::new(),
+            prepared_out: VecDeque::new(),
+            prepared_ids: HashMap::new(),
+            settled: BTreeSet::new(),
+            decided_early: BTreeSet::new(),
+            prepared_released: false,
+            aborts: BTreeMap::new(),
+            out_aborted: None,
+            aborted_seqno: 0,
+            prepares_seen: 0,
         };
         let token_start = matches!(spec.start, FeedStart::Token(_));
         // A feed of every table: the catalog its start reflects, for `Now` and a snapshot
@@ -1184,6 +1264,11 @@ impl FeedReader {
                 self.backoff = READER_BACKOFF_MIN;
                 return Ok(self.lend(polled));
             };
+            // ICR 0149: a prepared share waits to be taken, so no park.
+            if self.prepared_waiting() {
+                self.leave_hold_list(on_hold_list);
+                return Ok(Next::Pending);
+            }
             let now = Instant::now();
             if now >= deadline {
                 self.leave_hold_list(on_hold_list);
@@ -1290,6 +1375,11 @@ impl FeedReader {
                 self.leave_hold_list(on_hold_list);
                 return Poll::Ready(Ok(self.lend(polled)));
             };
+            // ICR 0149: a prepared share waits to be taken.
+            if self.prepared_waiting() {
+                self.leave_hold_list(on_hold_list);
+                return Poll::Ready(Ok(Next::Pending));
+            }
             if !self.register_wake(&feed, held, cx.waker(), &mut on_hold_list) {
                 return Poll::Pending;
             }
@@ -1308,6 +1398,11 @@ impl FeedReader {
         on_hold_list: &mut bool,
     ) -> bool {
         let target = self.frontier.saturating_add(1);
+        // ICR 0149: a prepare logged moves no seqno, so it wakes a list of its own.
+        if self.include_prepares {
+            feed.wait_for_prepare(self.key, waker);
+            *on_hold_list = true;
+        }
         if held {
             // The feed's own holds (or a catalog change's) keep the frontier below the
             // watermark: park on the hold list, which their release wakes, rather than poll
@@ -1332,7 +1427,19 @@ impl FeedReader {
         // a wake that found the list empty is seen here (simp724's W2 on #1533); then a
         // publish that missed the registration.
         self.catalog_wake_missed(feed)
+            || self.prepare_logged_since()
             || self.shm.written_seqno(self.durable, self.tables.is_empty()) >= target
+    }
+
+    /// Whether an external prepare was logged since the streams were last read (ICR 0149;
+    /// only with `include_prepares`).
+    #[inline]
+    fn prepare_logged_since(&self) -> bool {
+        self.include_prepares
+            && self
+                .writer
+                .as_ref()
+                .is_some_and(|f| f.prepares_logged() != self.prepares_seen)
     }
 
     fn lend(&self, polled: Polled) -> Next<'_> {
@@ -1426,6 +1533,251 @@ impl FeedReader {
             return None;
         }
         self.out_drop.as_ref()
+    }
+
+    /// Delivers external prepares and aborts too (D335 PR 4a, D338, ICR 0149), for a
+    /// replica's follower only: a share whose every participant record is read is queued as
+    /// a [`PreparedEvent`], and the abort of one that was queued is delivered as an empty
+    /// commit at the abort's seqno, which [`aborted`](Self::aborted) names. Not part of the
+    /// stable API.
+    ///
+    /// **The contract:** while a prepared share waits, [`try_next`](Self::try_next),
+    /// [`wait`](Self::wait) and [`poll_next`](Self::poll_next) return `Pending` early (and
+    /// `wait` doesn't park), so a prepare always goes out before the next commit. After every
+    /// `Pending`, call [`take_prepared`](Self::take_prepared) until it's `None`; a caller that
+    /// doesn't spins, and one that reads `Pending` as caught up is told so too early.
+    ///
+    /// Refused once anything was delivered: a share already held would never be queued.
+    #[doc(hidden)]
+    pub fn include_prepares(&mut self) -> Result<()> {
+        // A prepare moves no seqno: only the writer's own count of them shows one was
+        // logged, which a reader process can't see.
+        if self.writer.is_none() {
+            return Err(Error::Unsupported(
+                "include_prepares in a reader process: a replica's follower runs in the writer",
+            ));
+        }
+        if self.polls != 0 {
+            return Err(Error::InvalidArgument(
+                "include_prepares after the feed was read".into(),
+            ));
+        }
+        self.include_prepares = true;
+        self.emit_cold = true;
+        Ok(())
+    }
+
+    /// The next prepared share to deliver, before the next commit (ICR 0149; only ever with
+    /// [`include_prepares`](Self::include_prepares)). Not part of the stable API.
+    #[doc(hidden)]
+    pub fn take_prepared(&mut self) -> Option<PreparedEvent> {
+        if !self.prepared_released {
+            return None;
+        }
+        let i = self.first_takeable()?;
+        self.prepared_out.remove(i).map(|(_, ev)| ev)
+    }
+
+    /// The xid of the share the empty commit last delivered aborts (ICR 0149; only ever with
+    /// [`include_prepares`](Self::include_prepares)). Not part of the stable API.
+    #[doc(hidden)]
+    #[inline]
+    pub fn aborted(&self) -> Option<&Arc<[u8]>> {
+        if self.aborted_seqno != self.out.seqno {
+            return None;
+        }
+        self.out_aborted.as_ref()
+    }
+
+    /// Whether a prepared share waits to be taken (ICR 0149): a `Pending` the reader
+    /// returned early for it, which [`take_prepared`](Self::take_prepared) ends. Not part of
+    /// the stable API.
+    #[doc(hidden)]
+    pub fn has_prepared(&self) -> bool {
+        self.prepared_waiting()
+    }
+
+    /// External shares with some participant records read and not all (test hook, ICR 0149):
+    /// none once a resumed feed has delivered past them.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn prepare_parts_pending(&self) -> usize {
+        self.prepare_parts.len()
+    }
+
+    /// Whether a released prepared share waits to be taken: `Pending` is returned early.
+    #[inline]
+    fn prepared_waiting(&self) -> bool {
+        self.prepared_released && !self.prepared_out.is_empty() && self.first_takeable().is_some()
+    }
+
+    /// The first queued share that may be delivered, in read order. One that may not yet is
+    /// passed over, and holds nothing back: a commit read after it goes out first.
+    #[cold]
+    #[inline(never)]
+    fn first_takeable(&self) -> Option<usize> {
+        self.prepared_out
+            .iter()
+            .position(|(id, ev)| self.prepared_takeable(*id, &ev.xid))
+    }
+
+    /// Whether queued share `id` of `xid` may be delivered (simp724 on #2337, ICR 0149): its
+    /// Decision or abort was read (`id` is no longer in `prepared_ids`), or its coordinator
+    /// has it in doubt. The coordinator records it in doubt only once every share is logged
+    /// at its durability, where it answers the caller. Before that a share read from the
+    /// log may still be lost, as an unsynced share is at a power loss, and its prepare
+    /// fail. The feed's durable frontier says nothing here: no prepare holds it. The
+    /// registry's lock is taken alone, never under a feed lock; the coordinator wakes the
+    /// feed after it records the share (`Feed::note_prepare_logged`), so a reader that
+    /// found it not yet in doubt reads again.
+    fn prepared_takeable(&self, id: Seqno, xid: &[u8]) -> bool {
+        !self.prepared_ids.contains_key(&id)
+            || matches!(
+                self.shared.external.lookup(xid),
+                crate::external_registry::Lookup::InDoubt(e) if e.id == id
+            )
+    }
+
+    /// Releases the prepared queue just before an emission at `key` (`None`: a caught-up
+    /// `Pending`), and prunes the settled ids it passes (simp724): every record below it has
+    /// been read. `true` to hold the emission back: a released share waits to be taken (one
+    /// not yet takeable holds nothing back).
+    #[cold]
+    #[inline(never)]
+    fn release_prepared(&mut self, key: Option<Seqno>) -> bool {
+        self.prepared_released = true;
+        match key {
+            Some(k) => {
+                self.settled = self.settled.split_off(&k);
+                self.decided_early = self.decided_early.split_off(&k);
+            }
+            None => {
+                self.settled.clear();
+                self.decided_early.clear();
+            }
+        }
+        !self.prepared_out.is_empty() && self.first_takeable().is_some()
+    }
+
+    /// The view an emission at `key` takes its commit under, for a reader process or a
+    /// feed that includes prepares (`emit_cold`); `None` to hold the emission back.
+    /// - ICR 0149: a prepared share goes out before the next commit (simp724).
+    /// - A reader process's view can lag the writer's manifest: a value separated at commit
+    ///   time names a blob file the manifest committed before the commit was logged, which a
+    ///   view record of an older manifest version doesn't list yet (simp724's question on
+    ///   #1352). Wait for a newer view, up to a bound, rather than take the commit and
+    ///   expire; past the bound, the take expires as for a file retention removed.
+    #[cold]
+    #[inline(never)]
+    fn emit_view_cold(&mut self, key: Seqno) -> Result<Option<Arc<crate::snapshot::View>>> {
+        if self.include_prepares && self.release_prepared(Some(key)) {
+            return Ok(None);
+        }
+        let view = (self.view)()?;
+        if self.writer.is_none() {
+            let listed = self
+                .ready
+                .first_key_value()
+                .is_some_and(|(_, p)| self.blobs_listed(&view, p));
+            if !listed {
+                let since = *self.blob_wait.get_or_insert_with(Instant::now);
+                if since.elapsed() < READER_BLOB_WAIT {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(view))
+    }
+
+    /// Delivers the abort at `key` (ICR 0149), if one is there: an empty commit at its seqno,
+    /// which [`aborted`](Self::aborted) names.
+    #[cold]
+    #[inline(never)]
+    fn emit_abort(&mut self, key: Seqno) -> bool {
+        self.aborts.retain(|&k, _| k >= key);
+        let Some(xid) = self.aborts.remove(&key) else {
+            return false;
+        };
+        self.out.seqno = key;
+        self.out.ts = 0;
+        self.out.changes.clear();
+        self.out_silent = false;
+        self.out_xid = None;
+        self.out_drop = None;
+        self.drop_seqno = 0;
+        self.out_aborted = Some(xid);
+        self.aborted_seqno = key;
+        true
+    }
+
+    /// A participant record of external share `id` (ICR 0149): queued once every one is read,
+    /// unless its Decision or abort was read below what was delivered.
+    #[cold]
+    #[inline(never)]
+    fn note_prepare_part(
+        &mut self,
+        id: Seqno,
+        s: usize,
+        xid: Arc<[u8]>,
+        want: usize,
+        body: Vec<u8>,
+    ) {
+        if self.settled.contains(&id) || self.prepared_ids.contains_key(&id) {
+            return;
+        }
+        let parts = self
+            .prepare_parts
+            .entry(id)
+            .or_insert_with(|| PrepareParts {
+                xid,
+                want,
+                got: BTreeMap::new(),
+            });
+        parts.got.insert(s, body);
+        if parts.got.len() < parts.want {
+            return;
+        }
+        let parts = self.prepare_parts.remove(&id).expect("just found");
+        if !self.decided_early.remove(&id) {
+            self.prepared_ids.insert(id, Arc::clone(&parts.xid));
+        }
+        self.prepared_out.push_back((
+            id,
+            PreparedEvent {
+                xid: parts.xid,
+                shares: parts.got.into_values().collect(),
+            },
+        ));
+    }
+
+    /// External share `id`'s Decision (applied at `apply`) or abort (at `abort`) was read
+    /// (ICR 0149). Below what was delivered: its shares are passed over, queued or not.
+    /// Above: a queued Prepared goes out before its commit, and an abort of one that was
+    /// queued is delivered at its seqno.
+    #[cold]
+    #[inline(never)]
+    fn note_share_ended(&mut self, id: Seqno, at: Seqno, aborted: Option<Arc<[u8]>>) {
+        self.prepare_parts.remove(&id);
+        if at <= self.delivered {
+            self.settled.insert(id);
+            self.prepared_out.retain(|(i, _)| *i != id);
+            self.prepared_ids.remove(&id);
+            return;
+        }
+        match aborted {
+            Some(xid) if self.prepared_ids.remove(&id).is_some() => {
+                self.aborts.insert(at, xid);
+            }
+            // Never queued: its records may still come, and must not be.
+            Some(_) => {
+                self.settled.insert(id);
+            }
+            None => {
+                if self.prepared_ids.remove(&id).is_none() {
+                    self.decided_early.insert(id);
+                }
+            }
+        }
     }
 
     /// Delivers the range drop at `key` (D331), if one is there: an empty commit at its
@@ -1555,6 +1907,10 @@ impl FeedReader {
         polled
     }
 
+    // Inlined into `poll`, its one caller, as before ICR 0149's checks grew it: out of line,
+    // `poll` then inlined into `try_next`, which stopped inlining into the library's
+    // `try_step`, a call level more per commit (x86 callgrind on #2337, +14 per commit).
+    #[inline(always)]
     fn poll_inner(&mut self) -> Result<Polled> {
         if let Some(e) = &self.failed {
             return Err(Error::Corruption(format!(
@@ -1635,6 +1991,7 @@ impl FeedReader {
         if self.read_through == Some(frontier)
             && !self.rechecking
             && self.held.values().all(|h| h.external)
+            && !self.prepare_logged_since()
         {
             if self.shm.is_stale() {
                 return Err(Error::SnapshotExpired);
@@ -1649,6 +2006,10 @@ impl FeedReader {
                 }
             }
             return Ok(self.pending_state());
+        }
+        if self.include_prepares {
+            // Before the reads: a prepare logged while they run is seen at the next poll.
+            self.prepares_seen = self.writer.as_ref().map_or(0, |f| f.prepares_logged());
         }
         loop {
             self.stream_reads += 1;
@@ -1931,7 +2292,12 @@ impl FeedReader {
                     changes,
                     external,
                     silent,
+                    share,
                 } => {
+                    if let Some(share) = share {
+                        let SharePart { xid, want, body } = *share;
+                        self.note_prepare_part(id, s, xid, want, body);
+                    }
                     if silent {
                         self.silent_seen.insert(id);
                     }
@@ -1984,6 +2350,9 @@ impl FeedReader {
                     ts,
                     participants,
                 } => {
+                    if self.include_prepares {
+                        self.note_share_ended(id, apply, None);
+                    }
                     if apply <= self.delivered {
                         self.remove_held(id);
                         let st = &mut self.streams[s];
@@ -2011,12 +2380,33 @@ impl FeedReader {
                         },
                     );
                 }
-                Item::Abort { id } => {
+                Item::Abort { id, abort } => {
                     // Its shares are never delivered; the abort's own seqno holds nothing, so
                     // the frontier passes it as any seqno with no event (ICR 0140's E1).
                     // Nor is it a silent commit to report (simp724's N2 on #2055): its note
                     // goes with its shares.
                     self.remove_held(id);
+                    // ICR 0149: the abort of a share delivered as prepared goes out as an
+                    // empty commit at its own seqno, in seqno order as a range drop does.
+                    if let Some(abort) = abort {
+                        let (at, xid) = *abort;
+                        self.note_share_ended(id, at, Some(xid));
+                        if self.aborts.contains_key(&at) {
+                            self.insert_ready(
+                                at,
+                                Pending::Single {
+                                    ts: 0,
+                                    changes: Raws {
+                                        heads: Box::new([]),
+                                        bytes: Box::new([]),
+                                    },
+                                    stream: s,
+                                    start,
+                                    end,
+                                },
+                            );
+                        }
+                    }
                 }
                 // Feed-silent (D331): a client's feed passes its seqno as one with no event.
                 // A replica's follower takes it in seqno order; every stream holds it, and
@@ -2184,6 +2574,7 @@ impl FeedReader {
                     changes: filter(batch, silent)?,
                     external: false,
                     silent: include_silent && silent,
+                    share: None,
                 }
             }
             // D329: an external share is held as a D263 one is, delivered at its Decision's
@@ -2197,10 +2588,26 @@ impl FeedReader {
                     changes: filter(batch, batch.is_silent())?,
                     external: true,
                     silent: include_silent && batch.is_silent(),
+                    share: self.include_prepares.then(|| {
+                        Box::new(SharePart {
+                            xid: Arc::from(share.xid()),
+                            want: share.participants().iter().count(),
+                            body: share.as_bytes().to_vec(),
+                        })
+                    }),
                 },
                 None => Item::Other,
             },
-            WalRecord::ExternalAbort { seqno, .. } => Item::Abort { id: seqno },
+            WalRecord::ExternalAbort {
+                seqno,
+                abort_seqno,
+                share,
+            } => Item::Abort {
+                id: seqno,
+                abort: self
+                    .include_prepares
+                    .then(|| Box::new((abort_seqno, Arc::<[u8]>::from(share.xid())))),
+            },
             WalRecord::RangeDrop { seqno, range } => Item::RangeDrop {
                 seqno,
                 event: include_silent.then(|| {
@@ -2285,7 +2692,7 @@ impl FeedReader {
                 Pending::Single { .. } => None,
             })
             .collect();
-        drop_undecided(
+        let expiry = drop_undecided(
             &mut self.held,
             &mut self.starts,
             &mut self.ahead.bytes,
@@ -2293,7 +2700,28 @@ impl FeedReader {
             &decided,
             checkpoints,
             floors,
-        )
+        );
+        if self.include_prepares && !self.dropped.is_empty() {
+            self.forget_dropped_prepares();
+        }
+        expiry
+    }
+
+    /// Rule C dropped shares of rounds that ended without a Decision (ICR 0149, simp724 on
+    /// #2337): a queued or partly read prepare of one never goes out, since nothing follows
+    /// it. One already delivered keeps its id, as no record of the round is left to read.
+    #[cold]
+    #[inline(never)]
+    fn forget_dropped_prepares(&mut self) {
+        let (dropped, ids) = (&self.dropped, &mut self.prepared_ids);
+        self.prepared_out.retain(|(id, _)| {
+            let keep = !dropped.contains_key(id);
+            if !keep {
+                ids.remove(id);
+            }
+            keep
+        });
+        self.prepare_parts.retain(|id, _| !dropped.contains_key(id));
     }
 
     /// A decided round's shares, taken from those held: whole, or dropped whole by an
@@ -2374,33 +2802,30 @@ impl FeedReader {
                 return Ok(Emitted::Catalog);
             }
             let Some((&key, _)) = self.ready.first_key_value() else {
+                // Caught up: every record up to the frontier is read (ICR 0149's release).
+                if self.include_prepares {
+                    self.release_prepared(None);
+                }
                 return Ok(Emitted::Nothing);
             };
             if key > limit {
+                if self.include_prepares {
+                    self.release_prepared(None);
+                }
                 return Ok(Emitted::Nothing);
             }
             // Before anything is taken: the view can fail (a reader process's attachment
             // whose writer is gone, or whose view is being republished), and a failure here
-            // leaves the commit to the next call.
-            let view = (self.view)()?;
-            // A reader process's view can lag the writer's manifest: a value separated at
-            // commit time names a blob file the manifest committed before the commit was
-            // logged, which a view record of an older manifest version doesn't list yet
-            // (simp724's question on #1352). Wait for a newer view, up to a bound, rather
-            // than take the commit and expire; past the bound, the take below expires as for
-            // a file retention removed.
-            if self.writer.is_none() {
-                let listed = self
-                    .ready
-                    .first_key_value()
-                    .is_some_and(|(_, p)| self.blobs_listed(&view, p));
-                if !listed {
-                    let since = *self.blob_wait.get_or_insert_with(Instant::now);
-                    if since.elapsed() < READER_BLOB_WAIT {
-                        return Ok(Emitted::Nothing);
-                    }
+            // leaves the commit to the next call. A reader process's and a follower's checks
+            // first, behind one flag ([`emit_view_cold`](Self::emit_view_cold)).
+            let view = if self.emit_cold {
+                match self.emit_view_cold(key)? {
+                    Some(view) => view,
+                    None => return Ok(Emitted::Nothing),
                 }
-            }
+            } else {
+                (self.view)()?
+            };
             self.blob_wait = None;
             let (_, p) = self.ready.pop_first().expect("checked");
             self.forget_ready(&p);
@@ -2489,6 +2914,10 @@ impl FeedReader {
             if !packs.iter().flat_map(Raws::iter).any(|r| kept(&r)) {
                 // A range drop's empty commit (D331), only ever with `include_silent`.
                 if !self.drops.is_empty() && self.emit_drop(key) {
+                    return Ok(Emitted::Commit);
+                }
+                // An abort's (ICR 0149), only ever with `include_prepares`.
+                if !self.aborts.is_empty() && self.emit_abort(key) {
                     return Ok(Emitted::Commit);
                 }
                 continue;

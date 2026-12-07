@@ -551,6 +551,14 @@ pub(crate) struct Inner {
     /// table, the bit or the gate back. In memory only: after a reopen the missing table
     /// refuses them ("not a replica").
     promoted: Arc<AtomicBool>,
+    /// D338: a promote is converting the replica's inert prepares (its `promoting` row is
+    /// durable): applies and decides are refused until it ends. Loaded at open from the row,
+    /// as a writable open finishes the promote (ICR 0149).
+    promoting: AtomicBool,
+    /// D338 (perf2's should-fix on #2337): every apply holds it read from its `promoting`
+    /// check through its commit, and a promote's conversion holds it write to set the flag,
+    /// so no apply that passed the check commits after the conversion read the rows.
+    promote_gate: std::sync::RwLock<()>,
     options: EngineOptions,
     path: PathBuf,
     runtime: Mutex<Option<Runtime<ShardState>>>,
@@ -964,6 +972,7 @@ impl Engine {
     pub fn open(path: &Path, options: EngineOptions) -> Result<Arc<Engine>> {
         let (engine, _) =
             Self::open_writer(path, options, Mode::EngineOwned, None).map_err(|(e, _)| e)?;
+        engine.finish_promote();
         Ok(engine)
     }
 
@@ -982,7 +991,10 @@ impl Engine {
         handover: Handover,
     ) -> std::result::Result<Arc<Engine>, (Error, Handover)> {
         match Self::open_writer(path, options, Mode::EngineOwned, Some(handover)) {
-            Ok((engine, _)) => Ok(engine),
+            Ok((engine, _)) => {
+                engine.finish_promote();
+                Ok(engine)
+            }
             // A failed open always gives the handover back (the locks move into the engine
             // as its last step); the `None` arm is unreachable by construction.
             Err((e, handover)) => Err((
@@ -1049,6 +1061,9 @@ impl Engine {
         }
         let (engine, shards) =
             Self::open_writer(path, options, Mode::ApplicationOwned, None).map_err(|(e, _)| e)?;
+        // D338 (perf2's should-fix on #2337): a mid-promote file's flag is set here too, so no
+        // decide runs before the caller's `promote` finishes it.
+        engine.finish_promote();
         let workers = std::mem::take(
             &mut *engine
                 .inner
@@ -2192,6 +2207,8 @@ impl Engine {
                     .is_some(),
             ),
             promoted: Arc::new(AtomicBool::new(false)),
+            promoting: AtomicBool::new(false),
+            promote_gate: std::sync::RwLock::new(()),
             options,
             path: path.to_path_buf(),
             runtime: Mutex::new(None),
@@ -2354,6 +2371,8 @@ impl Engine {
             read_only: true,
             replica: AtomicBool::new(false),
             promoted: Arc::new(AtomicBool::new(false)),
+            promoting: AtomicBool::new(false),
+            promote_gate: std::sync::RwLock::new(()),
             options,
             path: path.to_path_buf(),
             runtime: Mutex::new(None),
@@ -2517,6 +2536,8 @@ impl Engine {
                 "only a replica applies its primary's range drop".to_owned(),
             ));
         }
+        let _gate = self.inner.apply_gate();
+        self.inner.refuse_promoting_apply()?;
         self.inner.drop_range(table, start, end)
     }
 
@@ -2530,6 +2551,8 @@ impl Engine {
     /// missing, an id is reserved, or the edits mix a drop with anything else (a primary's
     /// catalog change is one create, one family added, or one drop).
     pub fn apply_catalog(&self, edits: &[pigeonhole_format::manifest::Edit]) -> Result<()> {
+        let _gate = self.inner.apply_gate();
+        self.inner.refuse_promoting_apply()?;
         self.inner.apply_catalog(edits)
     }
 
@@ -2569,11 +2592,33 @@ impl Engine {
                 "a replicated run is a non-empty batch of logged mutations".to_owned(),
             ));
         }
+        let _gate = self.inner.apply_gate();
         self.push_replication_state(&mut batch, state)?;
+        // D338: a spanning share's decided apply deletes its inert prepared row in the same
+        // commit (simp724's must: a promote never revives an applied share). A replica that
+        // never held one writes a tombstone its compaction drops.
+        if let Some(xid) = xid {
+            push_prepared_row(&mut batch, xid, None)?;
+        }
         self.inner.shared.clock.seed_ts(max_ts);
         self.inner.shared.refuse_blocking_on_driver("commit")?;
         self.inner
             .commit_blocking_with(batch, Some(Durability::GroupSync), xid)
+    }
+
+    /// Appends a replicated prepare's inert row, or with `None` its delete, to a replicated
+    /// run's `batch` (D335 PR 4a, D338, ICR 0149): it commits with the run's part through
+    /// [`apply_replicated_with`](Self::apply_replicated_with), under its gate and its
+    /// `promoting` check (cli692's Q1 on #2337: no commit of its own). Not part of the
+    /// stable API.
+    #[doc(hidden)]
+    pub fn push_replicated_share(
+        &self,
+        batch: &mut WriteBatch,
+        xid: &[u8],
+        shares: Option<&[u8]>,
+    ) -> Result<()> {
+        push_prepared_row(batch, xid, shares)
     }
 
     /// Commits `batch`, every mutation [`push_logged`](WriteBatch::push_logged), on a
@@ -2674,6 +2719,7 @@ impl Engine {
     /// Commits only the replica's state cell (D315 PR 3): after an applied catalog change,
     /// whose own commit is the manifest's.
     pub fn store_replication_state(&self, state: &[u8]) -> Result<CommitInfo> {
+        let _gate = self.inner.apply_gate();
         let mut batch = WriteBatch::new();
         self.push_replication_state(&mut batch, state)?;
         self.commit(batch, Some(Durability::GroupSync))
@@ -2708,7 +2754,233 @@ impl Engine {
     /// finish, since a writable open clears it (`clear_stale_replica_bit`). `InvalidArgument`
     /// unless it is a replica.
     pub fn promote(&self) -> Result<()> {
-        self.inner.promote()
+        // D338 (ICR 0149): the replica's inert prepares become real ones first.
+        self.convert_prepared()?;
+        #[cfg(feature = "test-hooks")]
+        promote_stop(PromoteStop::BeforeDrop)?;
+        self.inner.promote()?;
+        self.inner.promoting.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// D338's conversion, the steps before `promote`'s drop (ICR 0149): the `promoting` row,
+    /// written durably once (the flag first, so no apply or decide gets in between), then a
+    /// real external PREPARE for each `prepared/<xid>` row not already in doubt (a redo after
+    /// a crash finds some already reinstalled), then every row deleted. Idempotent, so a
+    /// writable open with the row present runs it again. Nothing on a database with no state
+    /// table.
+    fn convert_prepared(&self) -> Result<()> {
+        use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
+        if self.inner.catalog().table(REPLICA_TABLE).is_none() {
+            return Ok(());
+        }
+        // Every apply that passed its check has committed once the gate is ours, and none
+        // after it passes (perf2's should-fix on #2337).
+        let first = {
+            let _gate = self
+                .inner
+                .promote_gate
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            !self.inner.promoting.swap(true, Ordering::AcqRel)
+        };
+        if first {
+            let marked = self
+                .get_latest(
+                    REPLICA_TABLE,
+                    REPLICA_FAMILY,
+                    REPLICA_PROMOTING_ROW,
+                    REPLICA_STATE_QUALIFIER,
+                )?
+                .is_some();
+            if !marked {
+                let mut batch = WriteBatch::new();
+                let stored = [pigeonhole_format::value::ValueTag::Bytes as u8];
+                batch.push_logged(
+                    REPLICA_TABLE,
+                    REPLICA_FAMILY,
+                    Kind::Put,
+                    REPLICA_PROMOTING_ROW,
+                    REPLICA_STATE_QUALIFIER,
+                    REPLICA_STATE_TS,
+                    &stored,
+                )?;
+                if let Err(e) =
+                    self.inner
+                        .commit_blocking_with(batch, Some(Durability::GroupSync), None)
+                {
+                    self.inner.promoting.store(false, Ordering::Release);
+                    return Err(e);
+                }
+            }
+        }
+        #[cfg(feature = "test-hooks")]
+        promote_stop(PromoteStop::AfterMark)?;
+        let rows = self.prepared_rows()?;
+        for (xid, shares) in &rows {
+            match self.inner.shared.external.lookup(xid) {
+                // Reinstalled at open: converted before the crash.
+                crate::external_registry::Lookup::InDoubt(_) => {}
+                _ => {
+                    self.prepare_replicated(xid, shares)?;
+                    #[cfg(feature = "test-hooks")]
+                    promote_stop(PromoteStop::AfterFirstConversion)?;
+                }
+            }
+        }
+        if !rows.is_empty() {
+            let mut batch = WriteBatch::new();
+            for (xid, _) in &rows {
+                push_prepared_row(&mut batch, xid, None)?;
+            }
+            self.inner
+                .commit_blocking_with(batch, Some(Durability::GroupSync), None)?;
+        }
+        Ok(())
+    }
+
+    /// Every `prepared/<xid>` row of the replica state table, with its encoded shares (D338).
+    fn prepared_rows(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
+        use std::ops::Bound;
+        let mut end = REPLICA_PREPARED_PREFIX.to_vec();
+        *end.last_mut().expect("non-empty") += 1;
+        let snapshot = self.inner.snapshot()?;
+        let mut cursor = self.scan(
+            &snapshot,
+            REPLICA_TABLE,
+            crate::read::ScanSpec::new(
+                Bound::Included(REPLICA_PREPARED_PREFIX.to_vec()),
+                Bound::Excluded(end),
+            ),
+        )?;
+        let mut keys = Vec::new();
+        while cursor.next_row()? {
+            keys.push(cursor.row().to_vec());
+        }
+        let mut rows = Vec::new();
+        for row in keys {
+            let Some(cell) = self.get_latest(
+                REPLICA_TABLE,
+                REPLICA_FAMILY,
+                &row,
+                REPLICA_PREPARED_QUALIFIER,
+            )?
+            else {
+                continue;
+            };
+            let xid = row[REPLICA_PREPARED_PREFIX.len()..].to_vec();
+            rows.push((xid, cell.stored().get(1..).unwrap_or_default().to_vec()));
+        }
+        Ok(rows)
+    }
+
+    /// D338 (ICR 0149): a promote that was converting when the database closed finishes at
+    /// a writable open, before any caller can start a resolver or a gate. Best effort: if it
+    /// fails, the `promoting` flag stays set (applies and decides refused) and the next
+    /// `promote` call finishes it. Application-owned mode skips it (its shards don't run
+    /// yet); its caller's `promote` finishes it.
+    pub(crate) fn finish_promote(&self) {
+        if self.inner.read_only || self.inner.application_owned {
+            if self.promote_started().unwrap_or(false) {
+                self.inner.promoting.store(true, Ordering::Release);
+            }
+            return;
+        }
+        match self.promote_started() {
+            Ok(true) => {
+                self.inner.promoting.store(true, Ordering::Release);
+                if let Err(e) = self.promote() {
+                    crate::shard::trace!("finishing a promote at open failed ({e}); promote again");
+                }
+            }
+            Ok(false) => {}
+            Err(e) => crate::shard::trace!("reading a promote's mark at open failed ({e})"),
+        }
+    }
+
+    /// Whether a promote was converting when this database last closed (its `promoting` row
+    /// is there): a writable open finishes it (ICR 0149).
+    fn promote_started(&self) -> Result<bool> {
+        use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
+        if self.inner.catalog().table(REPLICA_TABLE).is_none() {
+            return Ok(false);
+        }
+        Ok(self
+            .get_latest(
+                REPLICA_TABLE,
+                REPLICA_FAMILY,
+                REPLICA_PROMOTING_ROW,
+                REPLICA_STATE_QUALIFIER,
+            )?
+            .is_some())
+    }
+
+    /// Logs an external PREPARE from a replica's replicated shares (D338's conversion, ICR
+    /// 0149). Refused unless a promote is converting. Not part of the stable API.
+    #[doc(hidden)]
+    pub fn prepare_replicated(&self, xid: &[u8], shares: &[u8]) -> Result<CommitInfo> {
+        if !self.inner.promoting.load(Ordering::Acquire) {
+            return Err(Error::InvalidArgument(
+                "prepare_replicated outside a promote's conversion".to_owned(),
+            ));
+        }
+        let shares = decode_prepared_shares(shares)?;
+        let mut builder = BatchBuilder::with_capacity(shares.iter().map(Vec::len).sum());
+        let mut reads = Vec::new();
+        let mut max_ts = 0;
+        for body in &shares {
+            let share = pigeonhole_format::wal::ExternalShare::decode(body, true)
+                .map_err(|e| Error::Corruption(format!("a replicated prepared share: {e}")))?;
+            if share.xid() != xid {
+                return Err(Error::Corruption(
+                    "a replicated prepared share of another xid".to_owned(),
+                ));
+            }
+            // Every mutation as the primary logged it: routed values never converted again,
+            // a `None` timestamp left for the decide (perf2).
+            if let Some(batch) = share.batch() {
+                for m in batch.iter() {
+                    let m = m.map_err(|e| {
+                        Error::Corruption(format!("a replicated prepared mutation: {e}"))
+                    })?;
+                    if let Some(ts) = m.ts {
+                        max_ts = max_ts.max(ts);
+                    }
+                    builder.push(m.table, m.family, m.kind, m.row, m.qualifier, m.ts, m.value)?;
+                }
+            }
+            for r in share.reads() {
+                let r = r.map_err(|e| Error::Corruption(format!("a replicated read: {e}")))?;
+                reads.push(crate::write::ReadKey {
+                    table: r.table,
+                    row: r.row.to_vec(),
+                    family: r.family,
+                    qualifier: r.qualifier.map(<[u8]>::to_vec),
+                });
+            }
+        }
+        // Past every explicit timestamp the primary's clock had passed: a local write
+        // stamped after the promote sorts above them (perf2).
+        self.inner.shared.clock.seed_ts(max_ts);
+        let snapshot = self.inner.snapshot()?;
+        self.inner
+            .prepare_external(
+                crate::write::WriteBatch::from_logged(builder),
+                Durability::Sync,
+                Some(crate::write::Validate::new(snapshot, reads)),
+                xid,
+            )
+            .map_err(|e| match e {
+                // The replica's own in-doubt limits (perf2's should-consider on #2337): its
+                // primary held these shares under its, so they fit there, not here.
+                Error::Busy => Error::InvalidArgument(
+                    "converting a replicated prepare hit this database's in-doubt limits: \
+                     raise them (in_doubt_limits) to at least its primary's and promote again"
+                        .to_owned(),
+                ),
+                e => e,
+            })
     }
 
     /// The digest of this database's catalog (#1853 part C2): its table ids, but a replica's
@@ -2745,6 +3017,8 @@ impl Engine {
     /// is refused.
     fn push_replication_state(&self, batch: &mut WriteBatch, state: &[u8]) -> Result<()> {
         self.inner.refuse_promoted()?;
+        // D338: once a promote has started converting, no apply.
+        self.inner.refuse_promoting_apply()?;
         if self
             .inner
             .catalog()
@@ -5812,6 +6086,35 @@ impl Inner {
     }
 
     /// `ReadOnly` once promoted (simp724's P1 on #1436).
+    /// `Busy` while a promote converts the replica's inert prepares (D338): a decide, which
+    /// its caller (the resolver) retries once the promote has finished.
+    fn refuse_promoting(&self) -> Result<()> {
+        if self.promoting.load(Ordering::Acquire) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// An apply while a promote converts the replica's inert prepares (D338): refused for
+    /// good, naming what finishes it (perf2's should-consider on #2337).
+    fn refuse_promoting_apply(&self) -> Result<()> {
+        if self.promoting.load(Ordering::Acquire) {
+            return Err(Error::InvalidArgument(
+                "a promote is converting this replica's prepares: no apply now; call promote to \
+                 finish it"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The gate an apply holds from its `promoting` check through its commit (D338).
+    fn apply_gate(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.promote_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn refuse_promoted(&self) -> Result<()> {
         if self.promoted.load(Ordering::Relaxed) {
             return Err(Error::InvalidArgument(
@@ -6675,6 +6978,9 @@ impl Inner {
             return Err(Error::ReadOnly);
         }
         self.check_writable()?;
+        // D338 (simp724's M1): no decide while a promote converts the replica's prepares; a
+        // share decided before its row is deleted would be prepared again by the redo.
+        self.refuse_promoting()?;
         let entry = match self.shared.external.lookup(xid) {
             crate::external_registry::Lookup::InDoubt(e) => e,
             crate::external_registry::Lookup::Absent => return Ok(None),
@@ -8096,6 +8402,115 @@ const REPLICA_STATE_ROW: &[u8] = b"replication";
 const REPLICA_STATE_QUALIFIER: &[u8] = b"state";
 /// See [`REPLICA_STATE_ROW`].
 const REPLICA_STATE_TS: Timestamp = 1;
+/// D338: a replicated prepare's inert row in the replica state table is this prefix and the
+/// xid; its one cell, at [`REPLICA_STATE_TS`], holds the encoded participant shares (FORMAT
+/// §8.2).
+const REPLICA_PREPARED_PREFIX: &[u8] = b"prepared/";
+/// See [`REPLICA_PREPARED_PREFIX`].
+const REPLICA_PREPARED_QUALIFIER: &[u8] = b"shares";
+/// D338: the replica state table's row a promote writes before it converts the inert
+/// prepares (its cell at [`REPLICA_STATE_TS`], qualifier [`REPLICA_STATE_QUALIFIER`]): from
+/// it, applies and decides are refused, and a writable open finishes the promote.
+const REPLICA_PROMOTING_ROW: &[u8] = b"promoting";
+
+/// Where a test stops the next `promote` on this thread, as a crash there would (D338's
+/// crash tests, ICR 0149). Test hooks only.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromoteStop {
+    /// After the `promoting` row, before any conversion.
+    AfterMark,
+    /// After the first share's conversion.
+    AfterFirstConversion,
+    /// After the rows' deletes, before the state table's drop.
+    BeforeDrop,
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static PROMOTE_STOP: std::cell::Cell<Option<PromoteStop>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arms the next `promote` on this thread to stop at `at` (one shot). Test hooks only.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stop_next_promote(at: PromoteStop) {
+    PROMOTE_STOP.with(|s| s.set(Some(at)));
+}
+
+#[cfg(feature = "test-hooks")]
+fn promote_stop(here: PromoteStop) -> Result<()> {
+    if PROMOTE_STOP.with(|s| s.get()) == Some(here) {
+        PROMOTE_STOP.with(|s| s.set(None));
+        return Err(Error::InvalidArgument(format!(
+            "injected: a promote stopped {here:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Encodes a replicated prepare's participant shares as its inert row's value (D338, ICR
+/// 0149): a u32 count, then each share as a u32 length and its bytes, little-endian. Not
+/// part of the stable API.
+#[doc(hidden)]
+pub fn encode_prepared_shares(shares: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + shares.iter().map(|s| 4 + s.len()).sum::<usize>());
+    out.extend_from_slice(&(shares.len() as u32).to_le_bytes());
+    for s in shares {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s);
+    }
+    out
+}
+
+/// [`encode_prepared_shares`]'s shares back.
+fn decode_prepared_shares(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let bad = || Error::Corruption("a replicated prepare's inert row".to_owned());
+    let u32_of = |b: &mut &[u8]| -> Result<usize> {
+        let (h, t) = b.split_first_chunk::<4>().ok_or_else(bad)?;
+        *b = t;
+        Ok(u32::from_le_bytes(*h) as usize)
+    };
+    let n = u32_of(&mut bytes)?;
+    let mut shares = Vec::with_capacity(n.min(1 << 10));
+    for _ in 0..n {
+        let len = u32_of(&mut bytes)?;
+        let (s, t) = bytes.split_at_checked(len).ok_or_else(bad)?;
+        shares.push(s.to_vec());
+        bytes = t;
+    }
+    if !bytes.is_empty() || shares.is_empty() {
+        return Err(bad());
+    }
+    Ok(shares)
+}
+
+/// Appends `xid`'s inert prepared row to `batch` (D338): a put of `shares`, or with `None`
+/// its delete.
+fn push_prepared_row(batch: &mut WriteBatch, xid: &[u8], shares: Option<&[u8]>) -> Result<()> {
+    let mut row = Vec::with_capacity(REPLICA_PREPARED_PREFIX.len() + xid.len());
+    row.extend_from_slice(REPLICA_PREPARED_PREFIX);
+    row.extend_from_slice(xid);
+    let (kind, stored) = match shares {
+        Some(s) => {
+            let mut stored = Vec::with_capacity(1 + s.len());
+            stored.push(pigeonhole_format::value::ValueTag::Bytes as u8);
+            stored.extend_from_slice(s);
+            (Kind::Put, stored)
+        }
+        None => (Kind::CellDelete, Vec::new()),
+    };
+    batch.push_logged(
+        pigeonhole_format::manifest::REPLICA_TABLE,
+        pigeonhole_format::manifest::REPLICA_FAMILY,
+        kind,
+        &row,
+        REPLICA_PREPARED_QUALIFIER,
+        REPLICA_STATE_TS,
+        &stored,
+    )
+}
 
 /// Routes a replica's batch of a primary's logged mutations (D315 PR 3,
 /// [`WriteBatch::push_logged`]): each family must exist in its table here, with its merge

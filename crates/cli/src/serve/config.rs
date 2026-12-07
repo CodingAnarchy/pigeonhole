@@ -416,6 +416,37 @@ pub(crate) struct ServeArgs {
         conflicts_with = "file"
     )]
     pub cluster_replica_ack_timeout_ms: u64,
+    /// A second listener for replication (D335): the `FollowAcked` streams of replica copies
+    /// following this node's partitions, on connections served by a runtime of their own, so
+    /// replication's acknowledgements never queue behind client calls. Followers dial it once
+    /// the map's `replication_address` for this node names it; `--listen` serves
+    /// replication too, for followers that don't (an older build, or a map without it).
+    /// Same TLS and tokens as `--listen`.
+    #[arg(
+        long,
+        value_name = "ADDR",
+        requires = "cluster",
+        conflicts_with = "file"
+    )]
+    pub cluster_replication_listen: Option<SocketAddr>,
+    /// The `host:port` peers dial to reach `--cluster-replication-listen`: what this node
+    /// reports, and what the map's `replication_address` for it must say. Without it, the
+    /// listen address itself, which then can't be unspecified (`0.0.0.0` or `[::]`).
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        requires = "cluster_replication_listen"
+    )]
+    pub cluster_replication_address: Option<String>,
+    /// The replication listener's runtime threads (D335), placed as the network threads are.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u16).range(1..=64),
+        requires = "cluster_replication_listen"
+    )]
+    pub cluster_replication_threads: u16,
     /// The window a partition's load is averaged over (an exponential average, each 30 s
     /// reading weighing `1 − e^(−30/window)`), and the node's device ceiling taken across,
     /// in seconds, 30 to 86400 (D332): what the cluster balancer compares. Measured on every

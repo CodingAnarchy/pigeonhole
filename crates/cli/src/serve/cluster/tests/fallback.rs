@@ -28,7 +28,7 @@ fn following(
 }
 
 /// p3 on its lease at c, and a's replica of it following.
-fn follow_p3(rt: &tokio::runtime::Runtime, ports: &[u16]) {
+pub(super) fn follow_p3(rt: &tokio::runtime::Runtime, ports: &[u16]) {
     rt.block_on(async {
         eventually_why(
             FOLLOW,
@@ -59,9 +59,9 @@ fn follow_p3(rt: &tokio::runtime::Runtime, ports: &[u16]) {
 
 /// Three leased nodes, each on its own runtime and keeping its database, so one can be
 /// stopped and started again on its port as a restarted node.
-struct Restartable {
-    dirs: [PathBuf; 3],
-    ports: Vec<u16>,
+pub(super) struct Restartable {
+    pub(super) dirs: [PathBuf; 3],
+    pub(super) ports: Vec<u16>,
     runtimes: Vec<Option<tokio::runtime::Runtime>>,
     stops: Vec<Option<tokio::sync::oneshot::Sender<()>>>,
     dbs: Vec<Option<pigeonhole::Pigeonhole>>,
@@ -71,8 +71,14 @@ impl Restartable {
     const IDS: [&str; 3] = ["a", "b", "c"];
     const PARTS: [&str; 3] = ["p1", "p2", "p3"];
 
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
+        Self::start_then(|_| {})
+    }
+
+    /// [`Self::start`], with `before` run on the nodes' directories before any starts.
+    pub(super) fn start_then(before: impl FnOnce(&[PathBuf; 3])) -> Self {
         let dirs = [test_dir(), test_dir(), test_dir()];
+        before(&dirs);
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -111,14 +117,24 @@ impl Restartable {
 
     /// Stops node `i` (its server and its tasks), then starts it again on its port with
     /// its database, as a restarted node.
-    fn restart(&mut self, i: usize, client: &tokio::runtime::Runtime) {
+    pub(super) fn restart(&mut self, i: usize, client: &tokio::runtime::Runtime) {
+        self.stop(i, client);
+        self.start_again(i);
+    }
+
+    /// Stops node `i` (its server and its tasks), and waits until its port is closed.
+    pub(super) fn stop(&mut self, i: usize, client: &tokio::runtime::Runtime) {
         let _ = self.stops[i].take().expect("running").send(());
         self.runtimes[i]
             .take()
             .expect("running")
             .shutdown_background();
+        client.block_on(stopped(self.ports[i]));
+    }
+
+    /// Starts node `i`, stopped, again on its port with its database, as a restarted node.
+    pub(super) fn start_again(&mut self, i: usize) {
         let port = self.ports[i];
-        client.block_on(stopped(port));
         let listener = HeldPort::take(port).listen();
         listener.set_nonblocking(true).unwrap();
         let rt = node_runtime();
