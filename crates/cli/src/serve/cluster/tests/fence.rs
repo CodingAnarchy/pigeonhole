@@ -4675,6 +4675,7 @@ fn an_earlier_writers_split_before_its_hand_over_is_aborted_and_leaves_no_partit
             key: b"d".to_vec(),
             node: "c".into(),
             id: None,
+            replica_nodes: None,
         };
         let (id, new) = super::super::range_move::begin_split(
             &args,
@@ -4739,6 +4740,7 @@ fn an_earlier_writers_split_past_its_hand_over_is_finished() {
             key: b"d".to_vec(),
             node: "c".into(),
             id: None,
+            replica_nodes: None,
         };
         super::super::range_move::STOP
             .lock()
