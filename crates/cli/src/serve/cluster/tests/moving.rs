@@ -174,7 +174,6 @@ fn a_move_stopped_after_any_step_finishes_when_run_again() {
 
 use crate::serve::proto::MovePhase;
 
-/// p1's move record in the map node `port` holds (D332 PR 2): its id and phase.
 /// Waits until `port`'s map shows p1's move at `want` (`None`: no move). `b` isn't the
 /// writer: the writer's `push_all` returns once its pushes finish or time out, so b's map can
 /// lag the call that changed it (#2350's Windows run).
@@ -188,6 +187,7 @@ async fn phase_at(port: u16, want: Option<MovePhase>, what: &str) {
     .await;
 }
 
+/// p1's move record in the map node `port` holds (D332 PR 2): its id and phase.
 async fn record(port: u16) -> Option<(String, MovePhase)> {
     let m = client(port)
         .await
