@@ -52,6 +52,13 @@ impl Pair {
     /// Everything the feed has now, through the wire encoding, applied in one run between
     /// catalog changes.
     fn sync(&mut self) -> Vec<ReplicatedEvent> {
+        let events = self.delivered();
+        apply(&self.replica, &events);
+        events
+    }
+
+    /// Everything the feed has now, through the wire encoding, not applied.
+    fn delivered(&mut self) -> Vec<ReplicatedEvent> {
         let mut events = Vec::new();
         while self
             .feed
@@ -64,7 +71,6 @@ impl Pair {
             assert_eq!(decoded, event);
             events.push(decoded);
         }
-        apply(&self.replica, &events);
         events
     }
 
@@ -137,6 +143,33 @@ fn a_prepared_share_reaches_a_replica_and_is_in_doubt_once_promoted() {
     assert!(p.replica.decide(b"x1", true).unwrap().is_some());
     assert_eq!(get(&p.replica, b"a").as_deref(), Some(&b"x1"[..]));
     assert_eq!(get(&p.replica, b"z").as_deref(), Some(&b"x1"[..]));
+}
+
+/// D335 PR 4b (simp724's I3 finding on #2375): a replica's position and the prepares it
+/// holds come from one snapshot, so an apply between the two reads shows in neither. Read
+/// apart, the decided commit's apply could drop the share from the list while the position
+/// still read below its commit, and a failover's union would miss it.
+#[test]
+fn a_replicas_position_and_held_prepares_agree_across_an_apply() {
+    let (mut p, _rv) = pair(53);
+    p.prepare(b"x9");
+    p.sync();
+    let (before, held) = p.replica.held_prepares().unwrap().unwrap();
+    assert_eq!(held, [b"x9".to_vec()]);
+    p.primary.decide(b"x9", true).unwrap().unwrap();
+    let decided = p.delivered();
+    assert!(!decided.is_empty());
+    let replica = p.replica.clone();
+    pigeonhole_engine::during_next_replica_holdings(move || apply(&replica, &decided));
+    assert_eq!(
+        p.replica.held_prepares().unwrap().unwrap(),
+        (before, vec![b"x9".to_vec()]),
+        "the apply inside the read shows in neither half"
+    );
+    let (after, held) = p.replica.held_prepares().unwrap().unwrap();
+    assert!(after > before, "{after} {before}");
+    assert!(held.is_empty(), "{held:?}");
+    assert_eq!(get(&p.replica, b"a").as_deref(), Some(&b"x9"[..]));
 }
 
 /// A share decided on the primary: its commit deletes the inert row in the same commit, so

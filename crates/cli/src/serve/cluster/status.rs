@@ -92,21 +92,23 @@ impl Node {
                 // their prepares by `held_prepares` (I3).
                 lp.replica_applied_position =
                     (c.applied > 0).then(|| crate::serve::acks::Pos::commit(c.applied).into());
-                // D335 PR 4b (I3): the prepares it holds inert, read after the position above,
-                // so they hold every prepare the position covers (one decided since has its
-                // commit applied, which the position doesn't yet show: a later answer has it).
-                // Read only for a copy a failover counts (following or behind): one it can't
-                // read isn't counted (its state unknown), as a failover's union could
-                // otherwise miss a share only it holds.
+                // D335 PR 4b (I3): for a copy a failover counts (following or behind), the
+                // position and the prepares it holds inert come from one snapshot of its
+                // state table, which an apply writes in one commit (simp724's finding on
+                // #2375): read apart, an apply between them could drop a share whose decided
+                // commit the position doesn't show yet, and the union would miss it. One it
+                // can't read isn't counted (its state unknown).
                 let counted = matches!(
                     c.state,
                     proto::ReplicaState::Following | proto::ReplicaState::Behind
                 );
                 let held = match copy.service.part() {
                     Ok(part) if counted => part.db.held_prepares().map_err(|e| e.to_string()),
-                    _ => Ok(Vec::new()),
+                    _ => Ok(None),
                 };
-                if let Ok(held) = &held {
+                if let Ok(Some((applied, held))) = &held {
+                    lp.replica_applied_position =
+                        (*applied > 0).then(|| crate::serve::acks::Pos::commit(*applied).into());
                     lp.held_prepares = held
                         .iter()
                         .map(|x| String::from_utf8_lossy(x).into_owned())

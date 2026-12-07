@@ -928,22 +928,23 @@ impl Pigeonhole {
         Ok(self.replication_state()?.map(|s| s.after.seqno))
     }
 
-    /// The xids of the prepares a replica holds inert (D338, ICR 0149), each kept until its
-    /// decided commit or its abort applies, and converted to shares in doubt by a promote.
-    /// What a cluster replica copy reports as `held_prepares` (D335 PR 4b). Empty on a
-    /// database that isn't a replica. Not part of the stable API.
+    /// What a replica holds, from one snapshot (D335 PR 4b, simp724's I3 finding on #2375):
+    /// the primary's commit seqno it applied through, and the xids of the prepares it holds
+    /// inert (D338, ICR 0149), each kept until its decided commit or its abort applies and
+    /// converted to a share in doubt by a promote. An apply writes both in one commit, so
+    /// they always agree: what a cluster replica copy reports as its position and
+    /// `held_prepares`. `None` on a database that isn't a replica. Not part of the stable
+    /// API.
     #[doc(hidden)]
-    pub fn held_prepares(&self) -> Result<Vec<Vec<u8>>> {
-        // Not a replica yet (nothing applied, so no state table): none held.
-        if self.replication_state()?.is_none() {
-            return Ok(Vec::new());
-        }
-        Ok(self
-            .engine()
-            .replicated_prepares()?
-            .into_iter()
-            .map(|(xid, _)| xid)
-            .collect())
+    pub fn held_prepares(&self) -> Result<Option<(u64, Vec<Vec<u8>>)>> {
+        let Some((state, rows)) = self.engine().replica_holdings()? else {
+            return Ok(None);
+        };
+        let state = State::decode(&state)?;
+        Ok(Some((
+            state.after.seqno,
+            rows.into_iter().map(|(xid, _)| xid).collect(),
+        )))
     }
 
     fn replication_state(&self) -> Result<Option<State>> {

@@ -2840,18 +2840,62 @@ impl Engine {
     }
 
     /// Every `prepared/<xid>` row of the replica state table, with its encoded shares (D338):
-    /// the prepares a replica holds inert, which a promote converts. A cluster replica copy
-    /// reports their xids (D335 PR 4b, ICR 0149's I3). Empty on a database that never
-    /// replicated. Not part of the stable API.
+    /// the prepares a replica holds inert, which a promote converts. Empty on a database that
+    /// never replicated. Not part of the stable API.
     #[doc(hidden)]
     pub fn replicated_prepares(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self
+            .inner
+            .catalog()
+            .table(pigeonhole_format::manifest::REPLICA_TABLE)
+            .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let snapshot = self.inner.snapshot()?;
+        self.prepared_rows_at(&snapshot)
+    }
+
+    /// The replica's state cell and its `prepared/<xid>` rows (each with its encoded shares),
+    /// read from one snapshot (D335 PR 4b, simp724's I3 finding on #2375): an apply writes
+    /// the state and the rows it adds or deletes in one commit, so the position the state
+    /// names and the prepares held always agree. A cluster replica copy reports both in one
+    /// `Status` answer, which a covered failover's union reads. `None` on a database that
+    /// isn't a replica (no state table, or no state yet). Not part of the stable API.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn replica_holdings(&self) -> Result<Option<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)>> {
+        use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
+        if self.inner.catalog().table(REPLICA_TABLE).is_none() {
+            return Ok(None);
+        }
+        let snapshot = self.inner.snapshot()?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(hook) = HOLDINGS_HOOK.with(std::cell::Cell::take) {
+            hook();
+        }
+        let Some(state) = self.get(
+            &snapshot,
+            REPLICA_TABLE,
+            REPLICA_FAMILY,
+            REPLICA_STATE_ROW,
+            REPLICA_STATE_QUALIFIER,
+        )?
+        else {
+            return Ok(None);
+        };
+        let state = state.stored().get(1..).unwrap_or_default().to_vec();
+        Ok(Some((state, self.prepared_rows_at(&snapshot)?)))
+    }
+
+    /// The `prepared/<xid>` rows `snapshot` sees, each with its encoded shares (D338).
+    fn prepared_rows_at(&self, snapshot: &Snapshot) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         use pigeonhole_format::manifest::{REPLICA_FAMILY, REPLICA_TABLE};
         use std::ops::Bound;
         let mut end = REPLICA_PREPARED_PREFIX.to_vec();
         *end.last_mut().expect("non-empty") += 1;
-        let snapshot = self.inner.snapshot()?;
         let mut cursor = self.scan(
-            &snapshot,
+            snapshot,
             REPLICA_TABLE,
             crate::read::ScanSpec::new(
                 Bound::Included(REPLICA_PREPARED_PREFIX.to_vec()),
@@ -2864,7 +2908,8 @@ impl Engine {
         }
         let mut rows = Vec::new();
         for row in keys {
-            let Some(cell) = self.get_latest(
+            let Some(cell) = self.get(
+                snapshot,
                 REPLICA_TABLE,
                 REPLICA_FAMILY,
                 &row,
@@ -8467,6 +8512,21 @@ fn promote_stop(here: PromoteStop) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static HOLDINGS_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` inside the next [`Engine::replica_holdings`] on this thread, once its snapshot is
+/// taken and before it reads (one shot): an apply there must not show in its answer (D335
+/// PR 4b, simp724's I3 finding on #2375). Test hooks only.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn during_next_replica_holdings(f: impl FnOnce() + 'static) {
+    HOLDINGS_HOOK.with(|h| h.set(Some(Box::new(f))));
 }
 
 /// Encodes a replicated prepare's participant shares as its inert row's value (D338, ICR

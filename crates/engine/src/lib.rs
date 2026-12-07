@@ -80,7 +80,7 @@ pub use engine::{
     TableStorage, TabletStats, encode_prepared_shares,
 };
 #[cfg(feature = "test-hooks")]
-pub use engine::{PromoteStop, stop_next_promote};
+pub use engine::{PromoteStop, during_next_replica_holdings, stop_next_promote};
 pub use error::{Error, Result};
 pub use feed_reader::all_tables_token_position;
 pub use feed_reader::{
