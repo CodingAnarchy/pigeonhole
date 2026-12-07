@@ -41,6 +41,10 @@ __unstable-txn-prepare = []
 # transaction's logged changes and its raw row read with delete markers, for `phdb serve`'s
 # tail replay. Not part of the API and outside the semver promise.
 __unstable-tail-replay = ["__unstable-replication", "__unstable-txn-prepare"]
+# Replicated prepares (D335 PR 4a, D338, ICR 0149): a feed that delivers external prepares and
+# aborts to a replica's follower, the replica's inert prepared rows, and their conversion at
+# promote. Not part of the API and outside the semver promise.
+__unstable-replicated-prepares = ["__unstable-replication", "__unstable-txn-prepare"]
 
 [dependencies]
 pigeonhole-engine = { workspace = true }
