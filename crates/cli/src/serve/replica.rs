@@ -793,6 +793,12 @@ fn watched_at(dir: &Path, record: impl FnOnce(&mut Watched)) {
 #[cfg(test)]
 pub(crate) static BOOTSTRAPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The tests' inspection seam (#2368): each break a bootstrap's download went on from, with
+/// its side file's path and the words `last_error` got. Info shows only the latest, and a
+/// later break or the bootstrap's end replaces it between two reads.
+#[cfg(test)]
+pub(crate) static BOOTSTRAP_BREAKS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
 /// Each dial of a replica copy's follower (D335): its node's cluster directory and the
 /// address it followed through, so a test can tell the replication listener from the main
 /// one.
@@ -2348,6 +2354,16 @@ impl Replica {
             Break::Ended => "the stream ended before the last chunk".to_owned(),
             Break::Status(status) => status.message().to_owned(),
         };
+        // A break the download goes on from: `last_error` says why until the next one, or
+        // until the bootstrap is done.
+        let broke_with = |error: String| {
+            #[cfg(test)]
+            BOOTSTRAP_BREAKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((side.to_path_buf(), error.clone()));
+            self.status().last_error = error;
+        };
         // Info says where the bootstrap is, and why it's resuming (#1595), while the state
         // stays `bootstrapping`.
         let step = |s: Step<'_>| match s {
@@ -2357,12 +2373,11 @@ impl Replica {
                 self.set_bootstrap("downloading", bytes);
             }
             Step::Resuming(broke) => {
-                self.status().last_error = format!("downloading the bootstrap copy: {broke}");
+                broke_with(format!("downloading the bootstrap copy: {broke}"));
             }
-            Step::Fresh(why) => {
-                self.status().last_error =
-                    format!("downloading the bootstrap copy: {why}; starting a fresh copy");
-            }
+            Step::Fresh(why) => broke_with(format!(
+                "downloading the bootstrap copy: {why}; starting a fresh copy"
+            )),
         };
         let copy = download(
             first,
