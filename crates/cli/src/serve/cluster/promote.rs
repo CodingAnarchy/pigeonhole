@@ -1319,115 +1319,133 @@ pub(crate) async fn run(
     // owner at its epoch, and `to` not back in its replicas. Anything else (a set-map,
     // relocate or promote since) is not overwritten (simp724's M1 on #2007).
     let mut m2 = ops.map().await?;
-    let Some(now) = m2.partitions.iter().find(|q| q.id == partition) else {
-        return Err(Failure::usage(&format!(
-            "the map (version {}) no longer has partition {partition}",
-            m2.map_version
-        )));
-    };
-    // The writer abandoned this promote since step 1: P's owner came back and serves
-    // (#2070, simp724). The stamped copy is an orphan to drop.
-    if m2.failovers.iter().any(|e| {
-        e.kind() == K::Partition
-            && e.partition == partition
-            && e.to == to
-            && e.to_epoch == target
-            && e.state() == St::Abandoned
-    }) {
-        return Err(Failure::usage(&format!(
-            "the promote of {partition} to node {to:?} at epoch {target} was abandoned: its \
-             owner, node {:?}, came back and serves it. Node {to:?}'s copy stamped at epoch \
-             {target} must be dropped there (phdb cluster drop-partition {partition} on node \
-             {to:?})",
-            p.node
-        )));
-    }
-    // A range move that reached its hand-over since step 1 keeps P's epoch: the promote
-    // stays pending, for a run after the move.
-    if let Some(why) = range_move_holds(&m2, partition) {
-        return Err(Failure::usage(&why));
-    }
-    if now.node != p.node || now.epoch != p.epoch || now.replicas.iter().any(|r| r == to) {
-        return Err(Failure::usage(&format!(
-            "the map changed during the promote: {partition} is on node {:?} at epoch {} in \
-             map version {} (this promote read node {:?} at epoch {}), and node {to:?}'s copy is \
-             stamped at epoch {target}. Check the map, then run the promote again or move that \
-             file aside (phdb cluster drop-partition {partition} on node {to:?})",
-            now.node, now.epoch, m2.map_version, p.node, p.epoch
-        )));
-    }
-    m2.map_version += 1;
-    // A whole-partition move of P not yet at its commit point stops here (D332 PR 2,
-    // simp724's M2): this map gives P another node and epoch, so its copy on the target is
-    // stale. Its record goes in the same map.
-    m2.moves.retain(|r| {
-        !(super::map::node_move(r)
-            && r.from == partition
-            && !super::map::committed(super::map::phase(r)))
-    });
-    for q in m2.partitions.iter_mut().filter(|q| q.id == partition) {
-        q.node = to.to_owned();
-        q.epoch = target;
-        q.replicas.retain(|r| r != to);
-        // D335 PR 3b: a new history starts P's count over, so a two-step change it was in
-        // the middle of ends here: the leaving copies close, and k is the map's.
-        q.replicas_leaving.clear();
-        q.replica_acks_failover = None;
-        if matches!(how, How::Failover { .. }) {
-            q.failover_count += 1;
-        }
-    }
-    for e in m2.failovers.iter_mut().filter(|e| {
-        e.kind() == K::Partition
-            && e.partition == partition
-            && e.to == to
-            && e.to_epoch == target
-            && e.state() == St::Pending
-    }) {
-        e.set_state(St::Done);
-    }
-    // D336: the old owner's tail, from the fork on, in the event this map finishes. Without
-    // a fork token the event keeps none of its fields (UNSPECIFIED, which reads as NONE).
-    // A map with them needs every node to keep them (`tail_replay`): when one doesn't, the
-    // map is set without them, since the promote must go on either way.
-    let plain = m2.clone();
-    if fork.is_empty() {
-        warnings.push(format!(
-            "node {to:?}'s copy of {partition} reported no fork token (its promote ran on an \
-             older build, or its token was lost): the old owner's tail can't be replayed"
-        ));
+    // #2390: the writer finished this promote already (its duties finish a pending one,
+    // D330): the map gives P to `to` at `target` with this promote's event DONE. Done, as
+    // the map says, rather than "the map changed".
+    let map_version = if finished_by_writer(&m2, partition, to, target) {
+        warnings.push(writer_finished(partition, to, m2.map_version));
+        m2.map_version
     } else {
+        let Some(now) = m2.partitions.iter().find(|q| q.id == partition) else {
+            return Err(Failure::usage(&format!(
+                "the map (version {}) no longer has partition {partition}",
+                m2.map_version
+            )));
+        };
+        // The writer abandoned this promote since step 1: P's owner came back and serves
+        // (#2070, simp724). The stamped copy is an orphan to drop.
+        if m2.failovers.iter().any(|e| {
+            e.kind() == K::Partition
+                && e.partition == partition
+                && e.to == to
+                && e.to_epoch == target
+                && e.state() == St::Abandoned
+        }) {
+            return Err(Failure::usage(&format!(
+                "the promote of {partition} to node {to:?} at epoch {target} was abandoned: its \
+                 owner, node {:?}, came back and serves it. Node {to:?}'s copy stamped at epoch \
+                 {target} must be dropped there (phdb cluster drop-partition {partition} on node \
+                 {to:?})",
+                p.node
+            )));
+        }
+        // A range move that reached its hand-over since step 1 keeps P's epoch: the promote
+        // stays pending, for a run after the move.
+        if let Some(why) = range_move_holds(&m2, partition) {
+            return Err(Failure::usage(&why));
+        }
+        if now.node != p.node || now.epoch != p.epoch || now.replicas.iter().any(|r| r == to) {
+            return Err(Failure::usage(&format!(
+                "the map changed during the promote: {partition} is on node {:?} at epoch {} in \
+                 map version {} (this promote read node {:?} at epoch {}), and node {to:?}'s copy is \
+                 stamped at epoch {target}. Check the map, then run the promote again or move that \
+                 file aside (phdb cluster drop-partition {partition} on node {to:?})",
+                now.node, now.epoch, m2.map_version, p.node, p.epoch
+            )));
+        }
+        m2.map_version += 1;
+        // A whole-partition move of P not yet at its commit point stops here (D332 PR 2,
+        // simp724's M2): this map gives P another node and epoch, so its copy on the target is
+        // stale. Its record goes in the same map.
+        m2.moves.retain(|r| {
+            !(super::map::node_move(r)
+                && r.from == partition
+                && !super::map::committed(super::map::phase(r)))
+        });
+        for q in m2.partitions.iter_mut().filter(|q| q.id == partition) {
+            q.node = to.to_owned();
+            q.epoch = target;
+            q.replicas.retain(|r| r != to);
+            // D335 PR 3b: a new history starts P's count over, so a two-step change it was in
+            // the middle of ends here: the leaving copies close, and k is the map's.
+            q.replicas_leaving.clear();
+            q.replica_acks_failover = None;
+            if matches!(how, How::Failover { .. }) {
+                q.failover_count += 1;
+            }
+        }
         for e in m2.failovers.iter_mut().filter(|e| {
             e.kind() == K::Partition
                 && e.partition == partition
                 && e.to == to
                 && e.to_epoch == target
-                && e.state() == St::Done
+                && e.state() == St::Pending
         }) {
-            let tail = tail_state(how, e);
-            e.set_tail_state(tail);
-            if tail == proto::TailState::Pending {
-                e.fork_token = fork.clone().into();
-                e.from_history_epoch = p.history_epoch;
-                e.from_epoch = p.epoch;
-            }
+            e.set_state(St::Done);
         }
-        discard_past_cap(&mut m2, partition);
-    }
-    let map_version = match ops.set_map(m2).await {
-        // The install's `tail_replay` gate, by its whole refusal (cli692's Q2 on #2239): a
-        // map set's error reaches here as text alone (both paths make it a usage failure).
-        Err(f) if !fork.is_empty() && f.message().contains(&super::tail_replay_refusal()) => {
+        // D336: the old owner's tail, from the fork on, in the event this map finishes. Without
+        // a fork token the event keeps none of its fields (UNSPECIFIED, which reads as NONE).
+        // A map with them needs every node to keep them (`tail_replay`): when one doesn't, the
+        // map is set without them, since the promote must go on either way.
+        let plain = m2.clone();
+        if fork.is_empty() {
             warnings.push(format!(
-                "the cluster hasn't adopted map feature {:?} (ClusterMap.adopted_features), \
-                 and not every node answered with it now: {partition}'s old owner's tail isn't \
-                 recorded. Once every node runs a build with it, set any map while they all \
-                 answer (phdb cluster set-map), so a later promote records its tail",
-                super::TAIL_REPLAY_FEATURE
+                "node {to:?}'s copy of {partition} reported no fork token (its promote ran on an \
+                 older build, or its token was lost): the old owner's tail can't be replayed"
             ));
-            ops.set_map(plain).await?.version
+        } else {
+            for e in m2.failovers.iter_mut().filter(|e| {
+                e.kind() == K::Partition
+                    && e.partition == partition
+                    && e.to == to
+                    && e.to_epoch == target
+                    && e.state() == St::Done
+            }) {
+                let tail = tail_state(how, e);
+                e.set_tail_state(tail);
+                if tail == proto::TailState::Pending {
+                    e.fork_token = fork.clone().into();
+                    e.from_history_epoch = p.history_epoch;
+                    e.from_epoch = p.epoch;
+                }
+            }
+            discard_past_cap(&mut m2, partition);
         }
-        r => r?.version,
+        match ops.set_map(m2).await {
+            // The install's `tail_replay` gate, by its whole refusal (cli692's Q2 on #2239): a
+            // map set's error reaches here as text alone (both paths make it a usage failure).
+            Err(f) if !fork.is_empty() && f.message().contains(&super::tail_replay_refusal()) => {
+                warnings.push(format!(
+                    "the cluster hasn't adopted map feature {:?} (ClusterMap.adopted_features), \
+                     and not every node answered with it now: {partition}'s old owner's tail isn't \
+                     recorded. Once every node runs a build with it, set any map while they all \
+                     answer (phdb cluster set-map), so a later promote records its tail",
+                    super::TAIL_REPLAY_FEATURE
+                ));
+                ops.set_map(plain).await?.version
+            }
+            // #2390: the writer's duties finish a pending promote too, and its map landed between
+            // this read and this set. Done all the same, as the map now says.
+            Err(f) if f.message().contains("isn't newer than this node's") => {
+                let now = ops.map().await?;
+                if !finished_by_writer(&now, partition, to, target) {
+                    return Err(f);
+                }
+                warnings.push(writer_finished(partition, to, now.map_version));
+                now.map_version
+            }
+            r => r?.version,
+        }
     };
     // 4. Serving on ID, as a move waits for its new node (#2035): done means P takes reads
     // and writes there.
@@ -1440,6 +1458,31 @@ pub(crate) async fn run(
         map_version,
         warnings,
     })
+}
+
+/// Whether `m` is this promote finished by the cluster's writer (#2390): the writer's
+/// duties finish a pending promote too (D330), so its map can land first. It gives
+/// `partition` to `to` at `target`, and this promote's event is DONE.
+fn finished_by_writer(m: &proto::ClusterMap, partition: &str, to: &str, target: u64) -> bool {
+    use proto::{FailoverKind as K, FailoverState as St};
+    m.partitions
+        .iter()
+        .any(|q| q.id == partition && q.node == to && q.epoch == target)
+        && m.failovers.iter().any(|e| {
+            e.kind() == K::Partition
+                && e.partition == partition
+                && e.to == to
+                && e.to_epoch == target
+                && e.state() == St::Done
+        })
+}
+
+/// The report's note that the writer set the map finishing this promote (#2390).
+fn writer_finished(partition: &str, to: &str, version: u64) -> String {
+    format!(
+        "the cluster's writer finished this promote first (map version {version} gives \
+         {partition} to node {to:?}): done"
+    )
 }
 
 /// The most old owners' tails one partition keeps PENDING (D336, the owner's Q5).
@@ -1703,6 +1746,30 @@ mod tests {
         stamped: Cell<bool>,
         /// The next run stops after its stamp, before its map (as `STOP_AFTER_STAMP`).
         stop_after_stamp: Cell<bool>,
+        /// #2390: another map lands once the copy is stamped. The writer finishing the
+        /// promote, before the run's re-read (`BeforeRead`) or between it and its set
+        /// (`BeforeSet`); or some other map at the version the run's set takes (`Other`).
+        landed: Cell<Option<Landed>>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Landed {
+        BeforeRead,
+        BeforeSet,
+        Other,
+    }
+
+    /// The writer's map finishing the pending promote of p3 to b at epoch 4.
+    fn finish(m: &mut ClusterMap) {
+        m.map_version += 1;
+        let q = &mut m.partitions[0];
+        (q.node, q.epoch) = ("b".into(), 4);
+        q.replicas.retain(|r| r != "b");
+        for e in &mut m.failovers {
+            if e.partition == "p3" && e.to == "b" && e.to_epoch == 4 {
+                e.set_state(S::Done);
+            }
+        }
     }
 
     impl Promoter for Fake {
@@ -1724,11 +1791,29 @@ mod tests {
         }
 
         async fn map(&self) -> Result<ClusterMap, Failure> {
+            if self.stamped.get() && self.landed.get() == Some(Landed::BeforeRead) {
+                self.landed.set(None);
+                finish(&mut self.map.borrow_mut());
+            }
             Ok(self.map.borrow().clone())
         }
 
         async fn set_map(&self, m: ClusterMap) -> Result<Set, Failure> {
             let version = m.map_version;
+            let landed = self.landed.get();
+            if self.stamped.get() && matches!(landed, Some(Landed::BeforeSet | Landed::Other)) {
+                self.landed.set(None);
+                let mut now = self.map.borrow_mut();
+                if landed == Some(Landed::BeforeSet) {
+                    finish(&mut now);
+                } else {
+                    now.map_version += 1;
+                }
+                return Err(Failure::usage(&format!(
+                    "http://a: map_version {version} isn't newer than this node's {}",
+                    now.map_version
+                )));
+            }
             *self.map.borrow_mut() = m;
             Ok(Set {
                 version,
@@ -1833,7 +1918,48 @@ mod tests {
             step: u64::try_from(step.as_nanos()).unwrap(),
             stamped: Cell::new(false),
             stop_after_stamp: Cell::new(false),
+            landed: Cell::new(None),
         }
+    }
+
+    /// #2390: the writer's duties finish a pending promote too, so its map can land before
+    /// the promote's last read or between that read and its set. Either way the promote is
+    /// done, as the map says: the run reports it done, with a note, not an error. Any other
+    /// map at that version still fails it.
+    #[test]
+    fn a_promote_the_writer_finished_first_reports_done() {
+        for landed in [Landed::BeforeRead, Landed::BeforeSet] {
+            let f = fake(
+                vec![quiet(10_000), quiet(10_000)],
+                2,
+                Duration::from_secs(1),
+            );
+            f.landed.set(Some(landed));
+            let done = block_on(run(&f, &three(), "p3", "b", &failover()))
+                .unwrap_or_else(|e| panic!("{landed:?}: {e:?}"));
+            assert!(
+                done.warnings
+                    .iter()
+                    .any(|w| w.contains("writer finished this promote")),
+                "{landed:?}: {:?}",
+                done.warnings
+            );
+            let m = f.map.borrow();
+            assert_eq!(done.map_version, m.map_version, "{landed:?}");
+            assert_eq!(
+                (m.partitions[0].node.as_str(), m.partitions[0].epoch),
+                ("b", 4)
+            );
+            assert_eq!(m.failovers[0].state(), S::Done);
+        }
+        let f = fake(
+            vec![quiet(10_000), quiet(10_000)],
+            2,
+            Duration::from_secs(1),
+        );
+        f.landed.set(Some(Landed::Other));
+        let e = block_on(run(&f, &three(), "p3", "b", &failover())).unwrap_err();
+        assert!(e.message().contains("isn't newer"), "{e:?}");
     }
 
     /// D336 (cli692's Q1 on #2239): a promote stopped after its stamp, before its map, is run
