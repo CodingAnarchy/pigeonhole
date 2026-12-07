@@ -4255,25 +4255,39 @@ async fn put_as(
         .map(drop)
 }
 
-/// `row`'s cell through `port`, as `token`.
+/// `row`'s cell through `port`, as `token`. Asked again, for up to [`FAILOVER_WINDOW`],
+/// while the node answers that the row's partition has no lease on it yet: a hand-over
+/// raises the partition's epoch, so its owner's lease ends until a majority grants the new
+/// one, and a read just after a move can land in that gap on a slow machine (#2371). Any
+/// other error, or that one past the window, fails the test.
 async fn get_as(port: u16, row: &str, token: Option<&str>) -> Option<Vec<u8>> {
-    data(port)
-        .await
-        .get(with(
-            crate::serve::proto::GetRequest {
-                table: "users".into(),
-                row: row.as_bytes().to_vec().into(),
-                family: "f".into(),
-                qualifier: b"q".to_vec().into(),
-                ..Default::default()
-            },
-            token,
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("get {row} through {port}: {e}"))
-        .into_inner()
-        .cell
-        .map(|c| c.value.to_vec())
+    let until = tokio::time::Instant::now() + FAILOVER_WINDOW;
+    loop {
+        let got = data(port)
+            .await
+            .get(with(
+                crate::serve::proto::GetRequest {
+                    table: "users".into(),
+                    row: row.as_bytes().to_vec().into(),
+                    family: "f".into(),
+                    qualifier: b"q".to_vec().into(),
+                    ..Default::default()
+                },
+                token,
+            ))
+            .await;
+        match got {
+            Ok(r) => return r.into_inner().cell.map(|c| c.value.to_vec()),
+            Err(e)
+                if e.code() == tonic::Code::Unavailable
+                    && e.message().contains("has no lease on this node yet")
+                    && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("get {row} through {port}: {e}"),
+        }
+    }
 }
 
 /// The map's family for `users` (a range move copies its families' rows), as `token`.

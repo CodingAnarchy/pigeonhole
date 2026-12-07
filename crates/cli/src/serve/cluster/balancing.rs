@@ -296,6 +296,8 @@ pub(crate) fn views(
                 neighbours,
                 ranges,
                 pinned_ranges,
+                degraded: super::map::failover_acks(p) >= 1
+                    && lp.is_some_and(|lp| lp.degraded_from.is_some()),
             }
         })
         .collect();

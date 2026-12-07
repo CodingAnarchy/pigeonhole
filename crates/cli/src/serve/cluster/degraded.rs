@@ -260,6 +260,92 @@ fn apply(r: Option<Record>, epoch: u64, history: u64, ask: Ask) -> Option<Record
     (next != r).then_some(next)
 }
 
+/// #2340: the tag every refusal of [`super::Node::check_no_fallback_lost`] carries, which
+/// the range driver matches to wait on it.
+pub(super) const FALLBACK_REFUSAL: &str = "(D335, #2340)";
+
+/// #2340: the refusal's words where the writer can't tell the partition clear
+/// (`Coverage::Unknown`), which the node move matches to wait on it after its fence.
+pub(super) const MAYBE_IN_FALLBACK: &str = "may be in its ASYNC fallback";
+
+impl super::Node {
+    /// #2340 (D335 PR 2b): a map that raises an owner partition's epoch within its history
+    /// (a whole-partition move, a relocate by copy, a range move's hand-over raising its
+    /// source's) while the partition is in its `ASYNC` fallback is refused. Each grantor
+    /// keeps the fallback's record per epoch, and records CLEAR at a first grant whose round
+    /// carries no `degraded_from`, so the new epoch could start clear and a later failover
+    /// would claim COVERED for writes acknowledged without replica acks:
+    /// - a move or relocate opens the partition afresh on its new node, whose first round at
+    ///   the new epoch carries none;
+    /// - a range hand-over keeps the source open, and its fallback, which every round
+    ///   carries, so its first grant at the new epoch records FLAGGED. But a source that
+    ///   reopens before that round resumes only a fallback recorded at its new epoch
+    ///   (`Records::flagged`), finds none, and starts clear (cli692 on #2350).
+    ///
+    /// A failover or promote starts a new history, and a forced map never gets here.
+    ///
+    /// The fallback is read as a failover reads it ([`super::failover::coverage`]), from
+    /// every node's records: a majority must answer clear and none flagged. That holds for
+    /// an owner that's closed too, whose own `Status` reports nothing. Every move driver
+    /// waits for this before it gets here; this catches any other, an older `phdb`'s.
+    pub(super) async fn check_no_fallback_lost(
+        self: &std::sync::Arc<Self>,
+        current: &ClusterMap,
+        new: &ClusterMap,
+    ) -> Result<(), crate::serve::errors::ApiError> {
+        use super::failover::Coverage;
+        let raised: Vec<&super::proto::Partition> = current
+            .partitions
+            .iter()
+            .filter(|p| {
+                super::map::failover_acks(p) >= 1
+                    && new.partitions.iter().any(|q| {
+                        q.id == p.id && q.history_epoch == p.history_epoch && q.epoch > p.epoch
+                    })
+            })
+            .collect();
+        if raised.is_empty() {
+            return Ok(());
+        }
+        let mut statuses: std::collections::HashMap<String, super::proto::NodeStatus> = self
+            .survey(current)
+            .await
+            .into_iter()
+            .filter_map(|(id, st)| st.map(|st| (id, st)))
+            .collect();
+        let own = std::sync::Arc::clone(self);
+        let mine = tokio::task::spawn_blocking(move || own.status())
+            .await
+            .map_err(|e| crate::serve::errors::ApiError::internal(e.to_string()))?;
+        statuses.insert(self.id.clone(), mine);
+        for p in raised {
+            let why = match super::failover::coverage(current, p, &statuses) {
+                Coverage::NotCovered(from) => format!(
+                    "is in its ASYNC fallback, answering writes without replica acks from \
+                     position {}",
+                    super::failover::shown(from)
+                ),
+                Coverage::Unknown => {
+                    format!("{MAYBE_IN_FALLBACK}: no majority of the map's nodes answers it clear")
+                }
+                _ => continue,
+            };
+            return Err(crate::serve::errors::ApiError::failed_precondition(
+                format!(
+                    "partition {:?} {why} {FALLBACK_REFUSAL}. A change that raises its epoch (a move, a \
+                 relocate by copy, a range move's hand-over) could start the new epoch clear, \
+                 and a later failover would claim no acknowledged write lost. Wait until it's \
+                 clear: bring its replicas back, with the partition open and leased on node \
+                 {:?}, until phdb cluster status shows no degraded_from. Or force the map \
+                 (set-map --force), which starts a new feed history",
+                    p.id, p.node
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

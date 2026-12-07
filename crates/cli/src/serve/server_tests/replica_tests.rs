@@ -954,25 +954,16 @@ fn a_bootstrap_download_that_stalls_resumes_on_a_new_connection() {
     let mut short = limits();
     short.stream_idle = Duration::from_millis(500);
     let r = Server::start_replica_with(test_dir(), &proxy, None, short);
-    let mut stalled = false;
-    let mut refused = false;
     let mut downloading = false;
+    let mut shown = false;
     let (mut most, mut restarted) = (0u64, false);
-    // Every distinct `last_error` seen, in order, for the failure messages.
-    let mut errors: Vec<String> = Vec::new();
     let info = wait_replica(&r, "caught up", |info| {
-        let error = info["last_error"].as_str().unwrap_or("");
-        if !error.is_empty() && errors.last().is_none_or(|e| e != error) {
-            errors.push(error.to_owned());
-        }
-        stalled |= error.contains("no chunk of the bootstrap copy");
-        // The reconnect closed at once is a break of its own, whatever its words: tonic
-        // reports a closed connection as "transport error", but one reset (as Windows may
-        // do to a socket closed with the request unread) as the OS's error, and a refused
-        // connect as "connecting to …". So any break but a stall or a fresh copy counts.
-        refused |= error.starts_with("downloading the bootstrap copy")
-            && !error.contains("no chunk of the bootstrap copy")
-            && !error.contains("starting a fresh copy");
+        // Info shows a break from the first stall until the bootstrap is done: several
+        // idle limits, so a poll can't miss that there was one. Which breaks there were
+        // comes from the replica's record below.
+        shown |= info["last_error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("downloading the bootstrap copy"));
         downloading |= info["bootstrap_phase"] == "downloading";
         if let Some(bytes) = info["bootstrap_bytes"].as_str() {
             let bytes: u64 = bytes.parse().unwrap();
@@ -982,20 +973,40 @@ fn a_bootstrap_download_that_stalls_resumes_on_a_new_connection() {
         caught_up(&p, None)(info)
     });
     stop.store(true, Ordering::Relaxed);
-    eprintln!("bootstrap breaks seen: {errors:?}");
+    // Every break this replica's download recorded, in order, from the replica's own
+    // record: Info's `last_error` holds only the latest, and the resume that follows the
+    // closed reconnect can replace it between two polls (#2368).
+    let errors: Vec<String> = crate::serve::replica::BOOTSTRAP_BREAKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(side, _)| side.starts_with(&r.dir))
+        .map(|(_, error)| error.clone())
+        .collect();
+    eprintln!("bootstrap breaks: {errors:?}");
+    let stall = |e: &String| e.contains("no chunk of the bootstrap copy");
     assert!(
-        stalled,
-        "the stall was recorded as a break: {info}, errors seen {errors:?}"
+        errors.iter().any(stall),
+        "the stall was recorded as a break: {info}, breaks {errors:?}"
     );
+    // The reconnect closed at once is a break of its own, whatever its words: tonic
+    // reports a closed connection as "transport error", but one reset (as Windows may do
+    // to a socket closed with the request unread) as the OS's error, and a refused connect
+    // as "connecting to …". So any break but a stall or a fresh copy counts.
     assert!(
-        refused,
-        "the failed reconnect was recorded as a break: {info}, errors seen {errors:?}"
+        errors.iter().any(|e| {
+            e.starts_with("downloading the bootstrap copy")
+                && !stall(e)
+                && !e.contains("starting a fresh copy")
+        }),
+        "the failed reconnect was recorded as a break: {info}, breaks {errors:?}"
     );
     assert!(
         !restarted,
-        "the download resumed, never restarted from zero: errors seen {errors:?}"
+        "the download resumed, never restarted from zero: breaks {errors:?}"
     );
     assert!(downloading, "Info showed the download's step");
+    assert!(shown, "Info's last_error showed a break: breaks {errors:?}");
     assert!(
         info.get("bootstrap_phase").is_none(),
         "no bootstrap step once it's done: {info}"
