@@ -103,6 +103,73 @@ impl CatchUp {
     }
 }
 
+/// D335 PR 3c: the replica-ack wait of a move into `r.to`, from T's line and its status.
+pub(super) struct AckWait {
+    /// T has replica acks (`replica_acks >= 1`).
+    covered: bool,
+    /// T's acked frontier (`LocalPartition.acked_position`).
+    acked: Option<crate::serve::acks::Pos>,
+    /// T's `MoveStatus.acks_target`.
+    target: Option<crate::serve::acks::Pos>,
+}
+
+impl AckWait {
+    pub(super) fn of(
+        m: &ClusterMap,
+        r: &RangeMove,
+        t_lp: Option<&LocalPartition>,
+        t: Option<&MoveStatus>,
+    ) -> Self {
+        Self {
+            covered: m
+                .partitions
+                .iter()
+                .any(|p| p.id == r.to && p.replica_acks >= 1),
+            acked: t_lp
+                .and_then(|lp| lp.acked_position.as_ref())
+                .map(Into::into),
+            target: t.and_then(|t| t.acks_target.as_ref()).map(Into::into),
+        }
+    }
+
+    /// `None` when T has no replica acks (no wait); else T's target, if it reports one (an
+    /// older T, or one not there yet, reports none: not reached).
+    pub(super) fn covered(&self) -> Option<Option<crate::serve::acks::Pos>> {
+        self.covered.then_some(self.target)
+    }
+
+    /// T's replicas acknowledged `p`.
+    pub(super) fn acked_through(&self, p: crate::serve::acks::Pos) -> bool {
+        self.acked.is_some_and(|a| a >= p)
+    }
+
+    fn acked_text(&self) -> String {
+        self.acked.map_or_else(|| "nothing".to_owned(), pos_text)
+    }
+
+    fn target_text(&self) -> String {
+        self.target.map_or_else(
+            || "a position the target hasn't reported".to_owned(),
+            pos_text,
+        )
+    }
+}
+
+/// A feed position as the wait lines show it.
+fn pos_text(p: crate::serve::acks::Pos) -> String {
+    if p.n == 0 {
+        format!("seqno {}", p.seqno)
+    } else {
+        format!("seqno {} + {}", p.seqno, p.n)
+    }
+}
+
+/// D335 PR 3c: why the move `r` would lose its range's cover in `m` (§8b), if it would.
+fn less_covered_in(m: &ClusterMap, r: &RangeMove) -> Option<String> {
+    let part = |id: &str| m.partitions.iter().find(|p| p.id == id);
+    map::less_covered(part(&r.from)?, part(&r.to)?)
+}
+
 /// #2340: where partition `p`'s `ASYNC` fallback began, if its owner's line `lp` says it's in
 /// one and `m` still gives it replica acks for failover (at 0 it claims no cover, so a move
 /// loses nothing, and the writer's check passes it too).
@@ -301,11 +368,14 @@ async fn cli_plan(args: &NodeArgs, m: &ClusterMap, from: &str, fit: bool) -> Res
 
 /// `phdb cluster move-range`, the CLI's (record ids `range-<ms>`): [`plan`]ned first
 /// (`fit: false` skips its fit check) unless the map records the move already.
+/// With `allow_uncovered` (`--allow-uncovered`, D335 PR 3c), into a partition that covers
+/// the range's writes on fewer replicas too.
 pub(super) async fn run(
     args: &NodeArgs,
     spec: &Spec,
     timeout: Option<Duration>,
     fit: bool,
+    allow_uncovered: bool,
 ) -> Result<Report, Failure> {
     let m = map_now(args).await?;
     if let Ok(range) = resolve(&m, spec)
@@ -319,6 +389,7 @@ pub(super) async fn run(
         timeout,
         &Start {
             prefix: "range",
+            allow_uncovered,
             ..Start::default()
         },
     )
@@ -451,6 +522,15 @@ pub(super) fn check_table(m: &ClusterMap, table: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Node `id`'s address, as `m` gives it.
+fn node_of_id<'m>(m: &'m ClusterMap, id: &str) -> Result<(&'m str, &'m str), Failure> {
+    m.nodes
+        .iter()
+        .find(|n| n.id == id)
+        .map(|n| (n.id.as_str(), n.address.as_str()))
+        .ok_or_else(|| Failure::usage(&format!("the map has no node {id:?}")))
+}
+
 /// A partition's node, as `m` gives it.
 pub(super) fn node_of<'m>(m: &'m ClusterMap, p: &str) -> Result<(&'m str, &'m str), Failure> {
     let node = m
@@ -495,9 +575,22 @@ pub(super) async fn run_as(
     let range = resolve(&m, spec)?;
     let id = match record_for(&m, spec, &range)? {
         Some(r) => r.id.clone(),
-        None => begin(args, &m, spec, &range, start).await?,
+        None => {
+            // D335 PR 3c (§8b): not into a partition that covers the range's writes on
+            // fewer replicas, unless forced.
+            let part = |id: &str| m.partitions.iter().find(|p| p.id == id);
+            if !start.allow_uncovered
+                && let (Some(s), Some(t)) = (part(&spec.from), part(&spec.to))
+                && let Some(why) = map::less_covered(s, t)
+            {
+                return Err(Failure::usage(&format!(
+                    "{why}. Move it with --allow-uncovered to go ahead anyway"
+                )));
+            }
+            begin(args, &m, spec, &range, start).await?
+        }
     };
-    drive(args, &id, timeout).await?;
+    drive(args, &id, timeout, start.allow_uncovered).await?;
     Ok(super::cli::report(
         "cluster move-range",
         vec![
@@ -679,11 +772,21 @@ fn abort_reason(
 }
 
 /// Runs move `id` from the phase its record is at to its end.
-async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(), Failure> {
+async fn drive(
+    args: &NodeArgs,
+    id: &str,
+    timeout: Option<Duration>,
+    allow_uncovered: bool,
+) -> Result<(), Failure> {
     let mut fenced_since: Option<tokio::time::Instant> = None;
     // #2340: the writer's last refusal of the hand-over, while S's fallback held it.
     let mut writer_refused: Option<String> = None;
     let mut catch_up = CatchUp::default();
+    // D335 PR 3c: T's feed head when the catch-up was first within the gate, which T's
+    // replicas acknowledge before S fences (the wait before the fence).
+    let mut pre_fence_acks: Option<crate::serve::acks::Pos> = None;
+    // D335 PR 3c: whether this driver has passed CATCHING_UP's less-covered check once.
+    let mut cover_checked = false;
     let mut wait = Waiting::new(
         format!("moving the range (move {id})"),
         timeout,
@@ -717,7 +820,10 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
         // Before the ask: S's head at this moment is at most the one it reports (#2330).
         let s_asked = tokio::time::Instant::now();
         let (s_lp, s) = answered(wait.ask(side(args, &m, &r.from, id)).await?, past)?;
-        let (_t_lp, t) = answered(wait.ask(side(args, &m, &r.to, id)).await?, past)?;
+        let (t_lp, t) = answered(wait.ask(side(args, &m, &r.to, id)).await?, past)?;
+        // D335 PR 3c (§8b): into a T with replica acks, T's replicas acknowledge the range's
+        // copy before the fence, and its last writes before the hand-over.
+        let acks = AckWait::of(&m, &r, t_lp.as_ref(), t.as_ref());
         if map::before_commit(phase)
             && let Some(why) = abort_reason(&m, &r, s.as_ref(), t.as_ref())
         {
@@ -761,6 +867,27 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                     old_source || lag.is_some_and(|l| l <= Duration::from_millis(CATCH_UP_LAG_MS));
                 // S not listed is not ready, never "no shares in doubt" (cli692's S4).
                 let clear = s_lp.as_ref().is_some_and(|lp| lp.in_doubt == 0);
+                // D335 PR 3c: a T that covers the range's writes on fewer replicas than S,
+                // checked again before the fence (T's k may have dropped since the start).
+                // On this driver's first pass it refuses and keeps the record: a resume or
+                // rerun of a forced move without --allow-uncovered (cli692's Q1 on #2353).
+                // Once past it, T's k dropped under this driver, and the move aborts.
+                let first = !std::mem::replace(&mut cover_checked, true);
+                if !allow_uncovered && let Some(why) = less_covered_in(&m, &r) {
+                    if first {
+                        return Err(Failure::usage(&format!(
+                            "move {id}: {why}. The move stays at CATCHING_UP, unfenced: run it \
+                             again with --allow-uncovered to go ahead, or abort it (phdb \
+                             cluster move-range --abort {id})"
+                        )));
+                    }
+                    abort_record(args, &r, timeout).await?;
+                    return Err(Failure::usage(&format!(
+                        "move {id} aborted: {why}. The range stays on {}; move it with \
+                         --allow-uncovered to go ahead anyway",
+                        r.from
+                    )));
+                }
                 // #2340: not while S is in its ASYNC fallback. The hand-over raises S's epoch.
                 // S's fallback carries over in process, but an S that reopens before its first
                 // round at the new epoch starts it clear, and a later failover of S would
@@ -770,6 +897,28 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                 if let Some(from) = degraded(&m, &r.from, s_lp.as_ref()) {
                     wait.tick(&fallback_wait(&r.from, from)).await?;
                     continue;
+                }
+                if caught_up
+                    && clear
+                    && let Some(target) = acks.covered()
+                {
+                    // The wait before the fence: T's head when first caught up (an older T
+                    // reports none: it waits, failing closed), then its replicas' acks.
+                    if pre_fence_acks.is_none() {
+                        pre_fence_acks = target;
+                    }
+                    if !pre_fence_acks.is_some_and(|p| acks.acked_through(p)) {
+                        let of = pre_fence_acks.map_or_else(
+                            || "a position the target hasn't reported".to_owned(),
+                            pos_text,
+                        );
+                        wait.tick(&format!(
+                            "the target's replicas acknowledge its copy: through {} of {of}",
+                            acks.acked_text()
+                        ))
+                        .await?;
+                        continue;
+                    }
                 }
                 if caught_up && clear {
                     change(args, id, |_, r| {
@@ -825,10 +974,16 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                     continue;
                 }
                 let applied = t.as_ref().map_or(0, |t| t.source_applied_seqno);
+                // D335 PR 3c: and, into a T with replica acks, its replicas acknowledged T's
+                // head once it applied through `final_seqno` (the writer checks it too).
+                let acked = match acks.covered() {
+                    None => true,
+                    Some(target) => target.is_some_and(|p| acks.acked_through(p)),
+                };
                 // #2340: S fell back since the fence (its other ranges take writes): wait,
                 // under the bound below, rather than have the writer refuse the hand-over.
                 let fell_back = degraded(&m, &r.from, s_lp.as_ref());
-                if applied >= r.final_seqno && fell_back.is_none() {
+                if applied >= r.final_seqno && acked && fell_back.is_none() {
                     match hand_over(args, id).await {
                         Ok(()) => continue,
                         // The writer can't tell S clear (no majority of the nodes answers it
@@ -856,6 +1011,13 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                             r.from,
                             super::failover::shown(*from)
                         ),
+                        _ if !acked => format!(
+                            "its target {}'s replicas didn't acknowledge its last writes (through \
+                             {} of {})",
+                            r.to,
+                            acks.acked_text(),
+                            acks.target_text()
+                        ),
                         (None, Some(why)) => format!("the writer refused its hand-over ({why})"),
                         (None, None) => format!("its source {} didn't hand over", r.from),
                     };
@@ -869,9 +1031,22 @@ async fn drive(args: &NodeArgs, id: &str, timeout: Option<Duration>) -> Result<(
                     wait.tick(&fallback_wait(&r.from, from)).await?;
                     continue;
                 }
-                if let Some(why) = writer_refused.as_ref().filter(|_| applied >= r.final_seqno) {
+                if let Some(why) = writer_refused
+                    .as_ref()
+                    .filter(|_| acked && applied >= r.final_seqno)
+                {
                     wait.tick(&format!("the writer refuses the hand-over: {why}"))
                         .await?;
+                    continue;
+                }
+                if applied >= r.final_seqno {
+                    // A wait, not a stall: under #2160's bound like the rest of the phase.
+                    wait.tick(&format!(
+                        "the target's replicas acknowledge its last writes: through {} of {}",
+                        acks.acked_text(),
+                        acks.target_text()
+                    ))
+                    .await?;
                     continue;
                 }
                 wait.tick(&format!(
@@ -1086,6 +1261,13 @@ pub(super) async fn abort_record(
     let m = map_now(args).await?;
     let (node, address) = node_of(&m, &r.to)?;
     let at = At::new(args, node, address).await?;
+    // D335 PR 3c: the split's replica copies (§8b, simp724): its partition's replicas.
+    let replicas: Vec<String> = m
+        .partitions
+        .iter()
+        .find(|p| p.id == r.to)
+        .map(|p| map::failover_replicas(p).cloned().collect())
+        .unwrap_or_default();
     // A rerun after a stop past the close: a closed partition takes no fence, and needs
     // none (audit120's M1 on #2130). Close is Ok on a closed one.
     let closed = at
@@ -1103,16 +1285,56 @@ pub(super) async fn abort_record(
         Ok(next)
     })
     .await?;
-    // The node's reconcile on that map may have moved it aside first: no files is done. A
-    // node that hasn't installed that map yet refuses the drop while its map still places
-    // the partition: tried again until it has (audit120's S4, cli692's S1 on #2130).
+    drop_unmapped(&at, &r.to).await?;
+    // Then its replica copies, which closed with that map (D328). Nothing else moves an
+    // unmapped copy aside: a node doesn't open it, and the split-file reconcile leaves a file
+    // holding rows. So a replica node that doesn't answer, or a stop between the map and
+    // these drops (a rerun finds no record), leaves its copy on that node, unserved, for
+    // drop-partition (cli692's Q3 on #2353; the guide says so).
+    for n in replicas {
+        let Ok((_, address)) = node_of_id(&m, &n) else {
+            continue;
+        };
+        match At::new(args, &n, address).await {
+            Ok(at) => {
+                if let Err(f) = drop_unmapped(&at, &r.to).await {
+                    eprintln!(
+                        "phdb cluster move-range: split {} aborted, but node {n:?} didn't move \
+                         its replica copy of {} aside: {}. Run phdb cluster drop-partition {} \
+                         --node <its URL> once it's back",
+                        r.id,
+                        r.to,
+                        f.message(),
+                        r.to
+                    );
+                }
+            }
+            Err(f) => eprintln!(
+                "phdb cluster move-range: split {} aborted; node {n:?} doesn't answer ({}), \
+                 so its replica copy of {} stays there, unserved. Run phdb cluster \
+                 drop-partition {} --node <its URL> once it's back",
+                r.id,
+                f.message(),
+                r.to,
+                r.to
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Moves partition `p`'s files aside on `at`'s node once its map no longer places it there.
+/// The node's reconcile on that map may have moved them aside first: no files is done. A
+/// node that hasn't installed that map yet refuses the drop while its map still places the
+/// partition: tried again until it has (audit120's S4, cli692's S1 on #2130).
+async fn drop_unmapped(at: &At, p: &str) -> Result<(), Failure> {
     let until = tokio::time::Instant::now() + FENCE_BOUND;
     loop {
-        match at.call(&r.to, "drop").await {
+        match at.call(p, "drop").await {
             Ok(_) => return Ok(()),
             Err(f)
                 if f.message()
-                    .contains(&format!("has no files of partition {}", r.to)) =>
+                    .contains(&format!("has no files of partition {p}")) =>
             {
                 return Ok(());
             }
@@ -1145,6 +1367,9 @@ pub(super) struct SplitSpec {
     /// The new partition's id: without it, `<from>-<v>`, v the map version of the change
     /// that first records the split (see [`split_name`]).
     pub id: Option<String>,
+    /// D335 PR 3c: the new partition's replica nodes (`--replica-nodes`). Without it, those
+    /// of `from` where `from` has replica acks (none where it hasn't).
+    pub replica_nodes: Option<Vec<String>>,
 }
 
 /// The new partition's epoch: its first.
@@ -1192,7 +1417,7 @@ pub(super) async fn split_as(
             begin_split(args, spec, start).await?
         }
     };
-    drive(args, &id, timeout).await?;
+    drive(args, &id, timeout, false).await?;
     Ok(super::cli::report(
         "cluster split",
         vec![
@@ -1213,6 +1438,16 @@ pub(super) async fn resume(
     id: &str,
     timeout: Option<Duration>,
 ) -> Result<(), Failure> {
+    resume_with(args, id, timeout, false).await
+}
+
+/// [`resume`], with `--allow-uncovered` (D335 PR 3c) when `allow_uncovered`.
+pub(super) async fn resume_with(
+    args: &NodeArgs,
+    id: &str,
+    timeout: Option<Duration>,
+    allow_uncovered: bool,
+) -> Result<(), Failure> {
     // A typo, or a move that ended, isn't "done" (cli692's S3 on #2130).
     let m = map_now(args).await?;
     if !m.moves.iter().any(|r| r.id == id && !map::node_move(r)) {
@@ -1222,7 +1457,7 @@ pub(super) async fn resume(
             m.map_version
         )));
     }
-    drive(args, id, timeout).await
+    drive(args, id, timeout, allow_uncovered).await
 }
 
 /// The new partition's id if the change recording the split lands next on `m`: the
@@ -1253,6 +1488,81 @@ fn split_record<'m>(m: &'m ClusterMap, spec: &SplitSpec) -> Result<Option<&'m Ra
 
 /// Step 0 for a split: S, N and the new id `new`, not T (cli692's nit); the key strictly
 /// inside one of S's ranges (at its start it would be a whole-range move).
+/// D335 PR 3c (§8b): what the new partition of a split starts with, so the moved range keeps
+/// its cover: its replica nodes, `replica_acks` and policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SplitCover {
+    pub replicas: Vec<String>,
+    pub replica_acks: u32,
+    pub policy: i32,
+}
+
+/// The split's [`SplitCover`] on `m`: `--replica-nodes` if given, else, where `from` has
+/// replica acks, its replica nodes less the new partition's own node (never one leaving,
+/// D335 PR 3b); with `from`'s `replica_acks` and policy. Refused when fewer nodes than
+/// `replica_acks` are left: the range would lose its cover.
+pub(super) fn split_cover(m: &ClusterMap, spec: &SplitSpec) -> Result<SplitCover, Failure> {
+    let p = m
+        .partitions
+        .iter()
+        .find(|p| p.id == spec.from)
+        .ok_or_else(|| Failure::usage(&format!("the map has no partition {:?}", spec.from)))?;
+    let k = p.replica_acks;
+    let replicas = match &spec.replica_nodes {
+        Some(list) => {
+            for (i, n) in list.iter().enumerate() {
+                if !m.nodes.iter().any(|x| x.id == *n) {
+                    return Err(Failure::usage(&format!(
+                        "--replica-nodes: the map has no node {n:?}"
+                    )));
+                }
+                if *n == spec.node {
+                    return Err(Failure::usage(&format!(
+                        "--replica-nodes: {n:?} is the node the new partition goes on (--to), \
+                         which holds no replica of its own partition"
+                    )));
+                }
+                if list[..i].contains(n) {
+                    return Err(Failure::usage(&format!(
+                        "--replica-nodes names {n:?} twice"
+                    )));
+                }
+            }
+            list.clone()
+        }
+        None if k >= 1 => p
+            .replicas
+            .iter()
+            .filter(|r| **r != spec.node)
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    };
+    if replicas.len() < k as usize {
+        let why = if spec.replica_nodes.is_some() {
+            format!("--replica-nodes names {}", replicas.len())
+        } else {
+            format!(
+                "{:?} is one of {:?}'s replicas, leaving {}",
+                spec.node,
+                spec.from,
+                replicas.len()
+            )
+        };
+        return Err(Failure::usage(&format!(
+            "partition {:?} has replica_acks {k}, and the split's new partition takes the same \
+             to keep the moved range covered, so it needs at least {k} replica nodes: {why}. \
+             Name them with --replica-nodes (D335)",
+            spec.from
+        )));
+    }
+    Ok(SplitCover {
+        replicas,
+        replica_acks: k,
+        policy: p.replica_ack_policy,
+    })
+}
+
 fn split_check(m: &ClusterMap, spec: &SplitSpec, new: &str) -> Result<(), Failure> {
     if !m.partitions.iter().any(|p| p.id == spec.from) {
         return Err(Failure::usage(&format!(
@@ -1267,6 +1577,7 @@ fn split_check(m: &ClusterMap, spec: &SplitSpec, new: &str) -> Result<(), Failur
         )));
     }
     check_table(m, &spec.table)?;
+    split_cover(m, spec)?;
     if let Some(r) = m
         .moves
         .iter()
@@ -1345,6 +1656,23 @@ pub(super) async fn begin_split(
             .find(|n| n.id == spec.node)
             .map(|n| n.address.clone())
             .ok_or_else(|| Failure::usage(&format!("the map has no node {:?}", spec.node)))?;
+        // D335 PR 3c: each of the new partition's replica nodes answers, to take its copy
+        // (no node reports a budget for copies: only that it's up, as the coordinator ruled).
+        for n in split_cover(&m, spec)?.replicas {
+            let (_, at) = node_of_id(&m, &n)?;
+            let up = At::new(args, &n, at).await;
+            if let Err(f) = match up {
+                Ok(at) => at.status().await.map(|_| ()),
+                Err(f) => Err(f),
+            } {
+                return Err(Failure::usage(&format!(
+                    "the split's new partition takes replica node {n:?}, which doesn't answer \
+                     ({}): it couldn't take its copy. Bring it back, or name other nodes \
+                     with --replica-nodes",
+                    f.message()
+                )));
+            }
+        }
         At::new(args, &spec.node, &address)
             .await?
             .create(&m.cluster_id, new, SPLIT_EPOCH, &id, version)
@@ -1375,11 +1703,17 @@ pub(super) async fn begin_split(
                 return Err(Failure::usage("the map moved under the split's start"));
             }
             split_check(now, spec, new)?;
+            let cover = split_cover(now, spec)?;
             let mut next = now.clone();
+            // D335 PR 3c (§8b): with its source's replica nodes, k and policy, in the change
+            // that records the split; its copies bootstrap from it, empty.
             next.partitions.push(crate::serve::proto::Partition {
                 id: new.to_owned(),
                 node: spec.node.clone(),
                 epoch: SPLIT_EPOCH,
+                replicas: cover.replicas,
+                replica_acks: cover.replica_acks,
+                replica_ack_policy: cover.policy,
                 ..Default::default()
             });
             let mut r = RangeMove {
@@ -1485,6 +1819,68 @@ fn orphaned(
 }
 
 impl super::Node {
+    /// D335 PR 3c (§8b), the writer's check of a map that hands a range move over: into a
+    /// partition with replica acks, its owner must report that its replicas acknowledged its
+    /// head as it applied the source through `final_seqno` (its `MoveStatus.acks_target`),
+    /// whichever driver asks, an older `phdb` included. Otherwise a failover of the target
+    /// right after the hand-over could lose the range's acknowledged writes while reporting
+    /// them covered.
+    pub(super) async fn check_hand_over_acks(
+        &self,
+        current: &ClusterMap,
+        new: &ClusterMap,
+    ) -> Result<(), crate::serve::errors::ApiError> {
+        use crate::serve::acks::Pos;
+        for r in new.moves.iter().filter(|r| {
+            !map::node_move(r)
+                && map::phase(r) == MovePhase::HandedOver
+                && current
+                    .moves
+                    .iter()
+                    .any(|c| c.id == r.id && map::phase(c) == MovePhase::HandingOver)
+        }) {
+            let Some(t) = current
+                .partitions
+                .iter()
+                .find(|p| p.id == r.to && p.replica_acks >= 1)
+            else {
+                continue;
+            };
+            let lp = self.row_of(&t.node, &t.id).await?;
+            let (acked, target) =
+                lp.as_ref()
+                    .filter(|lp| lp.epoch == t.epoch)
+                    .map_or((None, None), |lp| {
+                        (
+                            lp.acked_position.as_ref().map(Pos::from),
+                            lp.moves
+                                .iter()
+                                .find(|s| s.id == r.id)
+                                .and_then(|s| s.acks_target.as_ref())
+                                .map(Pos::from),
+                        )
+                    });
+            if !target.is_some_and(|t| acked.is_some_and(|a| a >= t)) {
+                return Err(crate::serve::errors::ApiError::failed_precondition(
+                    format!(
+                        "range move {:?} can't be handed over yet: partition {:?} has replica_acks \
+                     {}, and its owner {:?} reports its replicas acknowledged {} of {} (its head \
+                     once it applied the source through seqno {}). The move's driver waits \
+                     for it (D335)",
+                        r.id,
+                        t.id,
+                        t.replica_acks,
+                        t.node,
+                        acked.map_or_else(|| "nothing".to_owned(), pos_text),
+                        target.map_or_else(|| "a position it hasn't reported".to_owned(), pos_text),
+                        r.final_seqno
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The map's writer's duty (#2160): a range move left at HANDING_OVER past
     /// [`ORPHANED_HAND_OVER`] since this node first saw it there is aborted, which lifts its
     /// fence: its driver stopped (its command killed or past `--timeout`), and nothing else
@@ -1552,6 +1948,71 @@ impl super::Node {
 mod tests {
     use super::*;
     use crate::serve::proto::{Partition, SplitKey, TablePlacement, split_key};
+
+    #[test]
+    fn a_split_of_a_partition_with_replica_acks_keeps_its_cover() {
+        // D335 PR 3c (§8b): P on a, replicas b and c, replica_acks 2, ASYNC.
+        use crate::serve::proto::{Node, ReplicaAckPolicy};
+        let mut m = ClusterMap::default();
+        for n in ["a", "b", "c", "d"] {
+            m.nodes.push(Node {
+                id: n.into(),
+                ..Node::default()
+            });
+        }
+        m.partitions.push(Partition {
+            id: "p".into(),
+            node: "a".into(),
+            replicas: vec!["b".into(), "c".into()],
+            replicas_leaving: vec!["d".into()],
+            replica_acks: 2,
+            replica_ack_policy: ReplicaAckPolicy::Async as i32,
+            ..Partition::default()
+        });
+        let spec = |node: &str, nodes: Option<&[&str]>| SplitSpec {
+            table: "t".into(),
+            from: "p".into(),
+            key: b"k".to_vec(),
+            node: node.into(),
+            id: None,
+            replica_nodes: nodes.map(|n| n.iter().map(|s| (*s).to_owned()).collect()),
+        };
+        // P's replicas (never one leaving), its k and its policy.
+        let cover = split_cover(&m, &spec("d", None)).unwrap();
+        assert_eq!(cover.replicas, ["b", "c"]);
+        assert_eq!(cover.replica_acks, 2);
+        assert_eq!(cover.policy, ReplicaAckPolicy::Async as i32);
+        // On one of P's replicas: one left for k 2, refused, naming --replica-nodes.
+        let e = split_cover(&m, &spec("b", None)).unwrap_err();
+        assert!(e.message().contains("--replica-nodes"), "{}", e.message());
+        assert_eq!(
+            split_cover(&m, &spec("b", Some(&["c", "d"])))
+                .unwrap()
+                .replicas,
+            ["c", "d"]
+        );
+        for (nodes, why) in [
+            (&["c"][..], "names 1"),
+            (&["c", "x"][..], "no node \"x\""),
+            (&["c", "c"][..], "twice"),
+            (&["b", "c"][..], "the node the new partition goes on"),
+        ] {
+            let e = split_cover(&m, &spec("b", Some(nodes))).unwrap_err();
+            assert!(e.message().contains(why), "{nodes:?}: {}", e.message());
+        }
+        // A P without replica acks: no replicas unless named, as before D335.
+        m.partitions[0].replica_acks = 0;
+        assert!(
+            split_cover(&m, &spec("d", None))
+                .unwrap()
+                .replicas
+                .is_empty()
+        );
+        assert_eq!(
+            split_cover(&m, &spec("d", Some(&["b"]))).unwrap().replicas,
+            ["b"]
+        );
+    }
 
     #[test]
     fn the_catch_up_gate_times_the_target_against_the_sources_heads_on_one_clock() {

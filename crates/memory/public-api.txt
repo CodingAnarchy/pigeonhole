@@ -196,6 +196,7 @@ pub pigeonhole_memory::Marked::marked: usize
 pub pigeonhole_memory::Marked::missing: alloc::vec::Vec<pigeonhole_memory::MemoryId>
 #[non_exhaustive] pub struct pigeonhole_memory::Memory
 impl pigeonhole_memory::Memory
+pub fn pigeonhole_memory::Memory::created_us(self, u64) -> Self
 pub fn pigeonhole_memory::Memory::embedding(self, impl core::convert::Into<alloc::vec::Vec<f32>>) -> Self
 pub fn pigeonhole_memory::Memory::importance(self, f64) -> Self
 pub fn pigeonhole_memory::Memory::kind(self, pigeonhole_memory::Kind) -> Self

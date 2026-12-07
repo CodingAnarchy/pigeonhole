@@ -1810,6 +1810,7 @@ fn move_range_moves_a_range_under_writes_end_to_end() {
             &spec,
             Some(Duration::from_secs(120)),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1861,7 +1862,8 @@ fn spawn_move(
     };
     let args = super::backup::args(a);
     tokio::spawn(async move {
-        super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true).await
+        super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true, false)
+            .await
     })
 }
 
@@ -2808,7 +2810,7 @@ fn a_straddling_commit_brings_its_in_range_part_and_same_timestamp_increments_bo
 }
 
 /// The entries of `dir/.phdb-dropped/` for partition `p`.
-fn dropped_files(dir: &Path, p: &str) -> Vec<String> {
+pub(super) fn dropped_files(dir: &Path, p: &str) -> Vec<String> {
     std::fs::read_dir(dir.join(super::super::close::DROPPED))
         .map(|entries| {
             entries
@@ -2887,6 +2889,7 @@ fn split_moves_a_range_into_a_new_partition_under_writes_end_to_end() {
             key: b"d".to_vec(),
             node: "c".into(),
             id: None,
+            replica_nodes: None,
         };
         super::super::range_move::split(
             &super::backup::args(a),
@@ -2996,6 +2999,7 @@ fn an_aborted_split_removes_its_new_partition_and_moves_its_file_aside() {
             key: b"d".to_vec(),
             node: "c".into(),
             id: None,
+            replica_nodes: None,
         };
         let before = client(a)
             .await
@@ -3071,6 +3075,7 @@ fn a_split_stopped_at_handed_over_is_finished_by_resume() {
             key: b"d".to_vec(),
             node: "c".into(),
             id: None,
+            replica_nodes: None,
         };
         super::super::range_move::STOP
             .lock()
@@ -3175,8 +3180,14 @@ fn a_source_cut_off_at_the_hand_over_stops_serving_before_the_target_serves() {
             .lock()
             .unwrap()
             .push((args.node.clone(), MovePhase::HandedOver));
-        let stopped =
-            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true).await;
+        let stopped = super::super::range_move::run(
+            &args,
+            &spec,
+            Some(Duration::from_secs(120)),
+            true,
+            false,
+        )
+        .await;
         assert!(stopped.is_err(), "the move ran past HANDED_OVER");
         let map = async || {
             client(a)
@@ -3255,8 +3266,14 @@ fn a_move_whose_source_is_down_after_the_hand_over_goes_on_to_cleaning() {
             .lock()
             .unwrap()
             .push((args.node.clone(), MovePhase::HandedOver));
-        let stopped =
-            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true).await;
+        let stopped = super::super::range_move::run(
+            &args,
+            &spec,
+            Some(Duration::from_secs(120)),
+            true,
+            false,
+        )
+        .await;
         assert!(stopped.is_err(), "the move ran past HANDED_OVER");
         client(a)
             .await
@@ -3320,8 +3337,14 @@ fn the_writer_aborts_a_move_its_driver_left_at_handing_over() {
             .lock()
             .unwrap()
             .push((args.node.clone(), MovePhase::HandingOver));
-        let stopped =
-            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true).await;
+        let stopped = super::super::range_move::run(
+            &args,
+            &spec,
+            Some(Duration::from_secs(120)),
+            true,
+            false,
+        )
+        .await;
         assert!(stopped.is_err(), "the move ran past HANDING_OVER");
         let m = map_of(a).await;
         assert_eq!(
@@ -3376,8 +3399,14 @@ fn an_abort_that_lost_the_race_with_the_hand_over_leaves_the_committed_record() 
             .lock()
             .unwrap()
             .push((args.node.clone(), MovePhase::Cleaning));
-        let stopped =
-            super::super::range_move::run(&args, &spec, Some(Duration::from_secs(120)), true).await;
+        let stopped = super::super::range_move::run(
+            &args,
+            &spec,
+            Some(Duration::from_secs(120)),
+            true,
+            false,
+        )
+        .await;
         assert!(stopped.is_err(), "the move ran past CLEANING");
         let committed = map_of(a).await.moves[0].clone();
         assert_eq!(super::super::map::phase(&committed), MovePhase::Cleaning);
@@ -3587,6 +3616,7 @@ fn merge_moves_every_range_into_the_target_and_leaves_the_emptied_source_waiting
             "p2",
             Some(Duration::from_secs(120)),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -3627,6 +3657,7 @@ fn merge_moves_every_range_into_the_target_and_leaves_the_emptied_source_waiting
             "p2",
             Some(Duration::from_secs(60)),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -3645,6 +3676,7 @@ fn merge_moves_every_range_into_the_target_and_leaves_the_emptied_source_waiting
             },
             Some(Duration::from_secs(120)),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -3694,6 +3726,7 @@ fn a_merge_rerun_removes_the_emptied_source_once_nothing_waits() {
                 "p2",
                 Some(Duration::from_secs(120)),
                 true,
+                false,
             )
             .await
             .unwrap()
@@ -3797,6 +3830,7 @@ async fn merge_p1(a: u16) -> crate::output::Report {
         "p2",
         Some(Duration::from_secs(120)),
         true,
+        false,
     )
     .await
     .unwrap()
@@ -3965,6 +3999,7 @@ fn a_merge_of_an_unlisted_id_leaves_a_split_marked_file() {
             "p2",
             Some(Duration::from_secs(60)),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -4135,6 +4170,7 @@ fn an_old_token_and_xid_naming_a_re_added_source_fail_cleanly() {
                 end: Some(b"f".to_vec()),
             },
             Some(Duration::from_secs(120)),
+            false,
             false,
         )
         .await

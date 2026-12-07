@@ -302,6 +302,7 @@ pub struct Memory {
     pub(crate) session: Option<String>,
     links: Vec<(MemoryId, LinkType, f32)>,
     pinned: bool,
+    created_us: Option<u64>,
 }
 
 impl Memory {
@@ -316,6 +317,7 @@ impl Memory {
             session: None,
             links: Vec::new(),
             pinned: false,
+            created_us: None,
         }
     }
 
@@ -361,6 +363,19 @@ impl Memory {
     /// Never forgotten (T2).
     pub fn pinned(mut self, pinned: bool) -> Self {
         self.pinned = pinned;
+        self
+    }
+
+    /// Its creation time, in µs since the Unix epoch, instead of the wall clock at the write
+    /// (ICR 0151): for an importer or a migration that keeps each memory's original time.
+    /// The time is part of the new memory's id ([`MemoryId::created_us`]), so whatever
+    /// reads a memory's age reads it: recall's recency, [`ForgetPolicy::max_age`], and a
+    /// consolidation loop's minimum age. Its source, if any, is stamped with it too. A time
+    /// later than the clock is allowed: its age is 0 until the clock passes it. A write
+    /// that merges into an existing memory keeps that memory's id and time, and stamps the
+    /// source it adds with this time.
+    pub fn created_us(mut self, created_us: u64) -> Self {
+        self.created_us = Some(created_us);
         self
     }
 }
@@ -950,7 +965,7 @@ impl Store {
             Some(setting) => self.near(ns, &memory, setting)?,
             None => None,
         };
-        let now = now_us();
+        let now = memory.created_us.unwrap_or_else(now_us);
         let rid = new_rid(now)?;
         Ok(PreparedMemory {
             ns: ns.to_owned(),
@@ -981,7 +996,7 @@ impl Store {
         memory: Memory,
     ) -> Result<Remembered> {
         self.check_memory(ns, &memory)?;
-        let now = now_us();
+        let now = memory.created_us.unwrap_or_else(now_us);
         let rid = new_rid(now)?;
         self.remember_with(txn, ns, &memory, rid, now, None)
     }
