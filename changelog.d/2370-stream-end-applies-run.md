@@ -1,0 +1,2 @@
+### Fixed
+- A cluster replica copy whose owner's stream ends right after a message now applies what it gathered from that message before it stops following. Before, the run was dropped unapplied when the end was found by the check for a further message, so a copy promoted after its owner died could lack writes it had received. No acknowledged write was affected: a copy acknowledges only what it applied (#2358, #2370).
