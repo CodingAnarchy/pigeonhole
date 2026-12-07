@@ -20079,6 +20079,9 @@ impl serde::Serialize for NodeStatus {
         if !self.replication_listen.is_empty() {
             len += 1;
         }
+        if self.max_request_bytes != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("pigeonhole.v1.NodeStatus", len)?;
         if !self.node_id.is_empty() {
             struct_ser.serialize_field("node_id", &self.node_id)?;
@@ -20151,6 +20154,11 @@ impl serde::Serialize for NodeStatus {
         if !self.replication_listen.is_empty() {
             struct_ser.serialize_field("replication_listen", &self.replication_listen)?;
         }
+        if self.max_request_bytes != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("max_request_bytes", ToString::to_string(&self.max_request_bytes).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -20193,6 +20201,8 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
             "degraded",
             "replication_listen",
             "replicationListen",
+            "max_request_bytes",
+            "maxRequestBytes",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -20216,6 +20226,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
             LeaseMs,
             Degraded,
             ReplicationListen,
+            MaxRequestBytes,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -20256,6 +20267,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
                             "leaseMs" | "lease_ms" => Ok(GeneratedField::LeaseMs),
                             "degraded" => Ok(GeneratedField::Degraded),
                             "replicationListen" | "replication_listen" => Ok(GeneratedField::ReplicationListen),
+                            "maxRequestBytes" | "max_request_bytes" => Ok(GeneratedField::MaxRequestBytes),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -20294,6 +20306,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
                 let mut lease_ms__ = None;
                 let mut degraded__ = None;
                 let mut replication_listen__ = None;
+                let mut max_request_bytes__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::NodeId => {
@@ -20428,6 +20441,14 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
                             }
                             replication_listen__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::MaxRequestBytes => {
+                            if max_request_bytes__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("maxRequestBytes"));
+                            }
+                            max_request_bytes__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(NodeStatus {
@@ -20450,6 +20471,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatus {
                     lease_ms: lease_ms__.unwrap_or_default(),
                     degraded: degraded__.unwrap_or_default(),
                     replication_listen: replication_listen__.unwrap_or_default(),
+                    max_request_bytes: max_request_bytes__.unwrap_or_default(),
                 })
             }
         }

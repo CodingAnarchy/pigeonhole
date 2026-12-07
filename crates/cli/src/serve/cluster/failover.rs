@@ -44,6 +44,11 @@ use super::{Node, schema};
 use crate::exit::Failure;
 use crate::serve::acks::Pos;
 
+/// What a promote's `StampRequest` carries beside its transferred shares (D335 PR 4b-2): the
+/// cluster, the partition, the epochs and the flags. Well under this, so a transfer bounded
+/// by the target's limit less it always fits (#2387).
+const STAMP_OVERHEAD: usize = 4 << 10;
+
 /// How often an owner's change feed tells its replicas its durable frontier when idle: a
 /// copy's freshness is as of its last message, at most this before the owner's last renewal.
 const HEARTBEAT: Duration = Duration::from_secs(1);
@@ -732,6 +737,40 @@ pub(crate) fn candidates(
                      --txn-max-in-doubt-wal-bytes, or a node before 1.4.0), so promoting it would \
                      drop them though their transactions may commit",
                     missing.join(", ")
+                ));
+                continue;
+            }
+            // The stamp carries them to r, which decodes a request up to its
+            // `--max-request-bytes` plus a forward's envelope: over that, the stamp would fail
+            // every time, so P stays down, named (cli692's SHOULD 3 on #2387). A node that
+            // doesn't say its limit (0) is unknown, and blocks.
+            let bytes: usize = moved
+                .iter()
+                .map(|hp| {
+                    let n = prost::Message::encoded_len(hp);
+                    1 + prost::length_delimiter_len(n) + n
+                })
+                .sum();
+            let room = usize::try_from(st.max_request_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_add(super::forward::FORWARD_ENVELOPE)
+                .saturating_sub(STAMP_OVERHEAD);
+            if st.max_request_bytes == 0 || bytes > room {
+                let names: Vec<String> = lacks
+                    .iter()
+                    .map(|(x, _, h)| format!("{x:?} (held by {h})"))
+                    .collect();
+                why.push(format!(
+                    "{r}: never got prepared transaction share(s) {} that another replica \
+                     holds, and their {bytes} bytes don't fit in a stamp to it (its \
+                     --max-request-bytes is {}), so promoting it would drop them though their \
+                     transactions may commit",
+                    names.join(", "),
+                    if st.max_request_bytes == 0 {
+                        "unknown".to_owned()
+                    } else {
+                        st.max_request_bytes.to_string()
+                    }
                 ));
                 continue;
             }
@@ -1967,6 +2006,8 @@ mod tests {
             let st = out.entry((*id).into()).or_default();
             st.partitions.push(lp.clone());
             (st.map_version, st.writer_term) = (9, 2);
+            // The default `--max-request-bytes`, which bounds a transfer to it (#2387).
+            st.max_request_bytes = 16 << 20;
         }
         out
     }
@@ -2250,6 +2291,28 @@ mod tests {
         .unwrap();
         assert!(at.eligible.is_empty(), "{at:?}");
         assert!(at.transfers.is_empty(), "{at:?}");
+        // cli692's SHOULD 3 on #2387: shares that don't fit in a stamp to r2 (its
+        // --max-request-bytes plus the envelope, less the stamp's own fields), or a limit r2
+        // doesn't say (0): r2 waits, x named, and nothing is stamped.
+        let big = |limit: u64| {
+            let mut holder = copy_at(40, &[("x", 30)], 0, true);
+            holder.held_prepare_shares[0] =
+                super::super::prepare_transfer::held(b"x", 30, vec![vec![7; 100 << 10]]);
+            let copies = [("r1", holder), ("r2", copy_at(50, &[], 0, false))];
+            let mut st = survey(&records, &copies);
+            st.get_mut("r2").unwrap().max_request_bytes = limit;
+            candidates(&map, &p, &st).unwrap()
+        };
+        for limit in [16 << 10, 0] {
+            let at = big(limit);
+            assert!(at.eligible.is_empty(), "{limit}: {at:?}");
+            assert!(at.transfers.is_empty(), "{limit}: {at:?}");
+            assert!(at.why.contains("don't fit in a stamp"), "{}", at.why);
+            assert!(at.why.contains("\"x\""), "{}", at.why);
+        }
+        // Room for it: moved.
+        let at = big(1 << 20);
+        assert_eq!(at.eligible, ["r2"], "{}", at.why);
     }
 
     /// Design §8's candidate rule: `R − k + 1` replicas answer in P's history, and only the

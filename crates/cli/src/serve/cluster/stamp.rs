@@ -1268,15 +1268,13 @@ mod tests {
         assert!(fork.is_empty());
     }
 
-    /// #2375 (simp724's question): a promote's stamp on a node without `--change-feed`
-    /// (`feed` false) opens without mentioning the feed, so it inherits the feed the copy's
-    /// file records (D310's amendment). The promoted file keeps it, and it delivers the
-    /// converted share's decided commit.
-    #[test]
-    fn a_promotes_stamp_without_the_flag_keeps_the_copys_recorded_feed() {
+    /// A replica copy of `p1` in `d` whose file records a feed (as one that served as an owner
+    /// with it does), holding share `x` of a transaction its primary prepared, as the copy's
+    /// own apply leaves it; with `decided`, the primary's commit of `x` applied after it. The
+    /// share's reserved seqno and bodies, as a survey read them before any decide.
+    fn fed_copy_holding_x(d: &Path, decided: bool) -> (u64, Vec<Vec<u8>>) {
         use std::time::Duration;
 
-        let d = dir();
         let src = crate::test_dir::fresh("phdb-stamp-primary-");
         let fed = || {
             pigeonhole::Options::default()
@@ -1305,30 +1303,74 @@ mod tests {
         let mut feed = primary.feed().from_snapshot(&snap).open().unwrap();
         feed.include_prepares().unwrap();
         let token = feed.token();
-        primary.backup_at(&snap, main_file(&d, "p1")).unwrap();
+        primary.backup_at(&snap, main_file(d, "p1")).unwrap();
         drop(snap);
-        // The copy's file records a feed, as one that served as an owner with it does.
-        let copy = pigeonhole::Pigeonhole::open(main_file(&d, "p1"), fed()).unwrap();
+        let copy = pigeonhole::Pigeonhole::open(main_file(d, "p1"), fed()).unwrap();
         copy.begin_replication(&token).unwrap();
+        let mut sync = || {
+            let mut events = Vec::new();
+            while feed
+                .next_event(Duration::from_millis(200))
+                .unwrap()
+                .is_some()
+            {
+                events.push(feed.replicated().expect("an event was delivered"));
+            }
+            assert!(events.iter().all(|e| !e.is_catalog()), "{events:?}");
+            copy.apply_replicated(&events, events.last().unwrap().token())
+                .unwrap();
+        };
         let mut txn = primary.transaction().unwrap();
         txn.put(&t, b"a", "f", b"q", b"x");
         txn.prepare(b"x", pigeonhole::Durability::GroupSync)
             .unwrap();
-        let mut events = Vec::new();
-        while feed
-            .next_event(Duration::from_millis(200))
-            .unwrap()
-            .is_some()
-        {
-            events.push(feed.replicated().expect("an event was delivered"));
+        sync();
+        let survey = copy.replica_holdings().unwrap().expect("a replica");
+        let answer = (survey.held[0].1, survey.held_shares[0].clone());
+        if decided {
+            primary.decide(b"x", true).unwrap().unwrap();
+            sync();
         }
-        assert!(events.iter().all(|e| !e.is_catalog()), "{events:?}");
-        copy.apply_replicated(&events, events.last().unwrap().token())
-            .unwrap();
         copy.close().unwrap();
         drop((t, feed));
         primary.close().unwrap();
+        answer
+    }
 
+    /// simp724's and cli692's blocker on #2387: the promoter's survey saw the share held by
+    /// another copy and lacking here, and before the stamp this copy applied the share's
+    /// decided commit (from what it had buffered), so its outcome is recorded here. The stamp
+    /// refuses the transfer, and the copy stays a replica: holding it again would have the
+    /// promote convert it and the coordinator commit it twice. The failover surveys again.
+    #[test]
+    fn a_promote_refuses_to_transfer_a_share_whose_outcome_the_copy_applied() {
+        let d = dir();
+        let (seqno, shares) = fed_copy_holding_x(&d, true);
+        let mut req = promote(1, 3);
+        req.transfer_prepares = vec![super::super::prepare_transfer::held(b"x", seqno, shares)];
+        let e = stamp_files(&d, &req, false).unwrap_err();
+        assert!(e.message.contains("already applied"), "{e:?}");
+        let db = pigeonhole::Pigeonhole::open(
+            main_file(&d, "p1"),
+            pigeonhole::Options::default().shards(1).pin_threads(false),
+        )
+        .unwrap();
+        assert!(db.replicated_seqno().unwrap().is_some(), "still a replica");
+        assert!(db.replica_holdings().unwrap().unwrap().held.is_empty());
+        db.close().unwrap();
+        assert!(!promote_intent(&d, "p1").exists());
+    }
+
+    /// #2375 (simp724's question): a promote's stamp on a node without `--change-feed`
+    /// (`feed` false) opens without mentioning the feed, so it inherits the feed the copy's
+    /// file records (D310's amendment). The promoted file keeps it, and it delivers the
+    /// converted share's decided commit.
+    #[test]
+    fn a_promotes_stamp_without_the_flag_keeps_the_copys_recorded_feed() {
+        use std::time::Duration;
+
+        let d = dir();
+        fed_copy_holding_x(&d, false);
         stamp_files(&d, &promote(1, 3), false).unwrap();
         assert_eq!(read_converted(&d, "p1"), Some(vec![b"x".to_vec()]));
         let db = pigeonhole::Pigeonhole::open(

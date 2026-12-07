@@ -167,8 +167,17 @@ No position of a prepare is compared with another stream's acknowledgements.
   - Each share is a `HeldPrepare { xid = 1; repeated bytes shares = 2; fixed64 checksum = 3; uint64 seqno = 4 }`, where `seqno` is s_X. The checksum is xxh3 over the xid's length and bytes, s_X (LE), then each share's length and bytes.
   - The promoter carries them to M in `StampRequest.transfer_prepares = 12`.
   - The answer comes from the same snapshot as the copy's position and held list (`replica_holdings`), up to `--txn-max-in-doubt-wal-bytes`. Past that the copy answers none, and the failover blocks, naming the xids at stake.
+  - The stamp must fit the target's request limit, which it reports as `NodeStatus.max_request_bytes = 21`. The promoter totals the encoded shares for each target. If they exceed that limit plus the forward envelope (64 KiB), less a 4 KiB allowance for the stamp's own fields, the copy gets the (iii) block naming the xids, and nothing is stamped. A target that reports 0 is unknown and blocks the same way (cli692's SHOULD 3 on #2387).
+  - The CLI's survey decodes answers with no size limit, as the writer's does, so shares between 4 MiB (tonic's default) and the 16 MiB cap aren't read as no answer (SHOULD 2).
 - **At M's stamp:**
   - M rechecks each share's checksum and xid, and that every body is an `ExternalShare` of that xid.
+  - **I3 again, atomically (simp724's and cli692's blocker on #2387):** between the survey and the stamp, M can apply a share's decided commit or abort from what it had buffered, or sweep past s_X. `hold_transferred_prepares` therefore:
+    - takes the apply gate exclusively (applies hold it shared from their check through their commit);
+    - reads `replica_holdings` on one snapshot;
+    - refuses the whole call if any xid is held there, resolved there, or below `resolved_complete_above`;
+    - commits under the same gate.
+
+    The stamp fails, M stays a replica, and the failover surveys again. Pinned by the library's `a_transfer_of_a_share_whose_outcome_the_copy_applied_since_is_refused` and the stamp's `a_promote_refuses_to_transfer_a_share_whose_outcome_the_copy_applied`.
   - It then writes them as its own inert prepares, durably and in one commit (`Engine::hold_transferred_prepares`), **before** `db.promote()`.
   - The promote's conversion then takes them with the rest, so their locks are held before any write and they appear in the converted list the resolver defers under a PENDING tail.
   - If any check fails, or M already holds that xid, the stamp is refused, nothing is written, and M stays a replica.

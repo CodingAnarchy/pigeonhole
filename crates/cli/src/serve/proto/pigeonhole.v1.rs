@@ -8098,6 +8098,12 @@ pub struct NodeStatus {
     /// none (no flag, or an older node). A map sets a node's `replication_address` only to this.
     #[prost(string, tag = "20")]
     pub replication_listen: ::prost::alloc::string::String,
+    /// This node's `--max-request-bytes` (D335 PR 4b-2, #2387): a covered failover transfers
+    /// prepared shares to its target in the target's `Cluster.Stamp` request, which the target
+    /// decodes up to this plus a forward's envelope, so the promoter bounds the transfer by it.
+    /// 0 (a node before 1.4.0) is unknown, and a transfer to it is blocked.
+    #[prost(uint64, tag = "21")]
+    pub max_request_bytes: u64,
 }
 /// D335 PR 2b: a grantor's durable record of a partition's fallback at an epoch.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

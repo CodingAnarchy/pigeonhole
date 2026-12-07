@@ -550,6 +550,12 @@ impl Node {
             map_features: build_features(&self.dir),
             degraded: self.degraded.list(),
             replication_listen: self.replication_listen().to_owned(),
+            // D335 PR 4b-2: what a stamp to this node may carry (#2387).
+            max_request_bytes: self
+                .server
+                .get()
+                .and_then(|s| s.shared.upgrade())
+                .map_or(0, |sh| sh.limits.max_request_bytes as u64),
         }
     }
 }

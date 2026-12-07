@@ -2627,8 +2627,12 @@ impl Engine {
     /// share in doubt, its locks held before any write. Each entry is an xid, the commit seqno
     /// its prepare reserved, and each participant's share body, every one an `ExternalShare`
     /// of that xid (`Corruption` otherwise; nothing is written). Refused unless this is a
-    /// replica, once a promote has begun converting, and for an xid it already holds. Not
-    /// part of the stable API.
+    /// replica and once a promote has begun converting. ICR 0149's I3 rule is rechecked on one
+    /// snapshot, with every apply held off from the check through the commit: the whole call
+    /// is refused for an xid this replica holds, one whose outcome it applied (its resolved
+    /// row), or one reserved below its record's floor (`resolved_complete_above`), since it
+    /// may have applied that one. A transfer the survey chose before such an apply then never
+    /// commits a share twice. Not part of the stable API.
     #[doc(hidden)]
     pub fn hold_transferred_prepares(&self, prepares: &[TransferredPrepare]) -> Result<()> {
         if prepares.is_empty() {
@@ -2644,9 +2648,14 @@ impl Engine {
                 "a transferred prepare needs a replica".to_owned(),
             ));
         }
-        let held = self.replicated_prepares()?;
         let mut batch = WriteBatch::new();
-        for (xid, id, shares) in prepares {
+        for (i, (xid, id, shares)) in prepares.iter().enumerate() {
+            if prepares[..i].iter().any(|(x, _, _)| x == xid) {
+                return Err(Error::InvalidArgument(format!(
+                    "{} is transferred twice",
+                    String::from_utf8_lossy(xid)
+                )));
+            }
             if shares.is_empty() {
                 return Err(Error::Corruption(format!(
                     "a transferred prepare of {} has no share",
@@ -2662,20 +2671,51 @@ impl Engine {
                     ));
                 }
             }
-            if held.iter().any(|(x, _)| x == xid) {
-                return Err(Error::InvalidArgument(format!(
-                    "{} is already held here",
-                    String::from_utf8_lossy(xid)
-                )));
-            }
             push_prepared_row(&mut batch, xid, Some(&encode_prepared_row(*id, shares)))?;
         }
-        let _gate = self.inner.apply_gate();
-        self.inner.refuse_promoted()?;
-        self.inner.refuse_promoting_apply()?;
         self.inner
             .shared
             .refuse_blocking_on_driver("hold_transferred_prepares")?;
+        // The gate exclusively, from the check through the commit: no apply commits in
+        // between (each holds it shared from its own check through its commit), so the check
+        // reads what the commit lands on. An apply between the promoter's survey and here,
+        // of a share's decided commit or abort, deleted its inert row and wrote its resolved
+        // row: holding it again would let the promote convert it and commit it twice
+        // (simp724's blocker on #2387).
+        let _gate = self
+            .inner
+            .promote_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.inner.refuse_promoted()?;
+        self.inner.refuse_promoting_apply()?;
+        let Some(here) = self.replica_holdings()? else {
+            return Err(Error::InvalidArgument(
+                "a transferred prepare needs a replica".to_owned(),
+            ));
+        };
+        // ICR 0149's I3, again, on this one snapshot: only a share this replica provably
+        // never got (not held, not resolved, reserved at or above its record's floor).
+        for (xid, id, _) in prepares {
+            let name = String::from_utf8_lossy(xid);
+            if here.held.iter().any(|h| h.xid == *xid) {
+                return Err(Error::InvalidArgument(format!(
+                    "{name} is already held here"
+                )));
+            }
+            if here.resolved.iter().any(|r| r.xid == *xid) {
+                return Err(Error::InvalidArgument(format!(
+                    "{name}'s outcome is already applied here"
+                )));
+            }
+            if *id < here.complete_above {
+                return Err(Error::InvalidArgument(format!(
+                    "{name} is reserved at {id}, below {}, where this replica's record of \
+                     applied outcomes begins: it may have applied it",
+                    here.complete_above
+                )));
+            }
+        }
         self.inner
             .commit_blocking_with(batch, Some(Durability::GroupSync), None)?;
         Ok(())

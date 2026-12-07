@@ -336,6 +336,13 @@ fn a_transferred_prepare_is_in_doubt_once_promoted_and_decides() {
             .is_err()
     );
     assert!(holdings(&b).held.is_empty());
+    // The same xid twice in one call: refused, nothing written (cli692's nit on #2387).
+    let twice = (xid.clone(), seqno, shares.clone());
+    assert!(
+        b.hold_transferred_prepares(&[twice.clone(), twice])
+            .is_err()
+    );
+    assert!(holdings(&b).held.is_empty());
     b.hold_transferred_prepares(&[(xid.clone(), seqno, shares)])
         .unwrap();
     assert_eq!(holdings(&b).held, [(xid.clone(), seqno)]);
@@ -351,6 +358,57 @@ fn a_transferred_prepare_is_in_doubt_once_promoted_and_decides() {
     assert!(b.decide(&xid, true).unwrap().is_some());
     assert_eq!(get(&b, b"a").as_deref(), Some(&b"xt"[..]));
     assert_eq!(get(&b, b"after").as_deref(), Some(&b"v"[..]));
+}
+
+/// simp724's blocker on #2387: the promoter's survey saw a copy hold X, and before the stamp
+/// the promoted copy applied X's decided commit from what it had buffered. Its inert row is
+/// gone and its resolved row is there, so holding X again would have the promote convert it
+/// and the coordinator commit it twice. The hold rechecks I3 on one snapshot and refuses
+/// the whole call. Once that resolved row is swept, X is below the copy's floor, where it
+/// can't tell whether it applied X: refused as well.
+#[test]
+fn a_transfer_of_a_share_whose_outcome_the_copy_applied_since_is_refused() {
+    let (mut p, _rv) = pair(97);
+    // Room for one resolved row of a 2-byte xid (50 bytes).
+    p.replica
+        .keep_resolved_prepares(Duration::from_secs(3600), 50);
+    p.prepare(b"xr");
+    p.sync();
+    // The survey's answer: held, with its shares.
+    let survey = holdings(&p.replica);
+    let (xid, seqno) = survey.held[0].clone();
+    let shares = survey.held_shares[0].clone();
+    // The decided commit reaches the copy after the survey.
+    p.primary.decide(&xid, true).unwrap().unwrap();
+    p.sync();
+    let now = holdings(&p.replica);
+    assert!(now.held.is_empty());
+    assert!(now.resolved.iter().any(|(x, _)| *x == xid), "{now:?}");
+    let e = p
+        .replica
+        .hold_transferred_prepares(&[(xid.clone(), seqno, shares.clone())])
+        .unwrap_err();
+    assert!(e.to_string().contains("already applied"), "{e}");
+    // Two more outcomes sweep X's row: X is now below the floor.
+    for other in [&b"y1"[..], b"y2"] {
+        p.prepare(other);
+        p.sync();
+        p.primary.decide(other, true).unwrap().unwrap();
+        p.sync();
+    }
+    let now = holdings(&p.replica);
+    assert!(!now.resolved.iter().any(|(x, _)| *x == xid), "{now:?}");
+    assert!(seqno < now.complete_above, "{seqno} {now:?}");
+    let e = p
+        .replica
+        .hold_transferred_prepares(&[(xid.clone(), seqno, shares)])
+        .unwrap_err();
+    assert!(e.to_string().contains("below"), "{e}");
+    // Nothing was written: the promote converts nothing, so X can't commit again over the
+    // later writes to its rows (y2's is the last).
+    p.replica.promote().unwrap();
+    assert!(in_doubt(&p.replica).is_empty());
+    assert_eq!(get(&p.replica, b"a").as_deref(), Some(&b"y2"[..]));
 }
 
 /// A share decided on the primary: its commit deletes the inert row in the same commit, so

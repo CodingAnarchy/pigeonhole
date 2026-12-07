@@ -1586,9 +1586,13 @@ impl Promoter for CliOps<'_> {
             let url = url_of(self.args, &n.address);
             asks.spawn(async move {
                 let st = tokio::time::timeout(wait, async {
-                    let (mut c, token) = connect(&args, &url).await.ok()?;
+                    let (c, token) = connect(&args, &url).await.ok()?;
                     // D335 PR 4b-2: with the replica copies' held prepares' shares, which
-                    // a covered promote may transfer to its target.
+                    // a covered promote may transfer to its target. A copy answers up to
+                    // `--txn-max-in-doubt-wal-bytes` (16 MiB by default) of them, past
+                    // tonic's 4 MiB default, which would read as no answer (cli692's
+                    // SHOULD 2 on #2387); the writer's own survey decodes unbounded too.
+                    let mut c = c.max_decoding_message_size(usize::MAX);
                     let req = StatusRequest {
                         held_prepare_shares: true,
                         ..Default::default()
