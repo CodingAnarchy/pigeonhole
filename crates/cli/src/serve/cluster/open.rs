@@ -48,6 +48,8 @@ pub(crate) struct Server {
     /// `--txn-max-in-doubt-wal-bytes` (D335 PR 4b-2): the most bytes of held prepares' shares
     /// a replica copy answers a covered failover's survey with; past it, none.
     pub(crate) in_doubt_wal_bytes: u64,
+    /// `--cluster-replica-ack-coalesce-us` (D335 C1): a copy's hold at `replica_acks` ≥ 1.
+    pub(crate) ack_coalesce: std::time::Duration,
 }
 
 impl std::fmt::Debug for Server {
@@ -832,7 +834,12 @@ impl Node {
             pinning: opened.pinning,
             engine_memory: Some(opened.memory),
         };
-        let follower = crate::serve::replica::Replica::of_partition(self, id, server.replica_run);
+        let follower = crate::serve::replica::Replica::of_partition(
+            self,
+            id,
+            server.replica_run,
+            server.ack_coalesce,
+        );
         // D335 PR 4b (#2375): it keeps the record of each share's applied outcome as long as
         // the node keeps its decision records, within 1 MiB.
         opened

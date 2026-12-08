@@ -239,6 +239,30 @@ impl Failure {
         }
     }
 
+    /// A cluster map refused by its compare-and-set (`Conflict`, #2399): the map changed
+    /// since the one this change was built on. Exit 2, as the map's other refusals.
+    #[cfg(feature = "serve")]
+    pub(crate) fn conflict(message: &str) -> Self {
+        Self {
+            code: "Conflict".into(),
+            code_num: Some(ErrorCode::Conflict as u32),
+            message: message.into(),
+            status: ExitStatus::USAGE,
+        }
+    }
+
+    /// `phdb cluster promote`'s first map lost a race with another change of the map
+    /// (#2399): nothing of the promote took effect, and it may run again from the new map.
+    #[cfg(feature = "serve")]
+    pub(crate) fn map_changed(message: &str) -> Self {
+        Self {
+            code: "MapChanged".into(),
+            code_num: None,
+            message: message.into(),
+            status: ExitStatus::USAGE,
+        }
+    }
+
     /// The message alone.
     #[cfg_attr(not(feature = "serve"), allow(dead_code))]
     pub(crate) fn message(&self) -> &str {

@@ -357,6 +357,7 @@ pub(crate) fn run(
             reserved: reserved.clone(),
             replica_run: args.replica_run.max(1),
             in_doubt_wal_bytes: args.txn_max_in_doubt_wal_bytes,
+            ack_coalesce: Duration::from_micros(args.cluster_replica_ack_coalesce_us),
         },
     );
     // A node that restarts with a map takes a newer one from its peers, then pushes; and
