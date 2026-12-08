@@ -23,7 +23,11 @@ pub(crate) enum Affinity {
 const DEFAULT_HUB_COALESCE_TICKS: u32 = if cfg!(target_os = "linux") { 1 } else { 0 };
 
 /// `--cluster-replica-ack-coalesce-us`'s default (D335 C1, the owner's ruling of
-/// 2026-12-07 on cli692's c3c1 sweep): it ships on.
+/// 2026-12-07 on cli692's c3c1 sweep): it ships on. The owner's contingency: if the 1.4.0
+/// gate shows 100 failing the l256 p99 bar while 250 passes, it becomes 250. The code reads
+/// only this; a change also updates the value the docs give: `docs/guide/serve.md` (the
+/// read path's k ≥ 1 sentence and "The copy's hold"), D335's C1 amendment in
+/// `docs/design/decisions/phase-3.md` and its index line, and the changelog fragment.
 pub(crate) const REPLICA_ACK_COALESCE_US: u64 = 100;
 
 /// `phdb serve`'s arguments.
@@ -425,11 +429,13 @@ pub(crate) struct ServeArgs {
     /// It holds only while writes arrive less than this apart and its last run was small, so
     /// a copy whose writes come further apart applies each at once. Fewer, larger applies
     /// cost the copy's node less CPU per write; each held write waits up to this much longer
-    /// for its acknowledgement. 0 never holds.
+    /// for its acknowledgement. 0 never holds; at most 2000, the hold at `replica_acks` 0, so it
+    /// can't hold an acknowledgement toward `--cluster-replica-ack-timeout-ms`.
     #[arg(
         long,
         value_name = "US",
         default_value_t = REPLICA_ACK_COALESCE_US,
+        value_parser = clap::value_parser!(u64).range(0..=2000),
         requires = "cluster",
         conflicts_with = "file"
     )]

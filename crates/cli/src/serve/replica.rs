@@ -2027,7 +2027,7 @@ impl Replica {
         self.ack(&mut acker, &db);
         let mut run = Run::default();
         let mut peeked = None;
-        // At `replica_acks` 0: a run ready to apply, held for more until this instant, with
+        // A run ready to apply, held for more until this instant ([`Replica::hold_until`]), with
         // what the last message said of the owner's frontier, checked once it's applied.
         let mut held: Option<Held> = None;
         // When a read last had to wait: the queue was empty then, so a message read without
@@ -2051,7 +2051,10 @@ impl Replica {
         // opens this. `caught_up` isn't asked for: under sustained writes it can stay false,
         // which would hold a reconnected copy stale while it's milliseconds behind.
         let mut prompt = false;
-        // When the last message with events arrived (D335 C1: the arrival gap its hold reads).
+        // The stamp (`at`) of the last message with events: D335 C1's hold reads the gap from
+        // it to the next one's. A message read after a wait is stamped at that wait's end; one
+        // already queued, at the previous wait's end, so its gap reads 0, as fast as it gets:
+        // it was sent while the copy was busy, which is the sustained load the hold is for.
         let mut last_at: Option<Instant> = None;
         'follow: loop {
             let queued = peeked.take().or_else(|| ready(&mut stream));
@@ -2836,7 +2839,8 @@ struct Run {
     last_applied: usize,
 }
 
-/// A run ready to apply, held for more at `replica_acks` 0 ([`COALESCE_EVENTS`]).
+/// A run ready to apply, held for more: at `replica_acks` 0 by [`COALESCE_EVENTS`] and
+/// [`COALESCE_WAIT`], at 1 or more by [`ack_held_until`] (D335 C1).
 struct Held {
     /// When it applies if nothing more came.
     until: Instant,
