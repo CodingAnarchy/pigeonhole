@@ -249,7 +249,13 @@ impl Node {
         // position and holdings, from one snapshot of its file, so a rerun of the promote
         // counts it as the copy it was (`failover::candidates`) and computes its transfers.
         if let Some(m) = &map {
-            for lp in partitions.iter_mut().filter(|lp| lp.role == 0) {
+            // Not a file being opened (a promote's stamp among them, #2387's SHOULD 2): its
+            // read-only open would refuse the node's own (#1770). Its row's epoch, 0, falls
+            // outside P's history too, but that's not why it's skipped (cli692's item 2 on #2394).
+            for lp in partitions
+                .iter_mut()
+                .filter(|lp| lp.role == 0 && lp.state() != proto::LocalPartitionState::Opening)
+            {
                 let Some(p) = m.partitions.iter().find(|p| p.id == lp.id) else {
                     continue;
                 };
@@ -274,7 +280,11 @@ impl Node {
                     }
                     // No longer a replica: the pending promote's own stamp promoted it and
                     // stopped before its identity (#2156's window; simp724's MUST on #2387).
-                    // A primary now, so a rerun keeps that run's claim and finishes it.
+                    // A primary now, so a rerun keeps that run's claim and finishes it. Only
+                    // because this is a pending promote's target: a copy counted at M with a
+                    // position, so its file had the replica's state row. A file with the
+                    // replica table and no state row also reads None, but isn't such a target
+                    // (cli692's item 3 on #2394).
                     Ok(None) => lp.set_role(proto::PartitionRole::Owner),
                     Err(e) => {
                         lp.ok = false;

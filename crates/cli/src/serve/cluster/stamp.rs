@@ -784,6 +784,23 @@ fn write_transferred(dir: &Path, partition: &str, xids: &[&[u8]]) -> Result<(), 
         .map_err(|e| ApiError::internal(format!("write {}: {e}", path.display())))
 }
 
+/// Removes [`promote_transferred`]'s list, if any, durably: a promote that transfers nothing
+/// clears an earlier one's leftover before its own promote (#2394 item 1).
+fn clear_transferred(dir: &Path, partition: &str) -> Result<(), ApiError> {
+    let path = promote_transferred(dir, partition);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            upload::sync_dir(dir);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ApiError::internal(format!(
+            "remove {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
 /// [`promote_transferred`]'s list: empty when there's none; an error when it can't be read or
 /// a line isn't hex, which refuses the stamp (fail closed).
 fn read_transferred(dir: &Path, partition: &str) -> Result<Vec<Vec<u8>>, ApiError> {
@@ -1033,6 +1050,11 @@ fn stamp_files(
                     // Option (ii): recorded once held, before the promote, for a rerun.
                     let xids: Vec<&[u8]> = moved.iter().map(|(x, _, _)| x.as_slice()).collect();
                     write_transferred(dir, p, &xids)?;
+                } else {
+                    // None transferred: an earlier promote's record (one abandoned before its
+                    // identity, its file never moved aside) would make this one's rerun
+                    // refuse on shares it never carried (simp724's item 1 on #2394).
+                    clear_transferred(dir, p)?;
                 }
                 // D335 PR 4b: the inert prepares the promote converts, for the resolver's
                 // deferral while the old owner's tail is PENDING.
@@ -1544,6 +1566,24 @@ mod tests {
         let e = stamp_files(&d, &promote(1, 3), false).unwrap_err();
         assert!(e.message.contains("promoted without"), "{e:?}");
         assert_eq!(epoch(&d), ("c1".into(), 1));
+    }
+
+    /// #2394 item 1: a record left by an earlier promote abandoned before its identity doesn't
+    /// block a later promote that transfers nothing: its stamp clears the record before the
+    /// copy's promote, so its rerun after a stop there finishes.
+    #[test]
+    fn a_stale_transfer_record_doesnt_block_a_promote_without_transfers() {
+        let d = dir();
+        replica_copy(&d);
+        write_transferred(&d, "p1", &[b"x"]).unwrap();
+        STOP_AFTER_PROMOTE.lock().unwrap().push(d.clone());
+        stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        assert!(
+            !promote_transferred(&d, "p1").exists(),
+            "cleared before the promote"
+        );
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        assert_eq!(epoch(&d), ("c1".into(), 3));
     }
 
     /// #2387: the starter's own rerun after its stamp (a lost reply, or its map raced) finds
