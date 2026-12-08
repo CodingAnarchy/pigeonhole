@@ -22,6 +22,10 @@ pub(crate) enum Affinity {
 /// server with few hubs (the owner's call, 2026-11-16).
 const DEFAULT_HUB_COALESCE_TICKS: u32 = if cfg!(target_os = "linux") { 1 } else { 0 };
 
+/// `--cluster-replica-ack-coalesce-us`'s default (D335 C1, the owner's ruling of
+/// 2026-12-07 on cli692's c3c1 sweep): it ships on.
+pub(crate) const REPLICA_ACK_COALESCE_US: u64 = 100;
+
 /// `phdb serve`'s arguments.
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct ServeArgs {
@@ -418,14 +422,14 @@ pub(crate) struct ServeArgs {
     pub cluster_replica_ack_timeout_ms: u64,
     /// At `replica_acks` 1 or more, how long a replica copy may hold a small run for more of
     /// its owner's writes before it applies and acknowledges them, in microseconds (D335 C1).
-    /// It holds only while writes arrive faster than this and its last run was small, so a
-    /// copy at low load applies each write at once. Fewer, larger applies cost the copy's
-    /// node less CPU per write; each held write waits up to this much longer for its
-    /// acknowledgement. 0 never holds.
+    /// It holds only while writes arrive less than this apart and its last run was small, so
+    /// a copy whose writes come further apart applies each at once. Fewer, larger applies
+    /// cost the copy's node less CPU per write; each held write waits up to this much longer
+    /// for its acknowledgement. 0 never holds.
     #[arg(
         long,
         value_name = "US",
-        default_value_t = 0,
+        default_value_t = REPLICA_ACK_COALESCE_US,
         requires = "cluster",
         conflicts_with = "file"
     )]
