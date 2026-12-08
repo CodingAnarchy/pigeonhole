@@ -2083,9 +2083,31 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
             );
             // Nothing finishes it meanwhile: not the writer, which can't carry the share. (Its
             // closed copy still answers, with the position its node reads from the file.) p2's
-            // failover back on, so the writer surveys it and must block it, not skip it.
+            // failover back on, so the writer surveys it and must block it, not skip it: its
+            // status names the block (cli692's nit on #2387).
             set_p2_failover(crate::serve::proto::FailoverMode::Inherit).await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            eventually_why(
+                Duration::from_secs(30),
+                "the writer to survey p2 and block its pending promote",
+                async || {
+                    let st = client(a)
+                        .await
+                        .status(super::super::proto::StatusRequest::default())
+                        .await
+                        .map_err(|e| format!("{e:?}"))?
+                        .into_inner();
+                    match st.failover_blocked.get("p2") {
+                        Some(why)
+                            if why.contains("is pending and can't be finished from here")
+                                && why.contains("transfers 1 prepared share(s)") =>
+                        {
+                            Ok(())
+                        }
+                        other => Err(format!("{other:?}")),
+                    }
+                },
+            )
+            .await;
             let m = map().await.unwrap();
             let p2 = m.partitions.iter().find(|q| q.id == "p2").unwrap();
             assert_eq!(p2.node, "b", "the pending promote was finished: {m:?}");
