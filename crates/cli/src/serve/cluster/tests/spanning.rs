@@ -617,6 +617,7 @@ async fn line(port: u16, p: &str) -> super::super::proto::LocalPartition {
         .await
         .status(StatusRequest {
             open_only: Default::default(),
+            held_prepare_shares: false,
         })
         .await
         .unwrap()
@@ -1675,6 +1676,545 @@ fn promoted_copy_completes(raise: bool) {
                 .as_ref()
                 .is_some_and(|lp| lp.in_doubt_shares.is_empty()),
             "{owned:?}"
+        );
+    });
+}
+
+/// D335 PR 4b-2 (ICR 0149's amendment, the coordinator's k1/R2 case): p2 (b's) has replicas a
+/// and c at `replica_acks` 1, and c never gets the share's prepare (the tests' seam: as a copy
+/// the share went out to only after a later commit). a's holding it passes the vote; a later
+/// write reaches both. b dies, and `promote --old-unreachable` to c is COVERED: c never got
+/// the share, a's survey answer carries it, and c's stamp makes it durable before the promote,
+/// which makes it a share in doubt there. Decided either way, its rows follow.
+#[test]
+fn a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_commits_it() {
+    transfer_case(1, true, Stop::None);
+}
+
+/// [`a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_commits_it`], the
+/// share aborted: its home never reached its commit point, and it's decided abort there.
+#[test]
+fn a_promoted_copy_that_never_got_a_share_takes_it_from_another_copy_and_aborts_it() {
+    transfer_case(1, false, Stop::None);
+}
+
+/// The coordinator's k2/R3 case: a fourth node, d, joins; p2's replicas are a, c and d at
+/// `replica_acks` 2, and d never gets the share, which a and c hold for the vote. d is
+/// promoted with it, and it commits.
+#[test]
+fn at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_commits_it() {
+    transfer_case(2, true, Stop::None);
+}
+
+/// [`at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_commits_it`], aborted.
+#[test]
+fn at_k2_of_3_a_promoted_copy_that_never_got_a_share_takes_it_and_aborts_it() {
+    transfer_case(2, false, Stop::None);
+}
+
+/// `k` 1: replicas a and c, and c never gets the share. `k` 2: a fourth node d joins, replicas
+/// a, c and d, and d never gets it. The copy that never got it is promoted.
+/// #2387 (u2): the promote's starter stops after its first map recorded it pending with a
+/// transfer, before its stamp. The writer doesn't finish it (it can't carry the share), so
+/// p2 stays down; the operator's rerun counts c's closed copy as the replica it was, takes
+/// the share from a's answer again, and finishes it.
+#[test]
+fn a_promote_with_a_transfer_whose_starter_stopped_before_its_stamp_is_rerun() {
+    transfer_case(1, true, Stop::BeforeStamp);
+}
+
+/// #2387 (option (ii)): the starter's stamp stops between the copy's promote and its
+/// identity, the shares held and converted, so c's file is a primary at its bootstrap epoch.
+/// Its node reports it so, and the promote counts as started: the writer or the operator's
+/// rerun finishes it, the finishing stamp checking the recorded share in doubt in the file.
+/// The share is in doubt on c exactly once.
+#[test]
+fn a_promote_with_a_transfer_whose_stamp_stopped_after_the_copys_promote_is_finished() {
+    transfer_case(1, true, Stop::AfterPromote);
+}
+
+/// Where the first promote of [`transfer_case`] stops, before a run that finishes it.
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    None,
+    /// Before its stamp, after its first map recorded it pending (#2387, u2).
+    BeforeStamp,
+    /// Inside its stamp, between the copy's promote and its identity (#2387, option (ii)).
+    AfterPromote,
+}
+
+/// `stop`: where the first promote stops, if it does, before it's run again.
+fn transfer_case(k: u32, commit: bool, stop: Stop) {
+    use crate::serve::cluster::spanning::seams::Step;
+    use crate::serve::proto::{GetMapRequest, SetMapRequest};
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::serve::replica::DROP_PREPARES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|d| *d != self.0);
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // b on a runtime of its own, shut down as its process would stop.
+    let b_rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [test_dir(), test_dir(), test_dir()];
+    let limits = crate::serve::config::Limits {
+        txn_resolve_delay: Duration::from_secs(3600),
+        ..crate::serve::server_tests::limits()
+    };
+    // Every node keeps a feed, so the promoted copy's is read after the decide.
+    let feed = Some(16 << 20);
+    let (_stops, ports) =
+        super::replicas::three_leased_with([&rt, &b_rt, &rt], &dirs, limits, feed);
+    let [a, b, c] = [ports[0], ports[1], ports[2]];
+    // k = 2: a fourth node, with no map yet (the writer's push gives it its first).
+    let d_dir = test_dir();
+    let d_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let d = d_listener.local_addr().unwrap().port();
+    let _d_stop = (k == 2).then(|| {
+        data_node_feed(
+            &rt, &d_dir, "d", None, d_listener, "", limits, None, false, feed,
+        )
+        .0
+    });
+    // The copy that never gets the share, and is promoted; and those that hold it.
+    let (m_id, m_port, m_dir) = if k == 2 {
+        ("d", d, d_dir.clone())
+    } else {
+        ("c", c, dirs[2].clone())
+    };
+    let holders = if k == 2 { vec![a, c] } else { vec![a] };
+    let copies = if k == 2 { vec![a, c, d] } else { vec![a, c] };
+    let _restore = Restore(m_dir.clone());
+    let stamp_dir = m_dir.clone();
+    crate::serve::replica::DROP_PREPARES
+        .lock()
+        .unwrap()
+        .push(m_dir);
+    let set_map = async |m: ClusterMap, expected: u64| {
+        client(a)
+            .await
+            .set_map(SetMapRequest {
+                force: false,
+                expected_map_version: expected,
+                map: Some(m),
+                copies: Vec::new(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    };
+    let map = async || {
+        client(a)
+            .await
+            .get_map(GetMapRequest {})
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|e| format!("{e:?}"))
+    };
+    let set_p2_failover = async |mode: crate::serve::proto::FailoverMode| {
+        eventually_why(
+            Duration::from_secs(30),
+            "p2's failover mode set",
+            async || {
+                let mut m = map().await?;
+                let p2 = m
+                    .partitions
+                    .iter_mut()
+                    .find(|p| p.id == "p2")
+                    .ok_or("no p2")?;
+                if p2.failover() == mode {
+                    return Ok(());
+                }
+                p2.set_failover(mode);
+                let expected = m.map_version;
+                m.map_version += 1;
+                set_map(m, expected).await
+            },
+        )
+        .await;
+    };
+    let (pause, committing, id) = rt.block_on(async {
+        // Writer terms, which a promote under replica_acks needs; retried while the nodes
+        // still take their peers' maps after starting.
+        eventually_why(Duration::from_secs(30), "writer terms on", async || {
+            let mut m = map().await?;
+            let expected = m.map_version;
+            m.map_version += 1;
+            m.failover = true;
+            set_map(m, expected).await
+        })
+        .await;
+        if k == 2 {
+            eventually_why(Duration::from_secs(30), "d to join the map", async || {
+                let mut m = map().await?;
+                if m.nodes.iter().any(|n| n.id == "d") {
+                    return Ok(());
+                }
+                let expected = m.map_version;
+                m.map_version += 1;
+                m.nodes.push(MapNode {
+                    weight: Default::default(),
+                    replication_address: Default::default(),
+                    id: "d".into(),
+                    address: format!("127.0.0.1:{d}"),
+                });
+                set_map(m, expected).await
+            })
+            .await;
+            super::replicas::set_replicas(a, "p2", &["a", "c", "d"]).await;
+        } else {
+            super::replicas::set_replicas(a, "p2", &["a", "c"]).await;
+        }
+        super::replicas::set_acks(a, "p2", k).await.unwrap();
+        let following = super::super::proto::ReplicaState::Following;
+        eventually_why(
+            Duration::from_secs(30),
+            "p2's replica_acks settled, prepares adopted, every copy following",
+            async || {
+                let m = map().await?;
+                let adopted = m
+                    .adopted_features
+                    .iter()
+                    .any(|f| f == crate::serve::cluster::REPLICATED_PREPARES_FEATURE);
+                let settled = m.partitions.iter().any(|p| {
+                    // Settled through its second step too (replicas_leaving cleared), so no
+                    // map of the writer's own lands during the promote below (#2387's Windows
+                    // CI, #2399).
+                    p.id == "p2"
+                        && p.replica_acks == k
+                        && p.replica_acks_failover.is_none()
+                        && p.replicas_leaving.is_empty()
+                });
+                let mut why = Vec::new();
+                for &port in &copies {
+                    let lp = copy_of(port).await;
+                    if !lp
+                        .as_ref()
+                        .is_some_and(|lp| lp.replica_state() == following)
+                    {
+                        why.push(format!("{port}: {lp:?}"));
+                    }
+                }
+                if adopted && settled && why.is_empty() {
+                    return Ok(());
+                }
+                Err(format!(
+                    "adopted {adopted} settled {settled}; {}",
+                    why.join("; ")
+                ))
+            },
+        )
+        .await;
+        // Retried while p1's lease is still being granted after the start.
+        let mut id = String::new();
+        eventually_why(
+            Duration::from_secs(30),
+            "a spanning transaction to begin",
+            async || {
+                id = begin_spanning(a, "alice")
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(())
+            },
+        )
+        .await;
+        // Retried while p2's lease is still being granted after the start (#2387's macOS
+        // CI: "no lease on this node yet"), as the begin is for p1's.
+        eventually_why(
+            Duration::from_secs(30),
+            "the spanning write",
+            async || match txn_write(
+                a,
+                &id,
+                vec![put_row("alice", "1"), put_row("hank", "2")],
+                None,
+            )
+            .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.message().contains("no lease on this node yet") => {
+                    Err(e.message().to_owned())
+                }
+                Err(e) => panic!("the spanning write: {e:?}"),
+            },
+        )
+        .await;
+        // Committed: stopped before the decides, the home's row written. Aborted: stopped
+        // before the commit point, the home never commits.
+        let step = if commit {
+            Step::Decide
+        } else {
+            Step::CommitPoint
+        };
+        let (pause, committing) = paused_commit(a, &id, step).await;
+        for &holder in &holders {
+            assert!(
+                copy_of(holder)
+                    .await
+                    .is_some_and(|lp| lp.held_prepares.iter().any(|h| h.xid == id)),
+                "{holder} held the share for the vote"
+            );
+        }
+        // A write after the share reaches every copy, so the one that never got it is at M.
+        let w = data(b)
+            .await
+            .mutate(super::super::proto::MutateRequest {
+                writes: Some(put_row("hb", "1")),
+                durability: 0,
+                replication: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .commit
+            .unwrap();
+        eventually_why(
+            Duration::from_secs(30),
+            "every copy to apply the later write",
+            async || {
+                let mut behind = Vec::new();
+                for &port in &copies {
+                    let lp = copy_of(port).await;
+                    if lp.as_ref().map_or(0, |lp| lp.replica_applied_seqno) < w.seqno {
+                        behind.push(format!("{lp:?}"));
+                    }
+                }
+                if behind.is_empty() {
+                    return Ok(());
+                }
+                Err(behind.join(" "))
+            },
+        )
+        .await;
+        let lacking = copy_of(m_port).await.unwrap();
+        assert!(
+            lacking.held_prepares.is_empty() && lacking.resolved_prepares.is_empty(),
+            "{m_id} never got the share: {lacking:?}"
+        );
+        // A majority of the map's nodes know p2 clear of a fallback at its epoch (each
+        // records it at its first grant since k rose), so the failover can be covered.
+        for &port in &copies {
+            eventually_why(
+                Duration::from_secs(30),
+                "the copies' nodes to record p2 clear",
+                async || {
+                    let st = client(port)
+                        .await
+                        .status(super::super::proto::StatusRequest::default())
+                        .await
+                        .map_err(|e| format!("{e:?}"))?
+                        .into_inner();
+                    match st.degraded.iter().find(|r| r.partition == "p2") {
+                        Some(r)
+                            if r.state() == super::super::proto::DegradedState::Clear
+                                && r.degraded_from.is_none() =>
+                        {
+                            Ok(())
+                        }
+                        other => Err(format!("{other:?}")),
+                    }
+                },
+            )
+            .await;
+        }
+        // p2 opts out of automatic failover while b dies and the promote below takes its
+        // first step: otherwise the writer may promote p2 itself, to a copy holding the share,
+        // and the promote, finding another promote begun, stops (#2387's Windows CI, after
+        // #2400). Writer terms stay on, which a promote under replica_acks needs.
+        set_p2_failover(crate::serve::proto::FailoverMode::Off).await;
+        (pause, committing, id)
+    });
+    // b dies.
+    b_rt.shutdown_background();
+    rt.block_on(async {
+        // The promote records itself pending, stamps M, then sets the map giving P to M. The
+        // writer's duties finish a pending promote too: then the promote reports it done as
+        // the map's event says (#2390), so either way it succeeds, covered.
+        if stop == Stop::AfterPromote {
+            super::super::stamp::STOP_AFTER_PROMOTE
+                .lock()
+                .unwrap()
+                .push(stamp_dir.clone());
+            let e = super::super::promote::promote(
+                &super::replicas::args_at(a),
+                "p2",
+                m_id,
+                true,
+                false,
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .err()
+            .expect("the stamp stopped");
+            assert!(e.message().contains("between the copy's promote"), "{e:?}");
+        }
+        if stop == Stop::BeforeStamp {
+            let args = super::replicas::args_at(a);
+            super::super::promote::STOP_BEFORE_STAMP
+                .lock()
+                .unwrap()
+                .push(args.node.clone());
+            let e = super::super::promote::promote(
+                &args,
+                "p2",
+                m_id,
+                true,
+                false,
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .err()
+            .expect("the starter stopped");
+            assert!(e.message().contains("before the promote's stamp"), "{e:?}");
+            let m = map().await.unwrap();
+            let e = m
+                .failovers
+                .iter()
+                .rev()
+                .find(|e| e.partition == "p2" && e.to == m_id)
+                .expect("the pending promote");
+            assert_eq!(
+                (e.state(), e.transfers),
+                (super::super::proto::FailoverState::Pending, 1),
+                "{e:?}"
+            );
+            // Nothing finishes it meanwhile: not the writer, which can't carry the share. (Its
+            // closed copy still answers, with the position its node reads from the file.) p2's
+            // failover back on, so the writer surveys it and must block it, not skip it.
+            set_p2_failover(crate::serve::proto::FailoverMode::Inherit).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let m = map().await.unwrap();
+            let p2 = m.partitions.iter().find(|q| q.id == "p2").unwrap();
+            assert_eq!(p2.node, "b", "the pending promote was finished: {m:?}");
+            assert!(
+                m.failovers.iter().any(|e| e.partition == "p2"
+                    && e.to == m_id
+                    && e.state() == super::super::proto::FailoverState::Pending),
+                "{:?}",
+                m.failovers
+            );
+        }
+        let promoted = super::super::promote::promote(
+            &super::replicas::args_at(a),
+            "p2",
+            m_id,
+            true,
+            false,
+            Some(Duration::from_secs(30)),
+        )
+        .await;
+        let r = promoted.unwrap_or_else(|e| panic!("the promote: {e:?}"));
+        // A run after a stopped one keeps the first run's claim, or finds the map already
+        // giving P to M (reported done, with no coverage): the map's event is checked below.
+        if stop == Stop::None {
+            assert!(
+                r.document
+                    .get("coverage")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with("covered")),
+                "{:?}",
+                r.document
+            );
+        }
+        eventually_why(
+            Duration::from_secs(30),
+            "the map to record the promote done, covered, to M",
+            async || {
+                let m = map().await?;
+                let owner = m.partitions.iter().find(|q| q.id == "p2").map(|q| &q.node);
+                let event = m
+                    .failovers
+                    .iter()
+                    .rev()
+                    .find(|e| e.partition == "p2" && e.to == m_id);
+                match (owner, event) {
+                    (Some(o), Some(e))
+                        if o == m_id
+                            && e.state() == super::super::proto::FailoverState::Done
+                            && e.coverage() == super::super::proto::FailoverCoverage::Covered =>
+                    {
+                        Ok(())
+                    }
+                    other => Err(format!("{other:?}")),
+                }
+            },
+        )
+        .await;
+        // The promoted copy holds the transferred share in doubt.
+        eventually_why(
+            Duration::from_secs(30),
+            "the share in doubt on M",
+            async || {
+                let lp = owned_p2(m_port).await;
+                if lp
+                    .as_ref()
+                    .is_some_and(|lp| lp.in_doubt_shares.iter().any(|s| s.xid == id))
+                {
+                    return Ok(());
+                }
+                Err(format!("{lp:?}"))
+            },
+        )
+        .await;
+        // Exactly once: never held twice, whichever run finished it.
+        let lp = owned_p2(m_port).await.expect("M's copy");
+        assert_eq!(
+            lp.in_doubt_shares.iter().filter(|s| s.xid == id).count(),
+            1,
+            "{lp:?}"
+        );
+        // The users table's feed from here, through the promoted copy's node: the share's
+        // decided commit is delivered once, with its xid, and an abort delivers nothing.
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{m_port}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut sub = crate::serve::proto::feed_client::FeedClient::new(channel)
+            .subscribe(crate::serve::proto::SubscribeRequest {
+                tables: vec!["users".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        if commit {
+            // The home's decides go on, p2's now to the promoted copy.
+            pause.go.send(false).unwrap();
+            let _ = committing.await.unwrap();
+            eventually_within(
+                Duration::from_secs(30),
+                "the share committed on the promoted copy",
+                async || get_row(a, "hank").await.ok().flatten() == Some(b"2".to_vec()),
+            )
+            .await;
+            assert_eq!(get_row(a, "alice").await.unwrap(), Some(b"1".to_vec()));
+        } else {
+            // The home never commits: the share is decided abort there.
+            pause.go.send(true).unwrap();
+            let _ = committing.await.unwrap();
+            decide(m_port, "p2", &id, false, true).await.unwrap();
+            assert_eq!(get_row(a, "hank").await.unwrap(), None);
+        }
+        // The later write, applied before the share, is there either way.
+        assert_eq!(get_row(a, "hb").await.unwrap(), Some(b"1".to_vec()));
+        let mut mine = 0;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), sub.message())
+            .await
+            .map(Result::unwrap)
+        {
+            if ev.xid == id.as_bytes() {
+                mine += 1;
+            }
+        }
+        assert_eq!(mine, usize::from(commit), "the share's events in the feed");
+        let lp = owned_p2(m_port).await;
+        assert!(
+            lp.as_ref().is_some_and(|lp| lp.in_doubt_shares.is_empty()),
+            "{lp:?}"
         );
     });
 }

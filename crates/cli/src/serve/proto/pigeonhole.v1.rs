@@ -7335,7 +7335,7 @@ pub struct PartitionRequest {
     pub force: bool,
 }
 /// `Cluster.Stamp` (D317 ticket 6).
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StampRequest {
     /// This cluster's id, which the file must record (or, with `restore_from_cluster_id`, which
     /// it's rewritten to).
@@ -7381,6 +7381,14 @@ pub struct StampRequest {
     /// doesn't place the partition. A rerun of the create refreshes the mark.
     #[prost(uint64, tag = "11")]
     pub create_version: u64,
+    /// D335 PR 4b-2 (ICR 0149's amendment), with `promote`: prepared shares the copy never got
+    /// that another counted copy holds, from the covered failover's survey answers. The node
+    /// checks each one's xid and checksum, writes them durably as inert prepares, and only then
+    /// promotes the copy, which makes them shares in doubt with their locks held before any
+    /// write. One that fails a check refuses the stamp. An older node ignores the field; a
+    /// failover sends it only once the cluster adopted `replicated_prepares`.
+    #[prost(message, repeated, tag = "12")]
+    pub transfer_prepares: ::prost::alloc::vec::Vec<HeldPrepare>,
 }
 /// The partition map (D317 §1): one versioned document, the same in gRPC, HTTP/JSON and the
 /// map file (`<cluster dir>/cluster-map.json`, canonical proto3 JSON).
@@ -7751,6 +7759,12 @@ pub struct FailoverEvent {
     /// fallback, or just past what the copy applied), when known.
     #[prost(message, optional, tag = "21")]
     pub lost_from: ::core::option::Option<Position>,
+    /// D335 PR 4b-2 (#2387): the prepared shares this promote's stamp transfers to `to`, by
+    /// count, recorded while PENDING. A resumer finishes a PENDING promote with transfers only
+    /// once its copy is stamped: it can't carry the shares to an unstamped copy, and promoting
+    /// that copy without them would drop them.
+    #[prost(uint32, tag = "22")]
+    pub transfers: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Node {
@@ -8000,6 +8014,13 @@ pub struct StatusRequest {
     /// it and answer in full.
     #[prost(bool, tag = "1")]
     pub open_only: bool,
+    /// D335 PR 4b-2 (ICR 0149's amendment): set only by a covered failover's survey (the
+    /// writer's, or `promote --old-unreachable`'s). Each counted replica copy then answers its
+    /// held prepares' shares too (`LocalPartition.held_prepare_shares`), from the same snapshot
+    /// as its position, so a copy at M that never got one can take it from this answer. Older
+    /// nodes ignore it and answer none.
+    #[prost(bool, tag = "2")]
+    pub held_prepare_shares: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct NodeStatus {
@@ -8083,6 +8104,12 @@ pub struct NodeStatus {
     /// none (no flag, or an older node). A map sets a node's `replication_address` only to this.
     #[prost(string, tag = "20")]
     pub replication_listen: ::prost::alloc::string::String,
+    /// This node's `--max-request-bytes` (D335 PR 4b-2, #2387): a covered failover transfers
+    /// prepared shares to its target in the target's `Cluster.Stamp` request, which the target
+    /// decodes up to this plus a forward's envelope, so the promoter bounds the transfer by it.
+    /// 0 (a node before 1.4.0) is unknown, and a transfer to it is blocked.
+    #[prost(uint64, tag = "21")]
+    pub max_request_bytes: u64,
 }
 /// D335 PR 2b: a grantor's durable record of a partition's fallback at an epoch.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -8297,6 +8324,32 @@ pub struct LocalPartition {
     /// covered failover blocks naming it.
     #[prost(uint64, tag = "48")]
     pub resolved_complete_above: u64,
+    /// D335 PR 4b-2, on a replica copy, only when `StatusRequest.held_prepare_shares` asked: each
+    /// held prepare's shares, as the owner's feed delivered them, for a failover's transfer to a
+    /// copy at M that never got it. None when their bytes pass the node's
+    /// `--txn-max-in-doubt-wal-bytes`: the failover then blocks, naming the xids.
+    #[prost(message, repeated, tag = "46")]
+    pub held_prepare_shares: ::prost::alloc::vec::Vec<HeldPrepare>,
+}
+/// D335 PR 4b-2 (ICR 0149's amendment): a replica copy's held prepare, as a covered failover's
+/// survey reads it. The promoted copy checks `xid`, the answering copy's history and epoch
+/// from the same answer, and `checksum` before it makes the share durable and holds its
+/// locks.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HeldPrepare {
+    /// As `InDoubtShare.xid`.
+    #[prost(string, tag = "1")]
+    pub xid: ::prost::alloc::string::String,
+    /// Each participant's `ExternalShare` body, as the owner logged it (ICR 0149).
+    #[prost(bytes = "bytes", repeated, tag = "2")]
+    pub shares: ::prost::alloc::vec::Vec<::prost::bytes::Bytes>,
+    /// xxh3-64 over `xid`'s length (u32, little-endian) and bytes, `seqno` (u64, little-endian),
+    /// then each share's length (u32, little-endian) and bytes.
+    #[prost(fixed64, tag = "3")]
+    pub checksum: u64,
+    /// The commit seqno the share's prepare reserved (s_X), as its inert row holds it.
+    #[prost(uint64, tag = "4")]
+    pub seqno: u64,
 }
 /// D335 PR 4b (#2375): an external share named with one seqno: its reserved commit seqno in
 /// `held_prepares`, the copy's applied position at its resolution in `resolved_prepares`.

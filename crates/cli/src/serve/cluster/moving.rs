@@ -143,6 +143,7 @@ impl At {
                 create: true,
                 create_move: move_id.to_owned(),
                 create_version: version,
+                transfer_prepares: Vec::new(),
             },
             self.token.as_deref(),
         )?)
@@ -1295,6 +1296,7 @@ async fn stamp(
             create: false,
             create_move: String::new(),
             create_version: 0,
+            transfer_prepares: Vec::new(),
         },
         new.token.as_deref(),
     )?)

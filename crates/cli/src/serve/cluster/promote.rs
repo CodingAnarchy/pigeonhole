@@ -31,6 +31,13 @@ use crate::serve::proto::{self, GetMapRequest, StatusRequest};
 pub(crate) static STOP_AFTER_STAMP: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
+/// A test's fault seam (#2387): the next promote through each of these `--node` URLs stops
+/// before its stamp, after its first map recorded it pending, as a crash there would leave
+/// it. Keyed by the URL, as [`STOP_AFTER_STAMP`].
+#[cfg(test)]
+pub(crate) static STOP_BEFORE_STAMP: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// How long the CLI's survey of a node's `Status` waits (#2152).
 const SURVEY_WAIT: Duration = Duration::from_secs(3);
 
@@ -438,6 +445,7 @@ async fn promote_pass(
         coverage,
         in_doubt_xids: checked.in_doubt_xids,
         in_doubt_count: checked.in_doubt_count,
+        transfers: checked.transfers,
     };
     let done = run(&ops, &m, partition, to, &how).await?;
     for w in &done.warnings {
@@ -573,7 +581,13 @@ async fn covered(
     // A copy that isn't a following replica, closed or stamped by an earlier run of this
     // promote, was checked then, and that run's pending event keeps what it claimed. Without
     // one, it's checked as any copy (feed1248's S2 on #2305): the rule below finds it isn't a
-    // replica at M.
+    // replica at M. One whose event transfers shares and whose copy is still a replica is
+    // checked again (#2387, u2): this run's stamp must carry them, so the candidate rule
+    // counts the closed copy as the replica it was and finds them again. Once its file is a
+    // primary (its node reports it so: stamped, or promoted by a stamp that stopped before
+    // its identity), the earlier run's stamp carried them: only that run's stamp promotes a
+    // copy with shares to transfer, since a resumer leaves such a promote pending, and it
+    // holds them durably before it promotes (simp724's MUST on #2387).
     if !copy
         .as_ref()
         .is_some_and(|lp| lp.role() == proto::PartitionRole::Replica)
@@ -582,6 +596,10 @@ async fn covered(
                 && e.partition == p.id
                 && e.state() == proto::FailoverState::Pending
                 && e.to == to
+                && (e.transfers == 0
+                    || copy.as_ref().is_some_and(|lp| {
+                        lp.epoch == e.to_epoch || lp.role() == proto::PartitionRole::Owner
+                    }))
         })
     {
         return ok(Coverage::Unspecified);
@@ -696,7 +714,10 @@ async fn covered(
         .map(|at| failover::past(Pos::from(at)));
     match failover::coverage(m, p, &statuses) {
         Coverage::Covered => match failover::candidates(m, p, &statuses) {
-            Ok(at) if at.eligible.iter().any(|r| r == to) => ok(Coverage::Covered),
+            Ok(at) if at.eligible.iter().any(|r| r == to) => Ok(Checked {
+                transfers: at.transfers_to(to),
+                ..Checked::of(Coverage::Covered)
+            }),
             Ok(at) if at.eligible.is_empty() => refuse(at.why, None),
             Ok(at) => refuse(
                 format!(
@@ -739,11 +760,13 @@ async fn covered(
 }
 
 /// What [`covered`] found: the coverage, and, forced over in-doubt shares, those shares.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Checked {
     coverage: Coverage,
     in_doubt_xids: Vec<String>,
     in_doubt_count: u64,
+    /// D335 PR 4b-2: the shares the target never got, to transfer at its stamp.
+    transfers: Vec<proto::HeldPrepare>,
 }
 
 impl Checked {
@@ -752,6 +775,7 @@ impl Checked {
             coverage,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
+            transfers: Vec::new(),
         }
     }
 }
@@ -773,6 +797,8 @@ pub(crate) enum How {
         /// (feed1248's N2 on #2305). Empty otherwise.
         in_doubt_xids: Vec<String>,
         in_doubt_count: u64,
+        /// D335 PR 4b-2: the shares the target never got, from the survey, for its stamp.
+        transfers: Vec<proto::HeldPrepare>,
     },
     /// The map's writer failing a down partition over (D330 PR 2): the in-doubt shares the
     /// old owner last reported, for the event, and the partition's failover count rises.
@@ -781,6 +807,8 @@ pub(crate) enum How {
         in_doubt_count: u64,
         /// What the failover claims about acknowledged writes (D335 PR 3a), for the event.
         coverage: Coverage,
+        /// D335 PR 4b-2: the shares the target never got, from the survey, for its stamp.
+        transfers: Vec<proto::HeldPrepare>,
     },
 }
 
@@ -789,6 +817,13 @@ impl How {
     pub(crate) fn coverage(&self) -> Coverage {
         match self {
             Self::Manual { coverage, .. } | Self::Failover { coverage, .. } => *coverage,
+        }
+    }
+
+    /// D335 PR 4b-2: the prepared shares the stamp transfers to the target.
+    pub(crate) fn transfers(&self) -> &[proto::HeldPrepare] {
+        match self {
+            Self::Manual { transfers, .. } | Self::Failover { transfers, .. } => transfers,
         }
     }
 }
@@ -1365,6 +1400,8 @@ pub(crate) async fn run(
                 to_epoch: target,
                 replica_acks: super::map::failover_acks(&p),
                 lost_from: how.coverage().lost_from().map(Into::into),
+                // #2387: a resumer finishes it only once stamped (option (b)).
+                transfers: u32::try_from(how.transfers().len()).unwrap_or(u32::MAX),
                 ..proto::FailoverEvent::default()
             };
             e.set_kind(K::Partition);
@@ -1463,6 +1500,7 @@ pub(crate) async fn run(
                 create: false,
                 create_move: String::new(),
                 create_version: 0,
+                transfer_prepares: how.transfers().to_vec(),
             },
         )
         .await?
@@ -1782,8 +1820,18 @@ impl Promoter for CliOps<'_> {
             let url = url_of(self.args, &n.address);
             asks.spawn(async move {
                 let st = tokio::time::timeout(wait, async {
-                    let (mut c, token) = connect(&args, &url).await.ok()?;
-                    c.status(request(StatusRequest::default(), token.as_deref()).ok()?)
+                    let (c, token) = connect(&args, &url).await.ok()?;
+                    // D335 PR 4b-2: with the replica copies' held prepares' shares, which
+                    // a covered promote may transfer to its target. A copy answers up to
+                    // `--txn-max-in-doubt-wal-bytes` (16 MiB by default) of them, past
+                    // tonic's 4 MiB default, which would read as no answer (cli692's
+                    // SHOULD 2 on #2387); the writer's own survey decodes unbounded too.
+                    let mut c = c.max_decoding_message_size(usize::MAX);
+                    let req = StatusRequest {
+                        held_prepare_shares: true,
+                        ..Default::default()
+                    };
+                    c.status(request(req, token.as_deref()).ok()?)
                         .await
                         .ok()
                         .map(tonic::Response::into_inner)
@@ -1798,6 +1846,18 @@ impl Promoter for CliOps<'_> {
     }
 
     async fn stamp(&self, id: &str, req: proto::StampRequest) -> Result<Vec<u8>, Failure> {
+        #[cfg(test)]
+        {
+            let mut armed = STOP_BEFORE_STAMP
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(i) = armed.iter().position(|n| *n == self.args.node) {
+                armed.swap_remove(i);
+                return Err(Failure::usage(
+                    "the test's fault before the promote's stamp",
+                ));
+            }
+        }
         let url = url_of(self.args, &self.address(id)?);
         let (mut c, token) = connect(self.args, &url).await?;
         let lp = c
@@ -2271,6 +2331,7 @@ mod tests {
             coverage: Coverage::Covered,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
+            transfers: Vec::new(),
         };
         let f = fake(
             vec![quiet(10_000), quiet(10_000)],
@@ -2355,6 +2416,7 @@ mod tests {
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
             coverage: Coverage::Unspecified,
+            transfers: Vec::new(),
         }
     }
 
@@ -2472,6 +2534,7 @@ mod tests {
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
+            transfers: Vec::new(),
         };
         let f = fake(
             vec![granted(4_000), quiet(10_000), quiet(10_000)],
@@ -2516,6 +2579,7 @@ mod tests {
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
+            transfers: Vec::new(),
         };
         block_on(run(&f, &three(), "p3", "b", &how)).unwrap();
         assert!(f.stamped.get());
@@ -2569,6 +2633,7 @@ mod tests {
                     Vec::new()
                 },
                 in_doubt_count: u64::from(forced),
+                transfers: Vec::new(),
             };
             block_on(run(&f, &m, "p3", "b", &how)).unwrap();
             let map = f.map.borrow();
@@ -2868,6 +2933,7 @@ mod tail_tests {
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
             coverage: Coverage::Unspecified,
+            transfers: Vec::new(),
         };
         let unreachable = How::Manual {
             old_unreachable: true,
@@ -2875,6 +2941,7 @@ mod tail_tests {
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
+            transfers: Vec::new(),
         };
         let reachable = How::Manual {
             old_unreachable: false,
@@ -2882,6 +2949,7 @@ mod tail_tests {
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
+            transfers: Vec::new(),
         };
         let exact = How::Manual {
             old_unreachable: false,
@@ -2889,6 +2957,7 @@ mod tail_tests {
             coverage: Coverage::Unspecified,
             in_doubt_xids: Vec::new(),
             in_doubt_count: 0,
+            transfers: Vec::new(),
         };
         assert_eq!(tail_state(&failover, &e), proto::TailState::Pending);
         assert_eq!(tail_state(&unreachable, &e), proto::TailState::Pending);

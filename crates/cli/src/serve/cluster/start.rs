@@ -356,6 +356,7 @@ pub(crate) fn run(
             change_feed: args.change_feed,
             reserved: reserved.clone(),
             replica_run: args.replica_run.max(1),
+            in_doubt_wal_bytes: args.txn_max_in_doubt_wal_bytes,
             ack_coalesce: Duration::from_micros(args.cluster_replica_ack_coalesce_us),
         },
     );

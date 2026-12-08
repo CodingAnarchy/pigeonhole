@@ -990,6 +990,13 @@ pub(crate) static FAIL_PROMOTE: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The tests' fault seam (D335 PR 4b-2): a replica copy over one of these directories drops
+/// every replicated prepare it's sent, as a copy that the share went out to only after a
+/// later commit, and whose owner died first, never got it. Its other events apply as ever (a
+/// prepare's position is the one before it, so the run still chains).
+#[cfg(test)]
+pub(crate) static DROP_PREPARES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// The tests' hold seam (#2281): a replica copy whose database is under one of these
 /// directories takes this much longer over each apply, its thread blocked as a slow inline
 /// apply blocks it: a copy that applies more slowly than its owner's messages arrive.
@@ -2159,6 +2166,16 @@ impl Replica {
                     Ok(e) => e,
                     Err(e) => return Halt::Failed(format!("a replicated event: {e}")),
                 };
+                #[cfg(test)]
+                if event.prepared().is_some()
+                    && DROP_PREPARES
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter()
+                        .any(|d| db.path().starts_with(d))
+                {
+                    continue;
+                }
                 if event.is_catalog() {
                     // D315: a catalog change applies on its own, between runs.
                     if let Err(halt) = self.apply_run(&db, &mut run).await {

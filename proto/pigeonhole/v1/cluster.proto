@@ -248,6 +248,13 @@ message StampRequest {
   // empty, marked, unmapped file aside only once it holds a map past this version that
   // doesn't place the partition. A rerun of the create refreshes the mark.
   uint64 create_version = 11;
+  // D335 PR 4b-2 (ICR 0149's amendment), with `promote`: prepared shares the copy never got
+  // that another counted copy holds, from the covered failover's survey answers. The node
+  // checks each one's xid and checksum, writes them durably as inert prepares, and only then
+  // promotes the copy, which makes them shares in doubt with their locks held before any
+  // write. One that fails a check refuses the stamp. An older node ignores the field; a
+  // failover sends it only once the cluster adopted `replicated_prepares`.
+  repeated HeldPrepare transfer_prepares = 12;
 }
 
 // A partition's state on its node (D317 ticket 6).
@@ -631,6 +638,11 @@ message FailoverEvent {
   // acknowledged writes the copy may not hold (the owner's `degraded_from` in an ASYNC
   // fallback, or just past what the copy applied), when known.
   Position lost_from = 21;
+  // D335 PR 4b-2 (#2387): the prepared shares this promote's stamp transfers to `to`, by
+  // count, recorded while PENDING. A resumer finishes a PENDING promote with transfers only
+  // once its copy is stamped: it can't carry the shares to an unstamped copy, and promoting
+  // that copy without them would drop them.
+  uint32 transfers = 22;
 }
 
 // D336 (#2148): what became of a failed-over partition's old owner's tail.
@@ -891,6 +903,12 @@ message StatusRequest {
   // balancer's survey, which skips reading every closed file's identity. Older nodes ignore
   // it and answer in full.
   bool open_only = 1;
+  // D335 PR 4b-2 (ICR 0149's amendment): set only by a covered failover's survey (the
+  // writer's, or `promote --old-unreachable`'s). Each counted replica copy then answers its
+  // held prepares' shares too (`LocalPartition.held_prepare_shares`), from the same snapshot
+  // as its position, so a copy at M that never got one can take it from this answer. Older
+  // nodes ignore it and answer none.
+  bool held_prepare_shares = 2;
 }
 
 message NodeStatus {
@@ -951,6 +969,11 @@ message NodeStatus {
   // `--cluster-replication-address` (or `--cluster-replication-listen`) gives it. Empty:
   // none (no flag, or an older node). A map sets a node's `replication_address` only to this.
   string replication_listen = 20;
+  // This node's `--max-request-bytes` (D335 PR 4b-2, #2387): a covered failover transfers
+  // prepared shares to its target in the target's `Cluster.Stamp` request, which the target
+  // decodes up to this plus a forward's envelope, so the promoter bounds the transfer by it.
+  // 0 (a node before 1.4.0) is unknown, and a transfer to it is blocked.
+  uint64 max_request_bytes = 21;
 }
 
 // D335 PR 2b: a grantor's durable record of a partition's fallback at an epoch.
@@ -1128,6 +1151,27 @@ message LocalPartition {
   // the copy neither holds nor lists, never reached it; one below it is unknown, and a
   // covered failover blocks naming it.
   uint64 resolved_complete_above = 48;
+  // D335 PR 4b-2, on a replica copy, only when `StatusRequest.held_prepare_shares` asked: each
+  // held prepare's shares, as the owner's feed delivered them, for a failover's transfer to a
+  // copy at M that never got it. None when their bytes pass the node's
+  // `--txn-max-in-doubt-wal-bytes`: the failover then blocks, naming the xids.
+  repeated HeldPrepare held_prepare_shares = 46;
+}
+
+// D335 PR 4b-2 (ICR 0149's amendment): a replica copy's held prepare, as a covered failover's
+// survey reads it. The promoted copy checks `xid`, the answering copy's history and epoch
+// from the same answer, and `checksum` before it makes the share durable and holds its
+// locks.
+message HeldPrepare {
+  // As `InDoubtShare.xid`.
+  string xid = 1;
+  // Each participant's `ExternalShare` body, as the owner logged it (ICR 0149).
+  repeated bytes shares = 2;
+  // xxh3-64 over `xid`'s length (u32, little-endian) and bytes, `seqno` (u64, little-endian),
+  // then each share's length (u32, little-endian) and bytes.
+  fixed64 checksum = 3;
+  // The commit seqno the share's prepare reserved (s_X), as its inert row holds it.
+  uint64 seqno = 4;
 }
 
 // D335 PR 4b (#2375): an external share named with one seqno: its reserved commit seqno in

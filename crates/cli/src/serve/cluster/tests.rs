@@ -1914,6 +1914,7 @@ fn data_node_served(
                 .iter()
                 .find(|(d, _)| d == dir)
                 .map_or(256, |(_, n)| *n),
+            in_doubt_wal_bytes: 16 << 20,
             // As `run` has it by default: the tests' copies hold as shipped (D335 C1).
             ack_coalesce: Duration::from_micros(crate::serve::config::REPLICA_ACK_COALESCE_US),
         },

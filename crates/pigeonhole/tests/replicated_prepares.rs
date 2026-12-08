@@ -284,6 +284,133 @@ fn a_bootstrapped_copys_resolved_list_is_complete_only_above_its_snapshot() {
     );
 }
 
+/// D335 PR 4b-2 (ICR 0149's amendment): a replica that never got a share takes it from another
+/// replica's holdings, durably, and its promote makes it a share in doubt like its own: the
+/// decide commits its writes there. A share whose bodies name another xid is refused, and
+/// nothing is written.
+#[test]
+fn a_transferred_prepare_is_in_doubt_once_promoted_and_decides() {
+    // A primary with two replicas: `a` (the pair's) gets every event; `b` everything but the
+    // share's prepare. Both feeds start before the table is made, so both get its schema.
+    let (pv, av, bv) = (SimVfs::new(71), SimVfs::new(72), SimVfs::new(73));
+    let primary = Pigeonhole::open("/p/data.phdb", options(&pv)).unwrap();
+    let mut feed_a = primary.feed().open().unwrap();
+    feed_a.include_prepares().unwrap();
+    let mut feed = primary.feed().open().unwrap();
+    feed.include_prepares().unwrap();
+    primary
+        .table("t")
+        .unwrap()
+        .family("f", Family::default())
+        .create()
+        .unwrap();
+    let mut p = Pair {
+        primary,
+        replica: Pigeonhole::open("/r/data.phdb", options(&av)).unwrap(),
+        feed: feed_a,
+    };
+    let b = Pigeonhole::open("/b/data.phdb", options(&bv)).unwrap();
+    p.prepare(b"xt");
+    p.put(b"after");
+    p.sync();
+    let mut events = Vec::new();
+    while feed
+        .next_event(Duration::from_millis(200))
+        .unwrap()
+        .is_some()
+    {
+        let e = feed.replicated().unwrap();
+        if e.prepared().is_none() {
+            events.push(e);
+        }
+    }
+    apply(&b, &events);
+    assert!(holdings(&b).held.is_empty());
+    let a = holdings(&p.replica);
+    assert_eq!(a.held.len(), 1);
+    let (xid, seqno) = a.held[0].clone();
+    let shares = a.held_shares[0].clone();
+    // Another xid's bodies under this one's name: refused, nothing written.
+    assert!(
+        b.hold_transferred_prepares(&[(b"other".to_vec(), seqno, shares.clone())])
+            .is_err()
+    );
+    assert!(holdings(&b).held.is_empty());
+    // The same xid twice in one call: refused, nothing written (cli692's nit on #2387).
+    let twice = (xid.clone(), seqno, shares.clone());
+    assert!(
+        b.hold_transferred_prepares(&[twice.clone(), twice])
+            .is_err()
+    );
+    assert!(holdings(&b).held.is_empty());
+    b.hold_transferred_prepares(&[(xid.clone(), seqno, shares)])
+        .unwrap();
+    assert_eq!(holdings(&b).held, [(xid.clone(), seqno)]);
+    // Held twice is refused.
+    let again = holdings(&b).held_shares[0].clone();
+    assert!(
+        b.hold_transferred_prepares(&[(xid.clone(), seqno, again)])
+            .is_err()
+    );
+    b.promote().unwrap();
+    assert_eq!(in_doubt(&b), std::slice::from_ref(&xid));
+    assert_eq!(get(&b, b"a"), None, "in doubt: not visible");
+    assert!(b.decide(&xid, true).unwrap().is_some());
+    assert_eq!(get(&b, b"a").as_deref(), Some(&b"xt"[..]));
+    assert_eq!(get(&b, b"after").as_deref(), Some(&b"v"[..]));
+}
+
+/// simp724's blocker on #2387: the promoter's survey saw a copy hold X, and before the stamp
+/// the promoted copy applied X's decided commit from what it had buffered. Its inert row is
+/// gone and its resolved row is there, so holding X again would have the promote convert it
+/// and the coordinator commit it twice. The hold rechecks I3 on one snapshot and refuses
+/// the whole call. Once that resolved row is swept, X is below the copy's floor, where it
+/// can't tell whether it applied X: refused as well.
+#[test]
+fn a_transfer_of_a_share_whose_outcome_the_copy_applied_since_is_refused() {
+    let (mut p, _rv) = pair(97);
+    // Room for one resolved row of a 2-byte xid (50 bytes).
+    p.replica
+        .keep_resolved_prepares(Duration::from_secs(3600), 50);
+    p.prepare(b"xr");
+    p.sync();
+    // The survey's answer: held, with its shares.
+    let survey = holdings(&p.replica);
+    let (xid, seqno) = survey.held[0].clone();
+    let shares = survey.held_shares[0].clone();
+    // The decided commit reaches the copy after the survey.
+    p.primary.decide(&xid, true).unwrap().unwrap();
+    p.sync();
+    let now = holdings(&p.replica);
+    assert!(now.held.is_empty());
+    assert!(now.resolved.iter().any(|(x, _)| *x == xid), "{now:?}");
+    let e = p
+        .replica
+        .hold_transferred_prepares(&[(xid.clone(), seqno, shares.clone())])
+        .unwrap_err();
+    assert!(e.to_string().contains("already applied"), "{e}");
+    // Two more outcomes sweep X's row: X is now below the floor.
+    for other in [&b"y1"[..], b"y2"] {
+        p.prepare(other);
+        p.sync();
+        p.primary.decide(other, true).unwrap().unwrap();
+        p.sync();
+    }
+    let now = holdings(&p.replica);
+    assert!(!now.resolved.iter().any(|(x, _)| *x == xid), "{now:?}");
+    assert!(seqno < now.complete_above, "{seqno} {now:?}");
+    let e = p
+        .replica
+        .hold_transferred_prepares(&[(xid.clone(), seqno, shares)])
+        .unwrap_err();
+    assert!(e.to_string().contains("below"), "{e}");
+    // Nothing was written: the promote converts nothing, so X can't commit again over the
+    // later writes to its rows (y2's is the last).
+    p.replica.promote().unwrap();
+    assert!(in_doubt(&p.replica).is_empty());
+    assert_eq!(get(&p.replica, b"a").as_deref(), Some(&b"y2"[..]));
+}
+
 /// A share decided on the primary: its commit deletes the inert row in the same commit, so
 /// a promote finds nothing to convert and the writes are there once.
 #[test]

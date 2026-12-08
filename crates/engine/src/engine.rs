@@ -2621,6 +2621,106 @@ impl Engine {
         push_prepared_row(batch, xid, shares)
     }
 
+    /// Writes prepared shares a replica never got as its own inert prepares, durably, in one
+    /// commit (D335 PR 4b-2, ICR 0149's amendment): a covered failover's transfer from another
+    /// replica's answer, before this replica's promote converts every inert prepare into a
+    /// share in doubt, its locks held before any write. Each entry is an xid, the commit seqno
+    /// its prepare reserved, and each participant's share body, every one an `ExternalShare`
+    /// of that xid (`Corruption` otherwise; nothing is written). Refused unless this is a
+    /// replica and once a promote has begun converting. ICR 0149's I3 rule is rechecked on one
+    /// snapshot, with every apply held off from the check through the commit: the whole call
+    /// is refused for an xid this replica holds, one whose outcome it applied (its resolved
+    /// row), or one reserved below its record's floor (`resolved_complete_above`), since it
+    /// may have applied that one. A transfer the survey chose before such an apply then never
+    /// commits a share twice. Not part of the stable API.
+    #[doc(hidden)]
+    pub fn hold_transferred_prepares(&self, prepares: &[TransferredPrepare]) -> Result<()> {
+        if prepares.is_empty() {
+            return Ok(());
+        }
+        if self
+            .inner
+            .catalog()
+            .table(pigeonhole_format::manifest::REPLICA_TABLE)
+            .is_none()
+        {
+            return Err(Error::InvalidArgument(
+                "a transferred prepare needs a replica".to_owned(),
+            ));
+        }
+        let mut batch = WriteBatch::new();
+        for (i, (xid, id, shares)) in prepares.iter().enumerate() {
+            if prepares[..i].iter().any(|(x, _, _)| x == xid) {
+                return Err(Error::InvalidArgument(format!(
+                    "{} is transferred twice",
+                    String::from_utf8_lossy(xid)
+                )));
+            }
+            if shares.is_empty() {
+                return Err(Error::Corruption(format!(
+                    "a transferred prepare of {} has no share",
+                    String::from_utf8_lossy(xid)
+                )));
+            }
+            for body in shares {
+                let share = pigeonhole_format::wal::ExternalShare::decode(body, true)
+                    .map_err(|e| Error::Corruption(format!("a transferred prepared share: {e}")))?;
+                if share.xid() != &xid[..] {
+                    return Err(Error::Corruption(
+                        "a transferred prepared share of another xid".to_owned(),
+                    ));
+                }
+            }
+            push_prepared_row(&mut batch, xid, Some(&encode_prepared_row(*id, shares)))?;
+        }
+        self.inner
+            .shared
+            .refuse_blocking_on_driver("hold_transferred_prepares")?;
+        // The gate exclusively, from the check through the commit: no apply commits in
+        // between (each holds it shared from its own check through its commit), so the check
+        // reads what the commit lands on. An apply between the promoter's survey and here,
+        // of a share's decided commit or abort, deleted its inert row and wrote its resolved
+        // row: holding it again would let the promote convert it and commit it twice
+        // (simp724's blocker on #2387).
+        let _gate = self
+            .inner
+            .promote_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.inner.refuse_promoted()?;
+        self.inner.refuse_promoting_apply()?;
+        let Some(here) = self.replica_holdings()? else {
+            return Err(Error::InvalidArgument(
+                "a transferred prepare needs a replica".to_owned(),
+            ));
+        };
+        // ICR 0149's I3, again, on this one snapshot: only a share this replica provably
+        // never got (not held, not resolved, reserved at or above its record's floor).
+        for (xid, id, _) in prepares {
+            let name = String::from_utf8_lossy(xid);
+            if here.held.iter().any(|h| h.xid == *xid) {
+                return Err(Error::InvalidArgument(format!(
+                    "{name} is already held here"
+                )));
+            }
+            if here.resolved.iter().any(|r| r.xid == *xid) {
+                return Err(Error::InvalidArgument(format!(
+                    "{name}'s outcome is already applied here"
+                )));
+            }
+            if *id < here.complete_above {
+                return Err(Error::InvalidArgument(format!(
+                    "{name} is reserved at {id}, below {}, where this replica's record of \
+                     applied outcomes begins: it may have applied it",
+                    here.complete_above
+                )));
+            }
+        }
+        self.inner
+            .commit_blocking_with(batch, Some(Durability::GroupSync), None)?;
+        Ok(())
+    }
+
     /// Appends to a replicated run's `batch` the record that the replica applied `xid`'s
     /// decided commit or abort, at applied position `applied_at`, `micros` since the epoch
     /// (D335 PR 4b, #2375), or with `micros` `None` its sweep. It rides the part that deletes
@@ -8666,6 +8766,12 @@ fn promote_stop(here: PromoteStop) -> Result<()> {
     Ok(())
 }
 
+/// A prepared share transferred to a replica that never got it (D335 PR 4b-2,
+/// [`Engine::hold_transferred_prepares`]): its xid, the commit seqno its prepare reserved, and
+/// each participant's share body. Not part of the stable API.
+#[doc(hidden)]
+pub type TransferredPrepare = (Vec<u8>, Seqno, Vec<Vec<u8>>);
+
 /// What a replica holds ([`Engine::replica_holdings`], D335 PR 4b), from one snapshot. Not
 /// part of the stable API.
 #[doc(hidden)]
@@ -8745,8 +8851,10 @@ fn split_prepared_row(value: &[u8]) -> Result<(Seqno, &[u8])> {
     Ok((u64::from_le_bytes(*id), rest))
 }
 
-/// [`encode_prepared_row`]'s shares back, from the part after its seqno.
-fn decode_prepared_shares(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+/// [`encode_prepared_row`]'s shares back, from the part after its seqno (a
+/// [`HeldRow::shares`]). Not part of the stable API.
+#[doc(hidden)]
+pub fn decode_prepared_shares(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let bad = || Error::Corruption("a replicated prepare's inert row".to_owned());
     let u32_of = |b: &mut &[u8]| -> Result<usize> {
         let (h, t) = b.split_first_chunk::<4>().ok_or_else(bad)?;

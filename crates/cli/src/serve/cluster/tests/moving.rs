@@ -1126,6 +1126,7 @@ fn a_stamp_that_installs_nothing_or_restores_keeps_the_operators_fence() {
                 create: false,
                 create_move: String::new(),
                 create_version: 0,
+                transfer_prepares: Vec::new(),
             })
             .await
             .unwrap()

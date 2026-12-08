@@ -45,6 +45,9 @@ pub(crate) struct Server {
     pub(crate) reserved: Option<Vec<usize>>,
     /// `--replica-run`: a replica copy's run of events, at most (D328).
     pub(crate) replica_run: usize,
+    /// `--txn-max-in-doubt-wal-bytes` (D335 PR 4b-2): the most bytes of held prepares' shares
+    /// a replica copy answers a covered failover's survey with; past it, none.
+    pub(crate) in_doubt_wal_bytes: u64,
     /// `--cluster-replica-ack-coalesce-us` (D335 C1): a copy's hold at `replica_acks` ≥ 1.
     pub(crate) ack_coalesce: std::time::Duration,
 }
