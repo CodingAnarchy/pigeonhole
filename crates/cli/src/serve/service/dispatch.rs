@@ -14,6 +14,7 @@ impl Service {
         // worker that hasn't parked since.
         super::super::placement::refresh();
         let budget = self.admit(&op.admit(), caller, prepaid).await?;
+        super::super::optrace::stamp("budget");
         // A cluster partition's gate (D317 ticket 6, D326), once admitted, so a fence's
         // drain never waits behind a write's wait for the budget. A write is held until the
         // call answers (a write that runs on past its request extends it); a read needs the
@@ -28,6 +29,7 @@ impl Service {
             }
             _ => (None, None),
         };
+        super::super::optrace::stamp("gate");
         // D335: a write on a partition whose map sets `replica_acks` waits for that many
         // replicas, unless it opted down (the request's `replication`, or the header). It's
         // refused at admission while too few are healthy (REFUSE), and its durability is
@@ -107,7 +109,9 @@ impl Service {
         // held there would take a slot of its own in every call's future (+304 bytes, the
         // serve callgrind shapes, D193). Only a write that waits pays for it.
         if waits {
+            super::super::optrace::stamp("ack<");
             reply = Box::pin(self.wait_for_acks(reply)).await;
+            super::super::optrace::stamp("ack>");
         }
         if reply.is_ok() {
             if let Some(h) = &held

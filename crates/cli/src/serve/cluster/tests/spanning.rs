@@ -2308,3 +2308,110 @@ fn a_read_only_resolve_of_an_absent_decision_row_answers_unknown_and_records_not
         assert_eq!(resolve(true).await.state(), St::Aborted);
     });
 }
+
+/// #2401: a traced call's reply carries each hop's stamps, nested, on one clock: a `Mutate`
+/// through a node that forwards it, and a spanning commit whose home prepares and decides a
+/// branch on another node.
+#[cfg(feature = "__unstable-op-trace")]
+#[test]
+fn a_traced_call_answers_every_hops_stamps_nested_in_order() {
+    use crate::serve::optrace::{REPLY, REQUEST};
+    fn traced<T>(m: T) -> tonic::Request<T> {
+        let mut r = tonic::Request::new(m);
+        r.metadata_mut().insert(REQUEST, "1".parse().unwrap());
+        r
+    }
+    fn tree(md: &tonic::metadata::MetadataMap) -> serde_json::Value {
+        serde_json::from_str(md.get(REPLY).expect("a trace").to_str().unwrap()).unwrap()
+    }
+    fn at(hop: &serde_json::Value, stage: &str) -> u64 {
+        hop["s"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s[0] == stage)
+            .unwrap_or_else(|| panic!("no {stage} in {hop}"))[1]
+            .as_u64()
+            .unwrap()
+    }
+    let t = Three::start(["", "", ""]);
+    let [a, b, c] = t.ports;
+    t.rt.block_on(async {
+        // A row of p1 (a's), through c: c forwards it to a.
+        let r = data(c)
+            .await
+            .mutate(traced(super::super::proto::MutateRequest {
+                replication: 0,
+                writes: Some(put_row("alice", "1")),
+                durability: 0,
+            }))
+            .await
+            .unwrap();
+        let hop = tree(r.metadata());
+        assert_eq!(hop["n"], "c", "{hop}");
+        let call = &hop["c"][0];
+        assert_eq!(call["r"]["n"], "a", "{hop}");
+        let order = [
+            at(&hop, "in"),
+            call["t0"].as_u64().unwrap(),
+            at(&call["r"], "in"),
+            at(&call["r"], "eng<"),
+            at(&call["r"], "eng>"),
+            at(&call["r"], "out"),
+            call["t1"].as_u64().unwrap(),
+            at(&hop, "out"),
+        ];
+        assert!(order.is_sorted(), "{order:?}: {hop}");
+        // An untraced call carries none.
+        let r = data(c)
+            .await
+            .mutate(super::super::proto::MutateRequest {
+                replication: 0,
+                writes: Some(put_row("alice", "2")),
+                durability: 0,
+            })
+            .await
+            .unwrap();
+        assert!(r.metadata().get(REPLY).is_none());
+
+        // Home p2 (b), a branch on p1 (a), committed through b.
+        let id = begin_spanning(b, "zed").await.unwrap();
+        txn_write(a, &id, vec![put_row("alice", "3")], None)
+            .await
+            .unwrap();
+        let r = txns(b)
+            .await
+            .commit(traced(super::super::proto::TxnCommitRequest {
+                replication: 0,
+                txn_id: id.clone(),
+                rows: vec![put_row("yan", "3")],
+            }))
+            .await
+            .unwrap();
+        let hop = tree(r.metadata());
+        assert_eq!(hop["n"], "b", "{hop}");
+        let order = [
+            at(&hop, "in"),
+            at(&hop, "prep<"),
+            at(&hop, "prep>"),
+            at(&hop, "cpt<"),
+            at(&hop, "cpt>"),
+            at(&hop, "dec<"),
+            at(&hop, "dec>"),
+            at(&hop, "out"),
+        ];
+        assert!(order.is_sorted(), "{order:?}: {hop}");
+        // The branch's prepare and decide, each a call to a with a's own stamps inside it.
+        let calls = hop["c"].as_array().unwrap();
+        assert_eq!(calls.len(), 2, "{hop}");
+        for call in calls {
+            assert_eq!(call["r"]["n"], "a", "{hop}");
+            let (t0, t1) = (call["t0"].as_u64().unwrap(), call["t1"].as_u64().unwrap());
+            assert!(
+                t0 <= at(&call["r"], "in") && at(&call["r"], "out") <= t1,
+                "{hop}"
+            );
+        }
+        assert_eq!(hop["x"], 0, "{hop}");
+    });
+}

@@ -39,6 +39,15 @@
 //! `nodes_read`, the fewer of the two), or when a caller doesn't finish within 30 s of the
 //! phase's end (`callers_lost`: its operations aren't in the tally).
 //!
+//! `--trace-out FILE` (#2401) asks every node for a per-operation trace, and needs this
+//! example and the servers built with `pigeonhole-cli`'s `__unstable-op-trace` feature.
+//! Each request carries the `phdb-trace` header. Each hop answers with its stamps
+//! (`CLOCK_MONOTONIC` ns, one clock for every process on the host) and its calls to other
+//! nodes, nested. The client adds its own due, send and receive stamps for each RPC. It writes
+//! one JSON line per kept operation:
+//! - every operation of at least `--trace-min-us` (the tail);
+//! - one in `--trace-sample` of the rest (the baseline).
+//!
 //! The last line is `RESULT key=value ...`, for scripts.
 //!
 //! ```text
@@ -137,6 +146,182 @@ struct Args {
     /// A label for the RESULT line.
     #[arg(long, default_value = "")]
     label: String,
+    /// Write a per-operation trace here (#2401): needs the `__unstable-op-trace` feature, in
+    /// this example and the servers.
+    #[arg(long)]
+    trace_out: Option<std::path::PathBuf>,
+    /// Keep every traced operation at least this slow (µs), from its due time.
+    #[arg(long, default_value_t = 5_000)]
+    trace_min_us: u64,
+    /// Keep one in this many of the faster traced operations, as a baseline (0: none).
+    #[arg(long, default_value_t = 1_000)]
+    trace_sample: u64,
+}
+
+/// #2401's per-operation trace (`--trace-out`): the client's side.
+mod optrace {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    /// The request header that asks a node for its trace.
+    pub(crate) const REQUEST: &str = "phdb-trace";
+    /// The reply header a node's trace comes back in.
+    pub(crate) const REPLY: &str = "phdb-trace-tree";
+
+    pub(crate) struct Sink {
+        out: Mutex<std::io::BufWriter<std::fs::File>>,
+        min_us: u64,
+        sample: u64,
+        seen: AtomicU64,
+        pub(crate) kept: AtomicU64,
+        pub(crate) untraced: AtomicU64,
+    }
+
+    pub(crate) static SINK: OnceLock<Sink> = OnceLock::new();
+    /// `CLOCK_MONOTONIC` and `Instant` read together, to place an `Instant` on that clock.
+    static BASE: OnceLock<(u64, Instant)> = OnceLock::new();
+
+    pub(crate) fn open(
+        path: &std::path::Path,
+        min_us: u64,
+        sample: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !cfg!(all(unix, feature = "__unstable-op-trace")) {
+            return Err(
+                "--trace-out needs a unix build with the __unstable-op-trace feature".into(),
+            );
+        }
+        let out = Mutex::new(std::io::BufWriter::new(std::fs::File::create(path)?));
+        BASE.get_or_init(|| (now(), Instant::now()));
+        let _ = SINK.set(Sink {
+            out,
+            min_us,
+            sample,
+            seen: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+            untraced: AtomicU64::new(0),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn on() -> bool {
+        SINK.get().is_some()
+    }
+
+    #[cfg(all(unix, feature = "__unstable-op-trace"))]
+    pub(crate) fn now() -> u64 {
+        use nix::time::{ClockId, clock_gettime};
+        clock_gettime(ClockId::CLOCK_MONOTONIC).map_or(0, |t| {
+            u64::try_from(t.tv_sec()).unwrap_or(0) * 1_000_000_000
+                + u64::try_from(t.tv_nsec()).unwrap_or(0)
+        })
+    }
+
+    #[cfg(not(all(unix, feature = "__unstable-op-trace")))]
+    pub(crate) fn now() -> u64 {
+        0
+    }
+
+    /// `i` on `CLOCK_MONOTONIC`, in ns.
+    pub(crate) fn at(i: Instant) -> u64 {
+        let Some(&(mono, base)) = BASE.get() else {
+            return 0;
+        };
+        if i >= base {
+            mono + (i - base).as_nanos() as u64
+        } else {
+            mono.saturating_sub((base - i).as_nanos() as u64)
+        }
+    }
+
+    /// One operation's RPCs: each one's name, send and receive, and the nodes' trace.
+    #[derive(Default)]
+    pub(crate) struct Op {
+        rpcs: Vec<serde_json::Value>,
+    }
+
+    impl Op {
+        /// `m` as a request, asking for a trace when tracing.
+        pub(crate) fn req<T>(&self, m: T) -> tonic::Request<T> {
+            let mut r = tonic::Request::new(m);
+            if on() {
+                r.metadata_mut()
+                    .insert(REQUEST, tonic::metadata::MetadataValue::from_static("1"));
+            }
+            r
+        }
+
+        /// RPC `rpc` sent at `t0` answered now, with `md`'s trace.
+        pub(crate) fn done(
+            &mut self,
+            rpc: &str,
+            t0: u64,
+            md: Option<&tonic::metadata::MetadataMap>,
+        ) {
+            if !on() {
+                return;
+            }
+            let t1 = now();
+            let tree = md
+                .and_then(|m| m.get(REPLY))
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            if tree.is_none()
+                && let Some(s) = SINK.get()
+            {
+                s.untraced.fetch_add(1, Ordering::Relaxed);
+            }
+            self.rpcs
+                .push(serde_json::json!({"rpc": rpc, "t0": t0, "t1": t1, "tree": tree}));
+        }
+    }
+
+    /// A finished, measured operation: kept if it's slow or sampled.
+    pub(crate) fn finish(op: Op, kind: &str, outcome: &str, due: Instant, us: u64) {
+        let Some(s) = SINK.get() else {
+            return;
+        };
+        let n = s.seen.fetch_add(1, Ordering::Relaxed);
+        let sampled = s.sample > 0 && n % s.sample == 0;
+        if us < s.min_us && !sampled {
+            return;
+        }
+        let line = serde_json::json!({
+            "kind": kind,
+            "outcome": outcome,
+            "us": us,
+            "tail": us >= s.min_us,
+            "due": at(due),
+            "rpcs": op.rpcs,
+        });
+        s.kept.fetch_add(1, Ordering::Relaxed);
+        use std::io::Write as _;
+        let mut out = s
+            .out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(out, "{line}");
+    }
+
+    pub(crate) fn flush() {
+        if let Some(s) = SINK.get() {
+            use std::io::Write as _;
+            let _ = s
+                .out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush();
+        }
+    }
+}
+
+/// A reply's metadata, for its trace.
+fn meta<T>(r: &Result<tonic::Response<T>, tonic::Status>) -> Option<&tonic::metadata::MetadataMap> {
+    Some(match r {
+        Ok(r) => r.metadata(),
+        Err(e) => e.metadata(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -506,7 +691,13 @@ enum Ended {
 }
 
 /// One operation, on node `node`'s connection `conn`.
-async fn operation(sh: &Shared, rng: &mut Rng, node: usize, conn: usize) -> (bool, Ended) {
+async fn operation(
+    sh: &Shared,
+    rng: &mut Rng,
+    node: usize,
+    conn: usize,
+    tr: &mut optrace::Op,
+) -> (bool, Ended) {
     let ch = sh.conns[node][conn].clone();
     let a = &sh.args;
     let l = &sh.load;
@@ -524,22 +715,25 @@ async fn operation(sh: &Shared, rng: &mut Rng, node: usize, conn: usize) -> (boo
     };
     let home_row = row_in(rng, home, hot);
     if !spanning && l.single == Single::Mutate {
+        let t0 = optrace::now();
         let r = DataClient::new(ch)
-            .mutate(proto::MutateRequest {
+            .mutate(tr.req(proto::MutateRequest {
                 writes: Some(put_row(&a.table, home_row, value(a.value_bytes))),
                 durability: a.durability.proto() as i32,
                 // The server's default: wait for the map's replica_acks (D335).
                 replication: 0,
-            })
+            }))
             .await;
+        tr.done("Mutate", t0, meta(&r));
         return (
             false,
             ended(r.map(|_| 0), &sh.conns[node][conn], None).await,
         );
     }
     let mut t = TransactionsClient::new(ch.clone());
+    let t0 = optrace::now();
     let begun = t
-        .begin(proto::BeginRequest {
+        .begin(tr.req(proto::BeginRequest {
             durability: a.durability.proto() as i32,
             route: Some(proto::RoutingKey {
                 key: Some(proto::routing_key::Key::Row(proto::RowKey {
@@ -548,22 +742,25 @@ async fn operation(sh: &Shared, rng: &mut Rng, node: usize, conn: usize) -> (boo
                 })),
             }),
             spans_partitions: spanning,
-        })
+        }))
         .await;
+    tr.done("Begin", t0, meta(&begun));
     let id = match begun {
         Ok(r) => r.into_inner().txn_id,
         Err(e) => return (spanning, ended(Err(e), &ch, None).await),
     };
     if hot {
+        let t0 = optrace::now();
         let read = t
-            .get(proto::TxnGetRequest {
+            .get(tr.req(proto::TxnGetRequest {
                 txn_id: id.clone(),
                 table: a.table.clone(),
                 row: home_row.clone().into(),
                 family: "f".into(),
                 qualifier: b"q".to_vec().into(),
-            })
+            }))
             .await;
+        tr.done("Get", t0, meta(&read));
         if let Err(e) = read {
             return (spanning, ended(Err(e), &ch, Some(&id)).await);
         }
@@ -580,14 +777,16 @@ async fn operation(sh: &Shared, rng: &mut Rng, node: usize, conn: usize) -> (boo
             ));
         }
     }
+    let t0 = optrace::now();
     let r = t
-        .commit(proto::TxnCommitRequest {
+        .commit(tr.req(proto::TxnCommitRequest {
             txn_id: id.clone(),
             rows,
             replication: 0,
-        })
-        .await
-        .map(|r| r.into_inner().parts.iter().filter(|p| !p.applied).count() as u64);
+        }))
+        .await;
+    tr.done("Commit", t0, meta(&r));
+    let r = r.map(|r| r.into_inner().parts.iter().filter(|p| !p.applied).count() as u64);
     (spanning, ended(r, &ch, Some(&id)).await)
 }
 
@@ -630,6 +829,27 @@ async fn ended(
     }
 }
 
+impl Ended {
+    fn label(&self) -> String {
+        match self {
+            Self::Committed { .. } => "committed".into(),
+            Self::Conflict => "conflict".into(),
+            Self::Unknown(i) => format!("unknown{i}"),
+            Self::Error(code) => code.clone(),
+        }
+    }
+}
+
+/// Records an operation, and its trace when tracing (`due`: what its latency is timed from).
+fn record_traced(t: &mut Tally, spanning: bool, due: Instant, e: Ended, tr: optrace::Op) {
+    let us = due.elapsed().as_micros() as u64;
+    if optrace::on() {
+        let kind = if spanning { "spanning" } else { "single" };
+        optrace::finish(tr, kind, &e.label(), due, us);
+    }
+    record(t, spanning, us, e);
+}
+
 fn record(t: &mut Tally, spanning: bool, us: u64, e: Ended) {
     let k = if spanning {
         &mut t.spanning
@@ -656,9 +876,10 @@ async fn caller(sh: Arc<Shared>, i: usize) -> Tally {
     let mut t = Tally::new();
     while !sh.stop.load(Ordering::Relaxed) {
         let start = Instant::now();
-        let (spanning, e) = operation(&sh, &mut rng, node, conn).await;
+        let mut tr = optrace::Op::default();
+        let (spanning, e) = operation(&sh, &mut rng, node, conn, &mut tr).await;
         if sh.measuring.load(Ordering::Relaxed) {
-            record(&mut t, spanning, start.elapsed().as_micros() as u64, e);
+            record_traced(&mut t, spanning, start, e, tr);
         }
     }
     t
@@ -683,9 +904,10 @@ async fn paced_caller(
             outstanding.fetch_sub(1, Ordering::Relaxed);
             continue;
         }
-        let (spanning, e) = operation(&sh, &mut rng, node, conn).await;
+        let mut tr = optrace::Op::default();
+        let (spanning, e) = operation(&sh, &mut rng, node, conn, &mut tr).await;
         if sh.measuring.load(Ordering::Relaxed) {
-            record(&mut t, spanning, at.elapsed().as_micros() as u64, e);
+            record_traced(&mut t, spanning, at, e, tr);
         }
         outstanding.fetch_sub(1, Ordering::Relaxed);
     }
@@ -961,6 +1183,9 @@ fn stall(pid: u32, signal: &str) {
 
 async fn run(args: Args, load: Load) -> Result<(), Box<dyn std::error::Error>> {
     epoch();
+    if let Some(path) = &args.trace_out {
+        optrace::open(path, args.trace_min_us, args.trace_sample)?;
+    }
     let mut conns = Vec::new();
     for url in &args.servers {
         let mut node = Vec::new();
@@ -1200,6 +1425,20 @@ fn report(
             "FUNCTIONAL FAILED: {} spanning commits but no external prepare counted",
             t.spanning.committed
         );
+    }
+    if let Some(tr) = optrace::SINK.get() {
+        optrace::flush();
+        let untraced = tr.untraced.load(Ordering::Relaxed);
+        println!(
+            "TRACE kept={} untraced_rpcs={untraced}",
+            tr.kept.load(Ordering::Relaxed)
+        );
+        if untraced > 0 {
+            println!(
+                "FUNCTIONAL FAILED: {untraced} RPCs came back without a trace (a server built \
+                 without __unstable-op-trace?)"
+            );
+        }
     }
     let cpu_per_op = if all.committed > 0 && cpu > 0.0 {
         cpu * 1e6 / all.committed as f64

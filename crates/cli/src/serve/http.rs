@@ -204,6 +204,18 @@ pub(crate) fn router(shared: Arc<Shared>) -> axum::Router {
         )),
         None => app,
     };
+    // #2401: a traced request's stamps, from before its body is read to its reply.
+    #[cfg(feature = "__unstable-op-trace")]
+    let app = {
+        let node: Arc<str> = shared
+            .router
+            .cluster_node()
+            .map_or_else(|| Arc::from("-"), |n| Arc::from(n.id()));
+        app.layer(axum::middleware::from_fn_with_state(
+            node,
+            super::optrace::layer,
+        ))
+    };
     app
         // Outermost, so a body is read before any early answer: health, shedding, auth.
         .layer(axum::middleware::from_fn_with_state(shared, preread))

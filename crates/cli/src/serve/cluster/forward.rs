@@ -146,6 +146,8 @@ impl Forwarder {
     ) -> Result<ForwardResponse, ApiError> {
         let peer = self.peer(address)?;
         let slot = &peer.slots[peer.next.fetch_add(1, Ordering::Relaxed) % CHANNELS];
+        // #2401: the call from before its connect to its answer, with the callee's trace.
+        let call = super::super::optrace::Call::start();
         // One deadline for the connect and the call (cli692's F1 on #1730): a node that
         // takes connections and never answers can't hold a call, or a fanned-out read's
         // pages' budget, past it (#1715).
@@ -166,18 +168,28 @@ impl Forwarder {
                 })?
                 .clone();
         let mut request = self.node.request(req).map_err(ApiError::internal)?;
+        super::super::optrace::mark(&mut request);
         // `grpc-timeout` tells the owner what's left; the wait here ends at the same
         // deadline. That's after the send: a write's outcome is unknown (B3), a read's node
         // unavailable.
         request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
         match tokio::time::timeout_at(deadline, peer_client(channel).forward(request)).await {
-            Ok(Ok(reply)) => Ok(reply.into_inner()),
-            Ok(Err(status)) => Err(classify(&status, address, writes)),
-            Err(_) => Err(classify(
-                &tonic::Status::deadline_exceeded("no answer within the call's deadline"),
-                address,
-                writes,
-            )),
+            Ok(Ok(reply)) => {
+                call.end(address, Some(reply.metadata()));
+                Ok(reply.into_inner())
+            }
+            Ok(Err(status)) => {
+                call.end(address, Some(status.metadata()));
+                Err(classify(&status, address, writes))
+            }
+            Err(_) => {
+                call.end(address, None);
+                Err(classify(
+                    &tonic::Status::deadline_exceeded("no answer within the call's deadline"),
+                    address,
+                    writes,
+                ))
+            }
         }
     }
 

@@ -581,7 +581,7 @@ impl Service {
         let me = Arc::clone(self);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let metrics = Arc::clone(&self.metrics);
-        tokio::spawn(async move {
+        super::super::optrace::spawn(async move {
             // Branches opened that did nothing aren't prepared (they'd refuse): their
             // sessions end (audit120's S3), beside the round, not before it (a silent node
             // there mustn't spend the client's deadline).
@@ -698,7 +698,9 @@ impl Service {
             abort().await;
             return Err(e);
         }
+        super::super::optrace::stamp("prep<");
         let (_, refused) = driver.prepare(branches, false).await;
+        super::super::optrace::stamp("prep>");
         if let Some(e) = refused {
             abort().await;
             // Never committed: the commit point wasn't reached, so any refusal, a timeout
@@ -783,6 +785,7 @@ impl Service {
         let d = durability
             .unwrap_or(pigeonhole::Durability::GroupSync)
             .max(pigeonhole::Durability::GroupSync);
+        super::super::optrace::stamp("cpt<");
         let committed = match tokio::spawn(txn.commit_with_async(d)).await {
             Ok(r) => r.map_err(ApiError::from),
             Err(e) => Err(ApiError::outcome_unknown(format!(
@@ -790,6 +793,7 @@ impl Service {
             ))),
         }
         .and_then(|c| held.committed().map(|()| c));
+        super::super::optrace::stamp("cpt>");
         drop(held);
         let info = match committed {
             Ok(c) => c,
@@ -812,10 +816,12 @@ impl Service {
             && part.acks.k() > 0
         {
             part.acks.committed(|| info.seqno);
+            super::super::optrace::stamp("ack<");
             replica_acks = part
                 .acks
                 .wait(crate::serve::acks::Pos::commit(info.seqno), gate)
                 .await?;
+            super::super::optrace::stamp("ack>");
         }
         #[cfg(test)]
         {
@@ -833,9 +839,11 @@ impl Service {
         // branch whatever the client's deadline; the answer waits for them until then.
         let decides = {
             let (d, b) = (driver.for_round(), branches.to_vec());
-            tokio::spawn(async move { d.decide(&b, true).await })
+            super::super::optrace::spawn(async move { d.decide(&b, true).await })
         };
+        super::super::optrace::stamp("dec<");
         let decided = tokio::time::timeout_at(driver.deadline, decides).await;
+        super::super::optrace::stamp("dec>");
         let mut parts = vec![home];
         match decided {
             Ok(Ok(decided)) => parts.extend(decided),

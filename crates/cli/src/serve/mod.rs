@@ -44,6 +44,7 @@ mod mcp;
 mod mcp_backend;
 mod memory;
 mod memslot;
+mod optrace;
 mod placement;
 mod ranges;
 mod replica;

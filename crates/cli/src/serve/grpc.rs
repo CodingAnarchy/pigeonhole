@@ -170,6 +170,7 @@ pub(crate) async fn prepay(
     req.extensions_mut().insert(Arrived(arrived));
     req.extensions_mut().insert(Authed(caller));
     req.extensions_mut().insert(meter);
+    super::optrace::stamp("prepaid");
     // A unary read's reply charge (#1567) moves into its body here, on the way out.
     super::charge::hold(next.run(req).await, limits.stream_idle)
 }

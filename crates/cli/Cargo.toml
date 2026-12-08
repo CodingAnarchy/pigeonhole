@@ -43,6 +43,10 @@ jemalloc = ["dep:tikv-jemallocator"]
 # `phdb mcp --embed-url` (D311 T7): an HTTPS client for an embedding endpoint. Without it,
 # the memory tools take client-supplied embeddings or recall by keyword.
 embed = ["dep:ureq", "dep:rustls", "dep:rustls-native-certs"]
+# #2401: a per-operation trace for measurement, never in a release. A request with the
+# `phdb-trace` header gets its hops' stamps back in a reply header (`serve::optrace`); without
+# the feature the stamp sites compile to nothing. `serve_span_load --trace-out` uses it.
+__unstable-op-trace = ["serve", "nix?/time"]
 # `--embed-local` (#1345 PR 2, D318): embeddings computed in this process on the CPU with
 # `pigeonhole-embed` (candle, about 56 crates), off by default so `cargo install` doesn't
 # build candle unless asked (owner, D318 Q4).

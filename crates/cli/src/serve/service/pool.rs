@@ -23,10 +23,15 @@ pub(super) async fn held<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     // A sampled call's work is timed where it runs (D332, simp724's M1 on #2063).
     let sampled = super::super::cluster::load::sampled();
+    let trace = super::super::optrace::current();
+    super::super::optrace::stamp("pool");
     tokio::task::spawn_blocking(move || {
+        super::super::optrace::stamp_in(&trace, "blk<");
         // A reused pool thread takes a mask published since it started (D317 ticket 6).
         super::super::placement::refresh();
-        super::super::cluster::load::run_sampled(sampled.as_ref(), f)
+        let r = super::super::cluster::load::run_sampled(sampled.as_ref(), f);
+        super::super::optrace::stamp_in(&trace, "blk>");
+        r
     })
     .await
     .map_err(|e| ApiError::internal(format!("a blocking call failed: {e}")))?
@@ -100,8 +105,10 @@ impl Service {
             .gate
             .as_ref()
             .map(super::super::gate::WriteGate::extend);
-        tokio::spawn(async move {
+        super::super::optrace::spawn(async move {
+            super::super::optrace::stamp("eng<");
             let outcome = write.await;
+            super::super::optrace::stamp("eng>");
             // The write is done: its bytes leave the budget now, not when its request did.
             drop(budget);
             drop(held);

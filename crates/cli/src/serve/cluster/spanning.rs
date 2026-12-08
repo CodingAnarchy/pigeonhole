@@ -811,6 +811,7 @@ impl Driver {
     ) -> Result<proto::ForwardResponse, ApiError> {
         let (owner, map_version) = self.owner(partition)?;
         if owner.node == self.node.id() {
+            super::super::optrace::stamp("branch-here");
             let service = self
                 .parts
                 .load()
@@ -891,7 +892,7 @@ impl Driver {
             .iter()
             .map(|p| {
                 let (d, p) = (self.clone(), p.clone());
-                tokio::spawn(async move { d.begin(&p, true).await })
+                super::super::optrace::spawn(async move { d.begin(&p, true).await })
             })
             .collect();
         for (p, r) in joined(&due, calls).await {
@@ -990,7 +991,7 @@ impl Driver {
             .iter()
             .map(|p| {
                 let (d, p) = (self.clone(), p.clone());
-                tokio::spawn(async move {
+                super::super::optrace::spawn(async move {
                     let op = Op::BranchPrepare(proto::BranchPrepare {
                         xid: d.xid.to_string(),
                         read_only,
@@ -1031,7 +1032,7 @@ impl Driver {
             .iter()
             .map(|p| {
                 let (d, p) = (self.clone(), p.clone());
-                tokio::spawn(async move {
+                super::super::optrace::spawn(async move {
                     let op = Op::BranchDecide(proto::BranchDecide {
                         xid: d.xid.to_string(),
                         commit,

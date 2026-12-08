@@ -206,11 +206,12 @@ impl Service {
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let metrics = Arc::clone(&self.metrics);
-        tokio::spawn(async move {
+        super::super::optrace::spawn(async move {
             let commit = match durability {
                 Some(d) => txn.commit_with_async(d),
                 None => txn.commit_async(),
             };
+            super::super::optrace::stamp("eng<");
             // Its own task, so a panic still records an outcome (unknown), never nothing.
             let outcome = match tokio::spawn(commit).await {
                 Ok(r) => r.map_err(ApiError::from),
@@ -220,8 +221,10 @@ impl Service {
             };
             // A commit that returned past the partition's lease is unknown (D326), and a
             // retry of it finds the same.
+            super::super::optrace::stamp("eng>");
             let mut outcome = outcome.map(convert::commit_info);
             if let (Ok(c), Some((acks, gate))) = (&mut outcome, &waits) {
+                super::super::optrace::stamp("ack<");
                 match acks
                     .wait(crate::serve::acks::Pos::commit(c.seqno), gate)
                     .await
@@ -229,6 +232,7 @@ impl Service {
                     Ok(n) => c.replica_acks = n,
                     Err(e) => outcome = Err(e),
                 }
+                super::super::optrace::stamp("ack>");
             }
             let outcome = match (outcome, &held) {
                 (Ok(c), Some(h)) => h.committed().map(|()| c),
