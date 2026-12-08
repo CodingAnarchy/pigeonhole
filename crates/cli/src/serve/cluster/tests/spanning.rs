@@ -1908,37 +1908,32 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
             },
         )
         .await;
-        // Retried while p1's lease is still being granted after the start.
+        // Retried while p1's lease (the begin) or p2's (the write: "no lease on this node
+        // yet", #2387's macOS CI) is still being granted after the start. Each try begins a
+        // new transaction: a write whose branch fails ends its spanning transaction, so a
+        // retry on the same id would only answer TransactionFinished (#2407's Linux CI).
         let mut id = String::new();
         eventually_why(
             Duration::from_secs(30),
-            "a spanning transaction to begin",
+            "a spanning transaction to begin and write",
             async || {
                 id = begin_spanning(a, "alice")
                     .await
-                    .map_err(|e| format!("{e:?}"))?;
-                Ok(())
-            },
-        )
-        .await;
-        // Retried while p2's lease is still being granted after the start (#2387's macOS
-        // CI: "no lease on this node yet"), as the begin is for p1's.
-        eventually_why(
-            Duration::from_secs(30),
-            "the spanning write",
-            async || match txn_write(
-                a,
-                &id,
-                vec![put_row("alice", "1"), put_row("hank", "2")],
-                None,
-            )
-            .await
-            {
-                Ok(_) => Ok(()),
-                Err(e) if e.message().contains("no lease on this node yet") => {
-                    Err(e.message().to_owned())
+                    .map_err(|e| format!("the begin: {e:?}"))?;
+                match txn_write(
+                    a,
+                    &id,
+                    vec![put_row("alice", "1"), put_row("hank", "2")],
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.message().contains("no lease on this node yet") => {
+                        Err(e.message().to_owned())
+                    }
+                    Err(e) => panic!("the spanning write: {e:?}"),
                 }
-                Err(e) => panic!("the spanning write: {e:?}"),
             },
         )
         .await;
