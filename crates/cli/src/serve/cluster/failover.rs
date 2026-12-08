@@ -1449,7 +1449,16 @@ impl Promoter for NodeOps {
                 version: r.map_version,
                 held: 1 + r.pushed.iter().filter(|p| p.ok).count(),
             })
-            .map_err(|e| Failure::usage(&e.message))
+            // A compare-and-set refusal stays one (#2399), so promote's first step says its
+            // map lost a race rather than that it was refused; this pass then ends, and the
+            // next starts from the new map.
+            .map_err(|e| {
+                if e.code_num == pigeonhole::ErrorCode::Conflict as u32 {
+                    Failure::conflict(&e.message)
+                } else {
+                    Failure::usage(&e.message)
+                }
+            })
     }
 
     fn now(&self) -> u64 {

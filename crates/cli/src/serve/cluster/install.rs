@@ -585,9 +585,25 @@ impl Node {
         }
         let changes_nodes = !map.previous_nodes.is_empty();
         let expected = req.expected_map_version;
+        let setting = map.map_version;
         let version = self
             .install_async(map, Some(req.copies), move |st| {
                 let current = st.version();
+                // #2399: a map at or below the current version was built on an older one,
+                // whatever `expected` says (a caller that read the version again after
+                // building it): the same compare-and-set refusal, retry-safe, not an invalid
+                // map. Checked under the state lock, so a change that landed during this
+                // call's checks above is caught too.
+                if setting <= current {
+                    return Err(ApiError::from_code(
+                        ErrorCode::Conflict,
+                        &format!(
+                            "the cluster map is at version {current}, and this map's \
+                             version {setting} doesn't follow it: it was built on an older \
+                             map. Re-read it and set it again",
+                        ),
+                    ));
+                }
                 if expected != current {
                     return Err(ApiError::from_code(
                         ErrorCode::Conflict,
