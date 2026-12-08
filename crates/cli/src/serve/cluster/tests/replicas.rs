@@ -3044,10 +3044,26 @@ fn a_copy_whose_owners_clock_steps_back_reads_staler() {
         .lock()
         .unwrap()
         .retain(|(d, _)| *d != dirs[2]);
-    // From the step on its freshness holds where it was: 3 s of writes later, about 3 s.
+    // From the step on its freshness holds where it was, so its lag climbs; once it's the
+    // step (3 s) plus the copy's real lag, it stays there, inside the 30 s before the window
+    // drops the samples from before the step (ICR 0112's #2385 amendment). A slow runner's
+    // 10 samples reach that plateau, where the reads jitter by a few ms (#2405: Windows read
+    // 3290, 3307, 3312, 3309), so the climb is checked as never falling, not as strict.
+    let what = "a's copy of p3, its owner's clock stepped back 3 s, read lags";
     assert!(
-        lags[9] >= 2500 && lags.windows(2).all(|w| w[1] > w[0]),
-        "a's copy of p3, its owner's clock stepped back, read lags {lags:?} ms"
+        lags.windows(2).all(|w| w[1] + 100 >= w[0]),
+        "{what} {lags:?} ms: one fell"
+    );
+    // Staler by the step: 3 s of writes later, about 3 s.
+    assert!(
+        lags[9] >= 2500,
+        "{what} {lags:?} ms: not staler by the step"
+    );
+    // By the step and no more: the step, plus the copy's real lag, a heartbeat and a slow
+    // runner. A copy whose freshness stopped following its owner's stamps would fail this.
+    assert!(
+        lags.iter().all(|&l| l < 3000 + 1500),
+        "{what} {lags:?} ms: past the step"
     );
 }
 
