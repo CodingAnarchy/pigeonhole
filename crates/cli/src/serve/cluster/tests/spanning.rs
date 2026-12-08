@@ -1814,6 +1814,28 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
             .map(tonic::Response::into_inner)
             .map_err(|e| format!("{e:?}"))
     };
+    let set_p2_failover = async |mode: crate::serve::proto::FailoverMode| {
+        eventually_why(
+            Duration::from_secs(30),
+            "p2's failover mode set",
+            async || {
+                let mut m = map().await?;
+                let p2 = m
+                    .partitions
+                    .iter_mut()
+                    .find(|p| p.id == "p2")
+                    .ok_or("no p2")?;
+                if p2.failover() == mode {
+                    return Ok(());
+                }
+                p2.set_failover(mode);
+                let expected = m.map_version;
+                m.map_version += 1;
+                set_map(m, expected).await
+            },
+        )
+        .await;
+    };
     let (pause, committing, id) = rt.block_on(async {
         // Writer terms, which a promote under replica_acks needs; retried while the nodes
         // still take their peers' maps after starting.
@@ -1998,6 +2020,11 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
             )
             .await;
         }
+        // p2 opts out of automatic failover while b dies and the promote below takes its
+        // first step: otherwise the writer may promote p2 itself, to a copy holding the share,
+        // and the promote, finding another promote begun, stops (#2387's Windows CI, after
+        // #2400). Writer terms stay on, which a promote under replica_acks needs.
+        set_p2_failover(crate::serve::proto::FailoverMode::Off).await;
         (pause, committing, id)
     });
     // b dies.
@@ -2055,7 +2082,9 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
                 "{e:?}"
             );
             // Nothing finishes it meanwhile: not the writer, which can't carry the share. (Its
-            // closed copy still answers, with the position its node reads from the file.)
+            // closed copy still answers, with the position its node reads from the file.) p2's
+            // failover back on, so the writer surveys it and must block it, not skip it.
+            set_p2_failover(crate::serve::proto::FailoverMode::Inherit).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
             let m = map().await.unwrap();
             let p2 = m.partitions.iter().find(|q| q.id == "p2").unwrap();
