@@ -1032,8 +1032,14 @@ fn a_text_search_across_partitions_scores_as_one_index() {
 #[test]
 fn a_text_rebuild_runs_on_every_partition_of_its_index() {
     let rt = tokio::runtime::Runtime::new().unwrap();
+    // A rebuild's parts, forwards included, run under the call's request deadline: 30 s,
+    // as `three_nodes_at` gives its cluster, not the 5 s default that a slow Windows
+    // runner's 20-row rebuild outran (#2408). The stopped partition below still fails at
+    // once: its node refuses the connection.
+    let mut limits = crate::serve::server_tests::limits();
+    limits.request_timeout = std::time::Duration::from_secs(30);
     // a serves p1 and p3, b p2; the databases are p1's, p3's and p2's.
-    let (mut stops, dbs, [_a, b, c], _) = nodes(&rt, true);
+    let (mut stops, dbs, [_a, b, c], _) = nodes_limited(&rt, true, limits);
     let filled = |db: &pigeonhole::Pigeonhole, index: &str| {
         pigeonhole_text::Index::open(db, index).is_ok_and(|i| !i.fill_pending().unwrap())
     };
