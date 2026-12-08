@@ -1908,37 +1908,32 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
             },
         )
         .await;
-        // Retried while p1's lease is still being granted after the start.
+        // Retried while p1's lease (the begin) or p2's (the write: "no lease on this node
+        // yet", #2387's macOS CI) is still being granted after the start. Each try begins a
+        // new transaction: a write whose branch fails ends its spanning transaction, so a
+        // retry on the same id would only answer TransactionFinished (#2407's Linux CI).
         let mut id = String::new();
         eventually_why(
             Duration::from_secs(30),
-            "a spanning transaction to begin",
+            "a spanning transaction to begin and write",
             async || {
                 id = begin_spanning(a, "alice")
                     .await
-                    .map_err(|e| format!("{e:?}"))?;
-                Ok(())
-            },
-        )
-        .await;
-        // Retried while p2's lease is still being granted after the start (#2387's macOS
-        // CI: "no lease on this node yet"), as the begin is for p1's.
-        eventually_why(
-            Duration::from_secs(30),
-            "the spanning write",
-            async || match txn_write(
-                a,
-                &id,
-                vec![put_row("alice", "1"), put_row("hank", "2")],
-                None,
-            )
-            .await
-            {
-                Ok(_) => Ok(()),
-                Err(e) if e.message().contains("no lease on this node yet") => {
-                    Err(e.message().to_owned())
+                    .map_err(|e| format!("the begin: {e:?}"))?;
+                match txn_write(
+                    a,
+                    &id,
+                    vec![put_row("alice", "1"), put_row("hank", "2")],
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.message().contains("no lease on this node yet") => {
+                        Err(e.message().to_owned())
+                    }
+                    Err(e) => panic!("the spanning write: {e:?}"),
                 }
-                Err(e) => panic!("the spanning write: {e:?}"),
             },
         )
         .await;
@@ -2083,9 +2078,31 @@ fn transfer_case(k: u32, commit: bool, stop: Stop) {
             );
             // Nothing finishes it meanwhile: not the writer, which can't carry the share. (Its
             // closed copy still answers, with the position its node reads from the file.) p2's
-            // failover back on, so the writer surveys it and must block it, not skip it.
+            // failover back on, so the writer surveys it and must block it, not skip it: its
+            // status names the block (cli692's nit on #2387).
             set_p2_failover(crate::serve::proto::FailoverMode::Inherit).await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            eventually_why(
+                Duration::from_secs(30),
+                "the writer to survey p2 and block its pending promote",
+                async || {
+                    let st = client(a)
+                        .await
+                        .status(super::super::proto::StatusRequest::default())
+                        .await
+                        .map_err(|e| format!("{e:?}"))?
+                        .into_inner();
+                    match st.failover_blocked.get("p2") {
+                        Some(why)
+                            if why.contains("is pending and can't be finished from here")
+                                && why.contains("transfers 1 prepared share(s)") =>
+                        {
+                            Ok(())
+                        }
+                        other => Err(format!("{other:?}")),
+                    }
+                },
+            )
+            .await;
             let m = map().await.unwrap();
             let p2 = m.partitions.iter().find(|q| q.id == "p2").unwrap();
             assert_eq!(p2.node, "b", "the pending promote was finished: {m:?}");
