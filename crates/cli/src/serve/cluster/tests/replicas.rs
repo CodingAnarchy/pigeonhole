@@ -3028,8 +3028,9 @@ fn a_copy_whose_owners_clock_steps_back_reads_staler() {
             .lock()
             .unwrap()
             .push((dirs[2].clone(), -3_000_000));
+        // About 6 s of writes: well past the plateau (about 3 s), well inside the 30 s.
         let mut lags = Vec::new();
-        for i in 0..10 {
+        for i in 0..20 {
             put_in(ports[2], "r", &format!("b{i}")).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             lags.push(
@@ -3044,11 +3045,25 @@ fn a_copy_whose_owners_clock_steps_back_reads_staler() {
         .lock()
         .unwrap()
         .retain(|(d, _)| *d != dirs[2]);
-    // From the step on its freshness holds where it was: 3 s of writes later, about 3 s.
+    // From the step on its freshness holds where it was, so its lag climbs; once it's the
+    // step (3 s) plus the copy's real lag, it stays there, inside the 30 s before the window
+    // drops the samples from before the step (ICR 0112's #2385 amendment). The samples run
+    // past that plateau, where the reads jitter (#2405: Windows read 3290, 3307, 3312, 3309),
+    // so the climb is checked as never falling back, not as strict: the slack is the copy's
+    // real lag on a slow runner, well under the 3 s a snap-back would show (cli692's nit).
+    let what = "a's copy of p3, its owner's clock stepped back 3 s, read lags";
     assert!(
-        lags[9] >= 2500 && lags.windows(2).all(|w| w[1] > w[0]),
-        "a's copy of p3, its owner's clock stepped back, read lags {lags:?} ms"
+        lags.windows(2).all(|w| w[1] + 500 >= w[0]),
+        "{what} {lags:?} ms: one fell"
     );
+    let last = lags[lags.len() - 1];
+    // Staler by the step.
+    assert!(last >= 2500, "{what} {lags:?} ms: not staler by the step");
+    // By the step and no more, about 6 s after it: the step, plus the copy's real lag, a
+    // heartbeat and a slow runner. A copy whose freshness stopped following its owner's
+    // stamps would read the whole 6 s here (cli692's should-fix: 10 samples ended about 3 s
+    // after the step, where such a copy reads the same as a working one).
+    assert!(last < 3000 + 1500, "{what} {lags:?} ms: past the step");
 }
 
 /// #2385's fallback: an idle copy of an owner that doesn't stamp is stamped with the wait
