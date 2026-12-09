@@ -1,2 +1,0 @@
-### Changed
-- `phdb serve` clusters: a move, relocate, split, merge or range move out of a partition in its `ASYNC` fallback (`replica_ack_policy`) now waits until the partition is clear (#2340). A range move waits at CATCHING_UP, unfenced. The map's writer refuses such a change from any command, and the balancer starts none and says why in its `state`. Before this, the move's new epoch started with no record of the fallback, so a later failover could claim covered what no replica held. The serving guide says how to unblock a fallback that lasts.
