@@ -1,2 +1,0 @@
-### Fixed
-- **Cluster: an old owner's tail source closes as soon as its tail is replayed or discarded, even when the replay ended while the source was still in use** (#2300). If the old owner received the map marking the tail DONE before its read stream had finished with the file, it missed the close. The partition's file then stayed open as a tail source for another 60 s, until it was idle long enough to close.

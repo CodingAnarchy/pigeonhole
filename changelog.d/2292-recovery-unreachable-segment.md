@@ -1,2 +1,0 @@
-### Fixed
-- **Recovery no longer drops synced commits after a lost WAL segment without an error** (#2283, decision D337). When a segment's header was lost while later segments were intact, as #2279 could cause, recovery ended the log before it and opened without the commits after it. It now fails with a corruption error ("a later segment is unreachable") when a later segment exists that nothing chains to. A file that an earlier build already reopened past such a break keeps opening; `phdb check` reports its unreachable segments. The file format is unchanged.
