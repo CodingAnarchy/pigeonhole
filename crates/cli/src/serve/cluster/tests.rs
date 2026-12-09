@@ -1914,6 +1914,9 @@ fn data_node_served(
                 .iter()
                 .find(|(d, _)| d == dir)
                 .map_or(256, |(_, n)| *n),
+            in_doubt_wal_bytes: 16 << 20,
+            // As `run` has it by default: the tests' copies hold as shipped (D335 C1).
+            ack_coalesce: Duration::from_micros(crate::serve::config::REPLICA_ACK_COALESCE_US),
         },
     );
     // A restart with a map: the node takes its peers' newer maps, as `run` has it. D329's
@@ -2717,6 +2720,8 @@ fn a_partition_takes_every_option_a_single_node_does() {
         "cluster-failover-after-ms",
         "cluster-failover-max-lag-ms",
         "cluster-replica-ack-timeout-ms",
+        // D335 C1: the replica copy's hold, its follower's, never an engine option.
+        "cluster-replica-ack-coalesce-us",
         // D335's replication listener: the node's, never an engine option.
         "cluster-replication-listen",
         "balance-window",

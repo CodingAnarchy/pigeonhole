@@ -258,6 +258,7 @@ impl Server {
             primary: primary.to_owned(),
             token: token.map(str::to_owned),
             run_events: 4,
+            ack_coalesce: std::time::Duration::ZERO,
         });
         Self::serve(dir, db, "", limits, Some(replica), f)
     }

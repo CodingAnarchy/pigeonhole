@@ -563,6 +563,7 @@ pub(super) fn move_aside(dir: &Path, id: &str) -> Result<LocalPartition, ApiErro
             super::stamp::promote_intent(dir, id),
             super::stamp::promote_fork(dir, id),
             super::stamp::promote_converted(dir, id),
+            super::stamp::promote_transferred(dir, id),
         ] {
             if side.exists() {
                 files.push(side);

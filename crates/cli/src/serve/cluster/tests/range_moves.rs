@@ -2836,6 +2836,7 @@ async fn create(port: u16, p: &str, move_id: &str, version: u64) -> Result<(), t
             create: true,
             create_move: move_id.into(),
             create_version: version,
+            transfer_prepares: Vec::new(),
             ..Default::default()
         })
         .await

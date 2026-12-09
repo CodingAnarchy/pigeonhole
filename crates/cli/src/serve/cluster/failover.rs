@@ -44,6 +44,11 @@ use super::{Node, schema};
 use crate::exit::Failure;
 use crate::serve::acks::Pos;
 
+/// What a promote's `StampRequest` carries beside its transferred shares (D335 PR 4b-2): the
+/// cluster, the partition, the epochs and the flags. Well under this, so a transfer bounded
+/// by the target's limit less it always fits (#2387).
+const STAMP_OVERHEAD: usize = 4 << 10;
+
 /// How often an owner's change feed tells its replicas its durable frontier when idle: a
 /// copy's freshness is as of its last message, at most this before the owner's last renewal.
 const HEARTBEAT: Duration = Duration::from_secs(1);
@@ -463,12 +468,15 @@ impl Coverage {
 }
 
 /// The replica a down partition fails over to, and what the failover can claim.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Choice {
     pub(crate) to: String,
     /// [`Coverage::Unspecified`] when it finishes a pending promote: that promote's event
     /// already says.
     pub(crate) coverage: Coverage,
+    /// D335 PR 4b-2: the shares `to` never got, as a counted copy's survey answer holds
+    /// them, which its stamp transfers before the promote.
+    pub(crate) transfers: Vec<proto::HeldPrepare>,
 }
 
 /// What a failover of `p` can claim, from the survey's records of its fallback at its epoch
@@ -549,14 +557,28 @@ pub(crate) fn shown(p: Pos) -> String {
 }
 
 /// Design §8's candidate rule for a covered partition: the replicas at M that can take it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AtM {
     /// The highest applied position among the counted answers.
     pub(crate) m: Pos,
     /// The replicas at M that pass D330's other checks, in map order.
     pub(crate) eligible: Vec<String>,
+    /// D335 PR 4b-2: per eligible replica that never got some union shares, those shares as
+    /// a counted copy answered them, to transfer at its stamp.
+    pub(crate) transfers: Vec<(String, Vec<proto::HeldPrepare>)>,
     /// Why none does, when `eligible` is empty.
     pub(crate) why: String,
+}
+
+impl AtM {
+    /// The shares eligible replica `to` takes by transfer at its stamp (none for most).
+    pub(crate) fn transfers_to(&self, to: &str) -> Vec<proto::HeldPrepare> {
+        self.transfers
+            .iter()
+            .find(|(r, _)| r == to)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Why the candidate rule has too few answers.
@@ -567,6 +589,20 @@ pub(crate) struct Short {
     /// reach `R − k + 1` (a forced removal kept a node in `replicas_leaving`): the partition
     /// can't be failed over covered, only by D330's rule, not covered.
     pub(crate) uncoverable: bool,
+}
+
+/// The target of P's latest PENDING promote (at an epoch above P's), if any (#2387, u2).
+pub(crate) fn pending_target<'m>(map: &'m ClusterMap, p: &proto::Partition) -> Option<&'m String> {
+    map.failovers
+        .iter()
+        .filter(|e| {
+            e.kind() == FailoverKind::Partition
+                && e.partition == p.id
+                && e.state() == FailoverState::Pending
+                && e.to_epoch > p.epoch
+        })
+        .max_by_key(|e| e.to_epoch)
+        .map(|e| &e.to)
 }
 
 /// Design §8's candidate rule (the writer's failover and `promote --old-unreachable`): at
@@ -584,7 +620,17 @@ pub(crate) fn candidates(
     // D335 PR 3b: the replicas leaving under a two-step change count too, and the
     // `replica_acks` the change keeps for failover.
     let k = super::map::failover_acks(p) as usize;
-    let all: Vec<&String> = super::map::failover_replicas(p).collect();
+    // #2387 (u2): a promote of P left pending took its target out of P's replicas and closed
+    // its copy, unstamped. That copy still counts, as the replica it was: without it, `need`
+    // would shrink and the others could be called covered without writes only it
+    // acknowledged (#2391). Its node reports it closed, from one snapshot as an open copy's.
+    let pending_to = pending_target(map, p);
+    let mut all: Vec<&String> = super::map::failover_replicas(p).collect();
+    if let Some(t) = pending_to
+        && !all.contains(&t)
+    {
+        all.push(t);
+    }
     let need = (all.len() + 1).saturating_sub(k).max(1);
     let mut counted: Vec<(&String, &LocalPartition, &NodeStatus)> = Vec::new();
     let mut why = Vec::new();
@@ -603,6 +649,22 @@ pub(crate) fn candidates(
             why.push(format!("{r}: didn't answer"));
             continue;
         };
+        if Some(r) == pending_to {
+            // Its closed copy, unstamped, with the position and holdings its node read.
+            match st.partitions.iter().find(|lp| {
+                lp.id == p.id
+                    && lp.role() != PartitionRole::Replica
+                    && p.history_epoch <= lp.epoch
+                    && lp.epoch <= p.epoch
+                    && lp.replica_applied_position.is_some()
+            }) {
+                Some(lp) => counted.push((r, lp, st)),
+                None => why.push(format!(
+                    "{r}: the pending promote's copy, closed, didn't answer with its position"
+                )),
+            }
+            continue;
+        }
         let Some(lp) = st
             .partitions
             .iter()
@@ -666,6 +728,7 @@ pub(crate) fn candidates(
     }
     let mut at_m = Vec::new();
     let mut eligible = Vec::new();
+    let mut transfers = Vec::new();
     let mut why = Vec::new();
     for (r, lp, st) in counted.iter().filter(|(_, lp, _)| applied(lp) == m) {
         at_m.push(r.as_str());
@@ -692,19 +755,81 @@ pub(crate) fn candidates(
             {
                 continue;
             }
-            let named = format!("{x:?} (held by {h})");
             if *s >= lp.resolved_complete_above {
-                lacks.push(named);
+                lacks.push((*x, *s, *h));
             } else {
-                unknown.push(named);
+                unknown.push(format!("{x:?} (held by {h})"));
             }
         }
-        if !lacks.is_empty() {
-            why.push(format!(
-                "{r}: never got prepared transaction share(s) {} that another replica holds, \
-                 which promoting it would drop though their transactions may commit",
-                lacks.join(", ")
-            ));
+        // Unknown first: a share M may have applied is never transferred (it could commit
+        // twice).
+        if unknown.is_empty() && !lacks.is_empty() {
+            // D335 PR 4b-2: a share M never got moves with the promote, from a counted copy's
+            // answer in this survey (the answer's history and epoch counted it), if its
+            // checksum holds. A share no answer carries (past the holder's in-doubt byte cap,
+            // or a node before 1.4.0) keeps P down, named.
+            let mut moved = Vec::new();
+            let mut missing = Vec::new();
+            for (x, s, h) in &lacks {
+                let answer = counted
+                    .iter()
+                    .flat_map(|(_, lp, _)| &lp.held_prepare_shares)
+                    .find(|hp| {
+                        hp.xid == *x
+                            && hp.seqno == *s
+                            && super::prepare_transfer::verified(hp).is_ok()
+                    });
+                match answer {
+                    Some(hp) => moved.push(hp.clone()),
+                    None => missing.push(format!("{x:?} (held by {h})")),
+                }
+            }
+            if !missing.is_empty() {
+                why.push(format!(
+                    "{r}: never got prepared transaction share(s) {} that another replica \
+                     holds, and no surveyed replica answered their shares to transfer (past its \
+                     --txn-max-in-doubt-wal-bytes, or a node before 1.4.0), so promoting it would \
+                     drop them though their transactions may commit",
+                    missing.join(", ")
+                ));
+                continue;
+            }
+            // The stamp carries them to r, which decodes a request up to its
+            // `--max-request-bytes` plus a forward's envelope: over that, the stamp would fail
+            // every time, so P stays down, named (cli692's SHOULD 3 on #2387). A node that
+            // doesn't say its limit (0) is unknown, and blocks.
+            let bytes: usize = moved
+                .iter()
+                .map(|hp| {
+                    let n = prost::Message::encoded_len(hp);
+                    1 + prost::length_delimiter_len(n) + n
+                })
+                .sum();
+            let room = usize::try_from(st.max_request_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_add(super::forward::FORWARD_ENVELOPE)
+                .saturating_sub(STAMP_OVERHEAD);
+            if st.max_request_bytes == 0 || bytes > room {
+                let names: Vec<String> = lacks
+                    .iter()
+                    .map(|(x, _, h)| format!("{x:?} (held by {h})"))
+                    .collect();
+                why.push(format!(
+                    "{r}: never got prepared transaction share(s) {} that another replica \
+                     holds, and their {bytes} bytes don't fit in a stamp to it (its \
+                     --max-request-bytes is {}), so promoting it would drop them though their \
+                     transactions may commit",
+                    names.join(", "),
+                    if st.max_request_bytes == 0 {
+                        "unknown".to_owned()
+                    } else {
+                        st.max_request_bytes.to_string()
+                    }
+                ));
+                continue;
+            }
+            transfers.push(((*r).clone(), moved));
+            eligible.push((*r).clone());
             continue;
         }
         if !unknown.is_empty() {
@@ -722,6 +847,7 @@ pub(crate) fn candidates(
     Ok(AtM {
         m,
         eligible,
+        transfers,
         why: format!(
             "replica {} holds the newest writes, at {}, but {}",
             at_m.join(" and "),
@@ -800,19 +926,50 @@ pub(crate) fn qualify(
         // The range can also match an old owner's closed file of the same history on that
         // node: the stamp's exact match on the promote's intent is what admits a file, so
         // that one is refused, the promote stays pending, and abandon handles it (simp724).
-        let resumable = statuses.get(&e.to).is_some_and(|st| {
-            st.partitions.iter().any(|lp| {
+        let closed = statuses.get(&e.to).and_then(|st| {
+            st.partitions.iter().find(|lp| {
                 lp.id == p.id
                     && lp.role() != PartitionRole::Replica
                     && (lp.epoch == e.to_epoch
                         || (p.history_epoch <= lp.epoch && lp.epoch <= p.epoch))
             })
         });
-        if resumable {
+        // #2387 (option (b)): a promote that transfers prepared shares is finished from here
+        // only once its copy is stamped. The shares travel in its starter's stamp, which
+        // this can't redo, and stamping the copy without them would drop them.
+        // Stamped, or a primary already: its own stamp promoted it and stopped before its
+        // identity (simp724's and cli692's MUST on #2387). Only that stamp promotes a copy
+        // with shares to transfer, having held them first; the finishing stamp checks them
+        // in doubt against its record (option (ii)), and holdings aren't rebuilt from it.
+        let stamped =
+            closed.is_some_and(|lp| lp.epoch == e.to_epoch || lp.role() == PartitionRole::Owner);
+        if stamped || (closed.is_some() && e.transfers == 0) {
             return Ok(Choice {
                 to: e.to.clone(),
                 coverage: Coverage::Unspecified,
+                transfers: Vec::new(),
             });
+        }
+        // Not finished from here. Under `replica_acks`, nothing else either (#2391): the
+        // pending map took its target out of P's replicas, so a failover to another copy
+        // could be called covered without writes only the target acknowledged. At 0 no
+        // failover claims coverage, and D330's rule below may supersede it with a promote
+        // to another copy (Amendment 1's S2). A promote with transfers is always under it.
+        if super::map::failover_acks(p) > 0 || e.transfers > 0 {
+            let why = match closed {
+                Some(_) => format!(
+                    "its copy isn't stamped, and the promote transfers {} prepared share(s) only \
+                 its own run can carry",
+                    e.transfers
+                ),
+                None => "it didn't answer with its copy".to_owned(),
+            };
+            return Err(format!(
+                "a promote of it to node {} (epoch {}) is pending and can't be finished from \
+             here: {why}. Run it again (phdb cluster promote {} --to {} --old-unreachable), \
+             or promote another copy, which abandons it",
+                e.to, e.to_epoch, p.id, e.to
+            ));
         }
     }
     // Any other node still granting P's lease to its owner (design §4, simp724's B2 on
@@ -840,6 +997,7 @@ pub(crate) fn qualify(
                     .map(|to| Choice {
                         to: to.clone(),
                         coverage,
+                        transfers: at.transfers_to(to),
                     })
                     .ok_or(at.why);
             }
@@ -957,8 +1115,12 @@ pub(crate) fn qualify(
             best = Some((lp.replica_applied_seqno, r.clone()));
         }
     }
-    best.map(|(_, to)| Choice { to, coverage })
-        .ok_or_else(|| format!("no fresh replica ({})", why.join("; ")))
+    best.map(|(_, to)| Choice {
+        to,
+        coverage,
+        transfers: Vec::new(),
+    })
+    .ok_or_else(|| format!("no fresh replica ({})", why.join("; ")))
 }
 
 /// A partition the writer finds down: its map entry, and when its owner's grant here ran
@@ -1140,14 +1302,15 @@ impl Node {
                 None => s.push((self.dir.clone(), 1)),
             }
         }
+        // D335 PR 4b-2: with the replica copies' held prepares' shares, for a transfer.
         let mut statuses: HashMap<String, NodeStatus> = self
-            .survey(&map)
+            .survey_shares(&map)
             .await
             .into_iter()
             .filter_map(|(id, st)| st.map(|st| (id, st)))
             .collect();
         let node = Arc::clone(self);
-        if let Ok(mine) = tokio::task::spawn_blocking(move || node.status()).await {
+        if let Ok(mine) = tokio::task::spawn_blocking(move || node.status_with_shares()).await {
             statuses.insert(self.id.clone(), mine);
         }
         // The survey took time: still the writer, with its lease, at the same map (simp724's
@@ -1237,7 +1400,15 @@ impl Node {
         // The ones the survey left blocked are due again as above, or on a map change.
         due.retain(|(id, _)| blocked.contains_key(id));
         self.failovers.note_surveyed(due, map.map_version);
-        let Some((d, Choice { to, coverage })) = chosen else {
+        let Some((
+            d,
+            Choice {
+                to,
+                coverage,
+                transfers,
+            },
+        )) = chosen
+        else {
             self.failovers.set_blocked(blocked);
             return;
         };
@@ -1249,6 +1420,7 @@ impl Node {
             in_doubt_xids: d.in_doubt_xids,
             in_doubt_count: d.in_doubt_count,
             coverage,
+            transfers,
         };
         match promote::run(&ops, &map, &d.p.id, &to, &how).await {
             Ok(done) => {
@@ -1449,7 +1621,16 @@ impl Promoter for NodeOps {
                 version: r.map_version,
                 held: 1 + r.pushed.iter().filter(|p| p.ok).count(),
             })
-            .map_err(|e| Failure::usage(&e.message))
+            // A compare-and-set refusal stays one (#2399), so promote's first step says its
+            // map lost a race rather than that it was refused; this pass then ends, and the
+            // next starts from the new map.
+            .map_err(|e| {
+                if e.code_num == pigeonhole::ErrorCode::Conflict as u32 {
+                    Failure::conflict(&e.message)
+                } else {
+                    Failure::usage(&e.message)
+                }
+            })
     }
 
     fn now(&self) -> u64 {
@@ -1469,9 +1650,9 @@ impl Promoter for NodeOps {
         let node = self.node()?;
         let map = node.get_map().map_err(|e| Failure::usage(&e.message))?;
         let mut statuses: HashMap<String, Option<NodeStatus>> =
-            node.survey(&map).await.into_iter().collect();
+            node.survey_shares(&map).await.into_iter().collect();
         let own = Arc::clone(&node);
-        let mine = tokio::task::spawn_blocking(move || own.status())
+        let mine = tokio::task::spawn_blocking(move || own.status_with_shares())
             .await
             .map_err(|e| Failure::usage(&e.to_string()))?;
         statuses.insert(node.id.clone(), Some(mine));
@@ -1918,6 +2099,8 @@ mod tests {
             let st = out.entry((*id).into()).or_default();
             st.partitions.push(lp.clone());
             (st.map_version, st.writer_term) = (9, 2);
+            // The default `--max-request-bytes`, which bounds a transfer to it (#2387).
+            st.max_request_bytes = 16 << 20;
         }
         out
     }
@@ -2118,6 +2301,253 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(at.eligible, ["r2"]);
+    }
+
+    /// D335 PR 4b-2 (ICR 0149's amendment): a copy at M that never got a share another
+    /// counted copy holds takes it by transfer, from that copy's answer in this survey, when
+    /// its checksum holds. Without a valid answer (past the holder's cap, an older node, a
+    /// corrupted share) P waits, naming the share. An unknown share is never transferred.
+    #[test]
+    fn a_copy_at_m_that_never_got_a_share_takes_it_from_a_counted_copys_answer() {
+        use DegradedState::Clear;
+        let (map, p) = covered_map();
+        let records = ["a", "b", "d"].map(|id| (id, record(5, Clear, None)));
+        let refs = |xs: &[(&str, u64)]| -> Vec<proto::PrepareRef> {
+            xs.iter()
+                .map(|(x, s)| proto::PrepareRef {
+                    xid: (*x).to_owned(),
+                    seqno: *s,
+                })
+                .collect()
+        };
+        let copy_at = |at: u64, held: &[(&str, u64)], floor: u64, answer: bool| {
+            let mut lp = copy(5, Pos::commit(at));
+            lp.held_prepares = refs(held);
+            lp.resolved_complete_above = floor;
+            if answer {
+                lp.held_prepare_shares = held
+                    .iter()
+                    .map(|(x, s)| {
+                        super::super::prepare_transfer::held(
+                            x.as_bytes(),
+                            *s,
+                            vec![format!("share of {x}").into_bytes()],
+                        )
+                    })
+                    .collect();
+            }
+            lp
+        };
+        let pick =
+            |copies: &[(&str, LocalPartition)]| candidates(&map, &p, &survey(&records, copies));
+        // r1 (at 40) holds x and answered its shares; r2 at M never got it: r2 takes it.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], 0, true)),
+            ("r2", copy_at(50, &[], 0, false)),
+        ])
+        .unwrap();
+        assert_eq!(at.eligible, ["r2"], "{}", at.why);
+        let moved = at.transfers_to("r2");
+        assert_eq!(moved.len(), 1);
+        assert_eq!((moved[0].xid.as_str(), moved[0].seqno), ("x", 30));
+        assert!(super::super::prepare_transfer::verified(&moved[0]).is_ok());
+        // A copy holding everything moves nothing.
+        assert!(at.transfers_to("r1").is_empty());
+        // The holder didn't answer (over its cap, or an older node): r2 waits, x named.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], 0, false)),
+            ("r2", copy_at(50, &[], 0, false)),
+        ])
+        .unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(
+            at.why.contains("no surveyed replica answered"),
+            "{}",
+            at.why
+        );
+        // An answer whose checksum fails doesn't count.
+        let mut bad = copy_at(40, &[("x", 30)], 0, true);
+        bad.held_prepare_shares[0].shares[0] = b"tampered".to_vec().into();
+        let at = pick(&[("r1", bad), ("r2", copy_at(50, &[], 0, false))]).unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        // An answer for another reserved seqno doesn't count either.
+        let mut other = copy_at(40, &[("x", 30)], 0, true);
+        other.held_prepare_shares[0] =
+            super::super::prepare_transfer::held(b"x", 31, vec![b"share of x".to_vec()]);
+        let at = pick(&[("r1", other), ("r2", copy_at(50, &[], 0, false))]).unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        // Unknown on r2 (its record starts at 41): never transferred, though r1 answered.
+        let at = pick(&[
+            ("r1", copy_at(40, &[("x", 30)], 0, true)),
+            ("r2", copy_at(50, &[], 41, false)),
+        ])
+        .unwrap();
+        assert!(at.eligible.is_empty(), "{at:?}");
+        assert!(at.transfers.is_empty(), "{at:?}");
+        // cli692's SHOULD 3 on #2387: shares that don't fit in a stamp to r2 (its
+        // --max-request-bytes plus the envelope, less the stamp's own fields), or a limit r2
+        // doesn't say (0): r2 waits, x named, and nothing is stamped.
+        let big = |limit: u64| {
+            let mut holder = copy_at(40, &[("x", 30)], 0, true);
+            holder.held_prepare_shares[0] =
+                super::super::prepare_transfer::held(b"x", 30, vec![vec![7; 100 << 10]]);
+            let copies = [("r1", holder), ("r2", copy_at(50, &[], 0, false))];
+            let mut st = survey(&records, &copies);
+            st.get_mut("r2").unwrap().max_request_bytes = limit;
+            candidates(&map, &p, &st).unwrap()
+        };
+        for limit in [16 << 10, 0] {
+            let at = big(limit);
+            assert!(at.eligible.is_empty(), "{limit}: {at:?}");
+            assert!(at.transfers.is_empty(), "{limit}: {at:?}");
+            assert!(at.why.contains("don't fit in a stamp"), "{}", at.why);
+            assert!(at.why.contains("\"x\""), "{}", at.why);
+        }
+        // Room for it: moved.
+        let at = big(1 << 20);
+        assert_eq!(at.eligible, ["r2"], "{}", at.why);
+    }
+
+    /// #2387 (option (b), u2) and #2391: a promote of P left pending is finished from here
+    /// only when that's safe. With transferred shares it waits for its copy's stamp, which
+    /// only its own run makes; a target that doesn't answer blocks P too. Either way P is
+    /// blocked, named, never failed over to another copy that the pending map's departure of
+    /// the target would let look covered.
+    #[test]
+    fn a_pending_promote_is_finished_only_when_safe_and_otherwise_blocks() {
+        let pending = |transfers: u32| {
+            let mut map = ClusterMap {
+                map_version: 7,
+                partitions: vec![proto::Partition {
+                    id: "p1".into(),
+                    node: "c".into(),
+                    epoch: 3,
+                    history_epoch: 1,
+                    replicas: vec!["a".into()],
+                    replica_acks: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut e = proto::FailoverEvent {
+                partition: "p1".into(),
+                from: "c".into(),
+                to: "b".into(),
+                to_epoch: 4,
+                transfers,
+                ..Default::default()
+            };
+            e.set_kind(FailoverKind::Partition);
+            e.set_state(FailoverState::Pending);
+            map.failovers.push(e);
+            map
+        };
+        // b's copy, closed by the pending map: at its bootstrap epoch, or stamped at 4.
+        let closed = |epoch| {
+            let mut lp = proto::LocalPartition {
+                id: "p1".into(),
+                epoch,
+                ..Default::default()
+            };
+            lp.set_state(LocalPartitionState::Closed);
+            NodeStatus {
+                partitions: vec![lp],
+                ..Default::default()
+            }
+        };
+        // a, a replica that a fall-through would count alone at k = 1.
+        let a = NodeStatus {
+            partitions: vec![copy(3, Pos::commit(40))],
+            ..Default::default()
+        };
+        let pick = |map: &ClusterMap, b: Option<NodeStatus>| {
+            let mut st: HashMap<String, NodeStatus> = [("a".into(), a.clone())].into();
+            if let Some(b) = b {
+                st.insert("b".into(), b);
+            }
+            let p = map.partitions[0].clone();
+            qualify(map, &p, None, &st, 0, None, 0)
+        };
+        // No transfers: an unstamped copy is finished from here, as before.
+        assert_eq!(pick(&pending(0), Some(closed(3))).unwrap().to, "b");
+        // Transfers: unstamped, blocked, named; stamped, finished.
+        let e = pick(&pending(2), Some(closed(3))).unwrap_err();
+        assert!(e.contains("transfers 2 prepared share(s)"), "{e}");
+        assert!(e.contains("phdb cluster promote p1 --to b"), "{e}");
+        assert_eq!(pick(&pending(2), Some(closed(4))).unwrap().to, "b");
+        // A primary already at its bootstrap epoch: its own stamp promoted it and stopped
+        // before its identity, having held the shares first (simp724's and cli692's MUST):
+        // finished from here, the finishing stamp checking them against its record.
+        let mut promoted = closed(3);
+        promoted.partitions[0].set_role(PartitionRole::Owner);
+        assert_eq!(pick(&pending(2), Some(promoted)).unwrap().to, "b");
+        // #2391: under replica_acks the target down blocks P too, whatever it transfers.
+        for transfers in [0, 2] {
+            let e = pick(&pending(transfers), None).unwrap_err();
+            assert!(e.contains("didn't answer with its copy"), "{e}");
+        }
+        // At replica_acks 0 nothing claims coverage: D330's rule may supersede it, as before
+        // (Amendment 1's S2), so it isn't blocked here.
+        let mut zero = pending(0);
+        zero.partitions[0].replica_acks = 0;
+        let e = pick(&zero, None).unwrap_err();
+        assert!(!e.contains("is pending"), "{e}");
+    }
+
+    /// #2387 (u2): a rerun of a promote left pending counts its target's closed copy as the
+    /// replica it was, from the position and holdings its node reads from the file. So it's
+    /// at M again, and takes the share it never got from another copy's answer.
+    #[test]
+    fn a_pending_promotes_closed_copy_counts_as_its_replica() {
+        use DegradedState::Clear;
+        let (mut map, mut p) = covered_map();
+        p.replicas.retain(|r| r != "r2");
+        let mut e = proto::FailoverEvent {
+            partition: "p1".into(),
+            to: "r2".into(),
+            to_epoch: 6,
+            transfers: 1,
+            ..Default::default()
+        };
+        e.set_kind(FailoverKind::Partition);
+        e.set_state(FailoverState::Pending);
+        map.failovers.push(e);
+        map.partitions = vec![p.clone()];
+        let records = ["a", "b", "d"].map(|id| (id, record(5, Clear, None)));
+        let mut holder = copy(5, Pos::commit(40));
+        holder.held_prepares = vec![proto::PrepareRef {
+            xid: "x".into(),
+            seqno: 30,
+        }];
+        holder.held_prepare_shares = vec![super::super::prepare_transfer::held(
+            b"x",
+            30,
+            vec![b"share of x".to_vec()],
+        )];
+        let mut closed = copy(5, Pos::commit(50));
+        closed.set_role(PartitionRole::Unspecified);
+        closed.set_replica_state(ReplicaState::Unspecified);
+        let copies = [
+            ("r1", holder),
+            ("r2", closed),
+            ("r3", copy(5, Pos::commit(45))),
+        ];
+        let at = candidates(&map, &p, &survey(&records, &copies)).unwrap();
+        assert_eq!(at.eligible, ["r2"], "{}", at.why);
+        let moved = at.transfers_to("r2");
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].xid, "x");
+        // Without its position (its node couldn't read the file), it isn't counted.
+        let mut blind = copy(5, Pos::commit(50));
+        blind.set_role(PartitionRole::Unspecified);
+        blind.replica_applied_position = None;
+        let copies = [
+            ("r1", copy(5, Pos::commit(40))),
+            ("r2", blind),
+            ("r3", copy(5, Pos::commit(45))),
+        ];
+        let at = candidates(&map, &p, &survey(&records, &copies)).unwrap();
+        assert!(!at.eligible.contains(&"r2".to_owned()), "{at:?}");
     }
 
     /// Design §8's candidate rule: `R − k + 1` replicas answer in P's history, and only the

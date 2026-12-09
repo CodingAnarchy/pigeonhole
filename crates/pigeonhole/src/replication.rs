@@ -15,6 +15,11 @@ use crate::{ChangeKind, Error, ErrorCode, FeedEvent, FeedToken, Pigeonhole, Resu
 /// while it lives. Not part of the stable API.
 #[doc(hidden)]
 pub use pigeonhole_engine::FeedRetentionHold;
+/// A prepared share transferred to a replica that never got it (D335 PR 4b-2): its xid,
+/// the commit seqno its prepare reserved, and each participant's share body. Not part of
+/// the stable API.
+#[doc(hidden)]
+pub use pigeonhole_engine::TransferredPrepare;
 
 /// One event of a primary's feed, as a replica applies it ([`Feed::replicated`]): a commit's
 /// changes with the primary's table and family ids, or a catalog change with its ids; the
@@ -94,6 +99,9 @@ pub struct ReplicaHoldings {
     pub applied: u64,
     /// Its inert prepares: each xid, with the seqno its prepare reserved for its commit.
     pub held: Vec<(Vec<u8>, u64)>,
+    /// Each of `held`'s participant shares, as the primary logged them (D335 PR 4b-2: what a
+    /// covered failover's survey transfers to a replica that never got it).
+    pub held_shares: Vec<Vec<Vec<u8>>>,
     /// The shares whose decided commit or abort it applied: each xid, with its applied
     /// position after that apply (at or past the share's reserved seqno).
     pub resolved: Vec<(Vec<u8>, u64)>,
@@ -1120,8 +1128,14 @@ impl Pigeonhole {
             return Ok(None);
         };
         let state = State::decode(&h.state)?;
+        let held_shares = h
+            .held
+            .iter()
+            .map(|r| pigeonhole_engine::decode_prepared_shares(&r.shares))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(Some(ReplicaHoldings {
             applied: state.after.seqno,
+            held_shares,
             held: h.held.into_iter().map(|r| (r.xid, r.id)).collect(),
             resolved: h
                 .resolved
@@ -1130,6 +1144,19 @@ impl Pigeonhole {
                 .collect(),
             complete_above: h.complete_above,
         }))
+    }
+
+    /// Writes prepared shares this replica never got as its own inert prepares, durably, in one
+    /// commit (D335 PR 4b-2, ICR 0149's amendment): each an xid, the commit seqno its prepare
+    /// reserved, and its participant shares, from another replica's
+    /// [`ReplicaHoldings::held_shares`]. A [`promote`](Self::promote) then makes them shares
+    /// in doubt, with their locks, before any write. `Corruption` for a share that isn't one
+    /// of its xid; refused unless this is a replica, once a promote has begun, and for an xid
+    /// it already holds. Not part of the stable API.
+    #[doc(hidden)]
+    pub fn hold_transferred_prepares(&self, prepares: &[TransferredPrepare]) -> Result<()> {
+        self.engine().hold_transferred_prepares(prepares)?;
+        Ok(())
     }
 
     /// How long a replica keeps the record that it applied a share's decided commit or abort

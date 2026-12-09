@@ -161,12 +161,53 @@ No position of a prepare is compared with another stream's acknowledgements.
 - **Reconnect:** a copy whose stream ends after it acknowledged X follows again from its token. #2189's resume rule re-delivers X while it's in doubt, so the new stream gives it a position and the copy acknowledges it again.
 
 **M lacks a union share (4b-2):** the copy at M (the highest position) can lack a share X that another surveyed copy H holds, since X went out to M after a later commit c. M promotes with X transferred from H:
-- the shares travel in the survey's own answers (`StatusRequest.held_prepare_shares = 2`, `LocalPartition.held_prepare_shares = 46`, `HeldPrepare { xid = 1; repeated bytes shares = 2; fixed64 checksum = 3 }`);
-- each share is checked by xid, by its owner history and epoch from the same answer, and by its checksum;
-- M makes them durable and holds their locks before it admits any write;
-- if any check fails, M isn't promoted.
+- **Which shares transfer:** only those the I3 rule says M *never got* (s_X ≥ M's `resolved_complete_above`, and X neither held nor resolved at M), taken from a **counted** copy's answer. An unknown share (below M's floor) or a resolved one is never transferred, so it can't be committed twice.
+- **On the wire** (numbers recorded in numbers.md):
+  - The survey asks for the shares with `StatusRequest.held_prepare_shares = 2`, and a copy answers in `LocalPartition.held_prepare_shares = 46`.
+  - Each share is a `HeldPrepare { xid = 1; repeated bytes shares = 2; fixed64 checksum = 3; uint64 seqno = 4 }`, where `seqno` is s_X. The checksum is xxh3 over the xid's length and bytes, s_X (LE), then each share's length and bytes.
+  - The promoter carries them to M in `StampRequest.transfer_prepares = 12`.
+  - The answer comes from the same snapshot as the copy's position and held list (`replica_holdings`), up to `--txn-max-in-doubt-wal-bytes`. Past that the copy answers none, and the failover blocks, naming the xids at stake.
+  - The stamp must fit the target's request limit, which it reports as `NodeStatus.max_request_bytes = 21`. The promoter totals the encoded shares for each target. If they exceed that limit plus the forward envelope (64 KiB), less a 4 KiB allowance for the stamp's own fields, the copy gets the (iii) block naming the xids, and nothing is stamped. A target that reports 0 is unknown and blocks the same way (cli692's SHOULD 3 on #2387).
+  - The CLI's survey decodes answers with no size limit, as the writer's does, so shares between 4 MiB (tonic's default) and the 16 MiB cap aren't read as no answer (SHOULD 2).
+- **At M's stamp:**
+  - M rechecks each share's checksum and xid, and that every body is an `ExternalShare` of that xid.
+  - **I3 again, atomically (simp724's and cli692's blocker on #2387):** between the survey and the stamp, M can apply a share's decided commit or abort from what it had buffered, or sweep past s_X. `hold_transferred_prepares` therefore:
+    - takes the apply gate exclusively (applies hold it shared from their check through their commit);
+    - reads `replica_holdings` on one snapshot;
+    - refuses the whole call if any xid is held there, resolved there, or below `resolved_complete_above`;
+    - commits under the same gate.
 
-The transfer is valid because c committed under X's holds on the old owner, so c touches none of X's rows. Over `--txn-max-in-doubt-bytes`, a copy answers no shares and the failover blocks, naming the xids at stake.
+    The stamp fails, M stays a replica, and the failover surveys again. Pinned by the library's `a_transfer_of_a_share_whose_outcome_the_copy_applied_since_is_refused` and the stamp's `a_promote_refuses_to_transfer_a_share_whose_outcome_the_copy_applied`.
+  - It then writes them as its own inert prepares, durably and in one commit (`Engine::hold_transferred_prepares`), **before** `db.promote()`.
+  - The promote's conversion then takes them with the rest, so their locks are held before any write and they appear in the converted list the resolver defers under a PENDING tail.
+  - If any check fails, or M already holds that xid, the stamp is refused, nothing is written, and M stays a replica.
+
+**A promote with transfers left pending.** This is cli692's MUST on #2387, and the coordinator ruled option (b) with recovery path u2.
+- **The count.** The starter records `FailoverEvent.transfers = 22`, the share count, in its PENDING event.
+- **Mixed versions (cli692's Q3).** A transfer, and with it field 22, happens only once the cluster has adopted `replicated_prepares`. Adoption needs every node on a 1.4.0 build with 4b-2, so no writer that ignores field 22 can resume such a promote.
+- **A stamp that stopped after the copy's promote (simp724's and cli692's MUST; option (ii)).** The stamp records the transferred xids beside its intent (`<P>.phdb.promoting.transferred`) once they're held, before the promote, and removes the record with the intent.
+  - M's node reports a pending promote's file that is no longer a replica as a primary (role OWNER).
+  - The writer and a rerun count it as "promote started", like a stamped copy, and finish it with no transfers.
+  - The finishing stamp checks every recorded xid in doubt in the file.
+  - Holdings are never rebuilt from the promoted file: its resolved rows and floor went with the replica state, so I3 would re-transfer a share M already resolved.
+- **The resumer.** The writer resumes a pending promote only in these cases:
+  - its copy is stamped;
+  - or the event transfers nothing and the copy is closed.
+
+  Otherwise, under `replica_acks` or with transfers, P is blocked, and the pending promote and the way out are named. At `replica_acks` 0, where no failover claims coverage, D330's rule may still supersede the pending promote with a promote to another copy (Amendment 1's S2), as before. P never falls through to the candidate rule. The pending map took M out of P's replicas, so that rule would count the others alone and could call one covered that lacks writes only M acknowledged. That fall-through also hit a pending promote whose target is down (#2391), which the same block closes.
+- **The stamp.** On a file that's already a primary, the stamp refuses non-empty transfers and never skips them, unless every transferred xid is already in doubt there (the starter's own rerun).
+- **Recovery (u2).** The operator reruns the promote.
+  - M's node reports its copy, closed by the pending promote, from one snapshot of the file: its position and holdings.
+  - `candidates` counts it as the replica it was.
+  - The CLI's covered check doesn't trust the earlier run's claim while the event transfers shares and the copy is unstamped, so the rerun computes and carries them again.
+- **Tests.**
+  - `a_pending_promote_is_finished_only_when_safe_and_otherwise_blocks`, which includes M down;
+  - `a_pending_promotes_closed_copy_counts_as_its_replica`;
+  - `a_stamp_with_transfers_on_a_copy_promoted_without_them_is_refused` (the bad order);
+  - `a_stamp_rerun_whose_transfers_already_landed_is_accepted`;
+  - the e2e `a_promote_with_a_transfer_whose_starter_stopped_before_its_stamp_is_rerun`.
+
+The transfer is valid because c committed under X's holds on the old owner, so c touches none of X's rows. Tests: the four `spanning` cases (k1/R2 and k2/R3, each committed and aborted), each checking the new owner's feed delivers the decided commit once; `a_promote_refuses_a_transferred_share_that_fails_its_checks`; and the failover unit case `a_copy_at_m_that_never_got_a_share_takes_it_from_a_counted_copys_answer`.
 - Rejected: waiting on a share not yet in doubt instead of passing it over. A feed could then hang on a prepare that never reaches in doubt.
 - Rejected: promoting H after catching it up from M. That needs copy-to-copy following, which D328 doesn't have.
 

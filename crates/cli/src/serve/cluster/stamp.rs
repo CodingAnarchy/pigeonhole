@@ -400,8 +400,14 @@ impl Node {
         let dir = self.dir.clone();
         let restore = req.restore;
         let feed = self.server.get().is_some_and(|s| s.change_feed.is_some());
+        // A promote's stamp shows its partition opening while it runs, so `Status` doesn't
+        // open the file read-only meanwhile (#2387 u2's read of a pending promote's copy),
+        // which would hold its writer lock shared against this stamp's open (cli692's
+        // SHOULD 2). A read begun just before is brief, and the open retries past it.
+        let opening = req.promote.then(|| Stamping::mark(self, &p));
         let (installed, fork) =
             tokio::task::spawn_blocking(move || stamp_files(&dir, &req, feed)).await??;
+        drop(opening);
         // An operator's fence here was on the copy this node held before (a move away
         // fences it): a set installed now is another copy, at another epoch. It opens
         // fenced, and serves once the map gives it here. A stamp that installs nothing
@@ -731,6 +737,130 @@ pub(super) fn staged_any(dir: &Path, p: &str) -> bool {
     })
 }
 
+/// Partition `id` shown opening while a promote's stamp runs on it, until dropped.
+struct Stamping<'a> {
+    node: &'a Node,
+    id: String,
+}
+
+impl<'a> Stamping<'a> {
+    fn mark(node: &'a Node, id: &str) -> Self {
+        node.fences.set_opening(id, true);
+        Self {
+            node,
+            id: id.to_owned(),
+        }
+    }
+}
+
+impl Drop for Stamping<'_> {
+    fn drop(&mut self) {
+        self.node.fences.set_opening(&self.id, false);
+    }
+}
+
+/// D335 PR 4b-2 (#2387, option (ii)): the xids of the prepared shares `partition`'s promote
+/// transferred into its copy, one hex line each, written and synced beside its intent once
+/// they're held there and before the copy's promote, and removed with the intent. A rerun of
+/// a stamp stopped between that promote and its identity checks them in doubt in the file
+/// ([`transfers_landed`]): its request no longer carries them (simp724's MUST on #2387).
+pub(crate) fn promote_transferred(dir: &Path, partition: &str) -> PathBuf {
+    dir.join(format!("{partition}.phdb.promoting.transferred"))
+}
+
+/// Writes and syncs [`promote_transferred`]'s list.
+fn write_transferred(dir: &Path, partition: &str, xids: &[&[u8]]) -> Result<(), ApiError> {
+    let mut text = String::new();
+    for x in xids {
+        text.push_str(&hex(x));
+        text.push('\n');
+    }
+    let path = promote_transferred(dir, partition);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    super::write_synced(dir, &name, text.as_bytes())
+        .map_err(|e| ApiError::internal(format!("write {}: {e}", path.display())))
+}
+
+/// Removes [`promote_transferred`]'s list, if any, durably: a promote that transfers nothing
+/// clears an earlier one's leftover before its own promote (#2394 item 1).
+fn clear_transferred(dir: &Path, partition: &str) -> Result<(), ApiError> {
+    let path = promote_transferred(dir, partition);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            upload::sync_dir(dir);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ApiError::internal(format!(
+            "remove {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// [`promote_transferred`]'s list: empty when there's none; an error when it can't be read or
+/// a line isn't hex, which refuses the stamp (fail closed).
+fn read_transferred(dir: &Path, partition: &str) -> Result<Vec<Vec<u8>>, ApiError> {
+    let path = promote_transferred(dir, partition);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(ApiError::internal(format!("read {}: {e}", path.display()))),
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| unhex(l.trim()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ApiError::internal(format!("{} has a line that isn't hex", path.display())))
+}
+
+/// D335 PR 4b-2 (#2387, option (b)): a promote's stamp of a file that's already a primary
+/// takes its transferred shares only as already there: every one in doubt in it, as this
+/// same transfer's earlier run left them (a rerun after its stamp). Otherwise another run
+/// promoted the file without them, a resumer that can't carry shares, and skipping them
+/// would drop them: refused, never skipped.
+fn transfers_landed(
+    db: &pigeonhole::Pigeonhole,
+    req: &StampRequest,
+    record: Option<&Path>,
+    p: &str,
+) -> Result<(), ApiError> {
+    // What this request carries, and, for a promote stopped before its identity, what its
+    // earlier run recorded it transferred (option (ii)): a rerun then carries none. With the
+    // identity written they landed by construction (held, then promoted, then the identity),
+    // and the record may be a crash's leftover, its shares decided since: not read then.
+    let mut want: Vec<Vec<u8>> = match record {
+        Some(dir) => read_transferred(dir, p)?,
+        None => Vec::new(),
+    };
+    for h in &req.transfer_prepares {
+        if !want.iter().any(|x| x == h.xid.as_bytes()) {
+            want.push(h.xid.as_bytes().to_vec());
+        }
+    }
+    if want.is_empty() {
+        return Ok(());
+    }
+    let in_doubt: Vec<Vec<u8>> = db.in_doubt().into_iter().map(|(x, _)| x).collect();
+    let missing: Vec<String> = want
+        .iter()
+        .filter(|w| !in_doubt.iter().any(|x| x == *w))
+        .map(|w| format!("{:?}", String::from_utf8_lossy(w)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::failed_precondition(format!(
+        "promote {p}: its copy is already a primary, promoted without the prepared share(s) \
+         {} this promote transfers: they'd be dropped, so it's refused. Decide those \
+         transactions at their homes, then check the partition's rows",
+        missing.join(", ")
+    )))
+}
+
 /// [`Node::stamp`]'s work on the files, on a blocking thread.
 /// The set it installed, and a promote's fork token (D336; empty when unknown or not a
 /// promote). `feed`: the node serves with a change feed, so a promote's open keeps it on
@@ -835,6 +965,7 @@ fn stamp_files(
             if !req.promote {
                 return Ok(Vec::new());
             }
+            transfers_landed(&db, req, None, p)?;
             return Ok(identity::fork_token(&db, req.to_epoch)
                 .unwrap_or_else(|e| {
                     eprintln!("phdb serve: partition {p}'s fork token: {e}: unknown");
@@ -899,6 +1030,32 @@ fn stamp_files(
                     .map(|t| t.as_bytes().to_vec())
                     .unwrap_or_default();
                 write_fork(dir, p, &token)?;
+                // D335 PR 4b-2: the shares this copy never got that the promoter's survey
+                // read from another copy, each checked by its checksum and its own share
+                // bodies' xid, then written durably as inert prepares in one commit, so the
+                // promote below makes them shares in doubt, their locks held, before any
+                // write. One that fails a check refuses the stamp: P isn't promoted.
+                if !req.transfer_prepares.is_empty() {
+                    let moved = req
+                        .transfer_prepares
+                        .iter()
+                        .map(super::prepare_transfer::verified)
+                        .collect::<Result<Vec<_>, String>>()
+                        .map_err(|e| ApiError::invalid(format!("promote {p}: {e}")))?;
+                    db.hold_transferred_prepares(&moved).map_err(|e| {
+                        ApiError::invalid(format!(
+                            "promote {p}: the transferred prepared shares: {e}"
+                        ))
+                    })?;
+                    // Option (ii): recorded once held, before the promote, for a rerun.
+                    let xids: Vec<&[u8]> = moved.iter().map(|(x, _, _)| x.as_slice()).collect();
+                    write_transferred(dir, p, &xids)?;
+                } else {
+                    // None transferred: an earlier promote's record (one abandoned before its
+                    // identity, its file never moved aside) would make this one's rerun
+                    // refuse on shares it never carried (simp724's item 1 on #2394).
+                    clear_transferred(dir, p)?;
+                }
                 // D335 PR 4b: the inert prepares the promote converts, for the resolver's
                 // deferral while the old owner's tail is PENDING.
                 let converted: Vec<Vec<u8>> = db
@@ -933,6 +1090,10 @@ fn stamp_files(
                     id.epoch,
                     req.from_epoch
                 )));
+            } else {
+                // Its own promote, stopped before its identity: the intent check first, so an
+                // old owner's file says the map moved on (simp724's nit on #2387).
+                transfers_landed(&db, req, Some(dir), p)?;
             }
         }
         let id = identity::Identity {
@@ -970,7 +1131,12 @@ fn stamp_files(
     // The identity is at the new epoch and closed: a promote's intent has done its work.
     // Its fork token is in the file now (D336), so its side file goes too, after the intent.
     if req.promote {
-        for path in [promote_intent(dir, p), promote_fork(dir, p)] {
+        // The record first: present only while the intent is, for a rerun before the identity.
+        for path in [
+            promote_transferred(dir, p),
+            promote_intent(dir, p),
+            promote_fork(dir, p),
+        ] {
             match std::fs::remove_file(&path) {
                 Ok(()) => upload::sync_dir(dir),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1068,6 +1234,7 @@ mod tests {
             create: false,
             create_move: String::new(),
             create_version: 0,
+            transfer_prepares: Vec::new(),
         }
     }
 
@@ -1193,6 +1360,46 @@ mod tests {
         assert_eq!(read_converted(&d, "p1"), None);
     }
 
+    /// D335 PR 4b-2: a promote's stamp writes the shares it transfers only once each one's
+    /// checksum holds and its bodies are shares of its xid. One that fails refuses the stamp,
+    /// and the copy stays a replica: P isn't promoted.
+    #[test]
+    fn a_promote_refuses_a_transferred_share_that_fails_its_checks() {
+        let d = dir();
+        replica_copy(&d);
+        let still_replica = |d: &Path| {
+            let db = pigeonhole::Pigeonhole::open(
+                main_file(d, "p1"),
+                pigeonhole::Options::default().shards(1).pin_threads(false),
+            )
+            .unwrap();
+            let following = db.replicated_seqno().unwrap().is_some();
+            db.close().unwrap();
+            following
+        };
+        // A checksum that doesn't match its bytes.
+        let mut bad = super::super::prepare_transfer::held(b"x1", 30, vec![b"body".to_vec()]);
+        bad.checksum ^= 1;
+        let mut req = promote(1, 3);
+        req.transfer_prepares = vec![bad];
+        let e = stamp_files(&d, &req, false).unwrap_err();
+        assert!(e.message.contains("checksum"), "{e:?}");
+        assert!(still_replica(&d));
+        // A checksum that holds over bytes that aren't a share of the xid.
+        let mut req = promote(1, 3);
+        req.transfer_prepares = vec![super::super::prepare_transfer::held(
+            b"x1",
+            30,
+            vec![b"not a share".to_vec()],
+        )];
+        let e = stamp_files(&d, &req, false).unwrap_err();
+        assert!(e.message.contains("transferred"), "{e:?}");
+        assert!(still_replica(&d));
+        // Without them, the promote goes on.
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        assert!(!still_replica(&d));
+    }
+
     /// cli692's (3) on D336 Amendment 4: no fork token is never an error. A file at the
     /// promote's epoch with no fork row (a 1.3 build's promote) answers an empty one, and so
     /// does a fork file that isn't hex.
@@ -1209,15 +1416,13 @@ mod tests {
         assert!(fork.is_empty());
     }
 
-    /// #2375 (simp724's question): a promote's stamp on a node without `--change-feed`
-    /// (`feed` false) opens without mentioning the feed, so it inherits the feed the copy's
-    /// file records (D310's amendment). The promoted file keeps it, and it delivers the
-    /// converted share's decided commit.
-    #[test]
-    fn a_promotes_stamp_without_the_flag_keeps_the_copys_recorded_feed() {
+    /// A replica copy of `p1` in `d` whose file records a feed (as one that served as an owner
+    /// with it does), holding share `x` of a transaction its primary prepared, as the copy's
+    /// own apply leaves it; with `decided`, the primary's commit of `x` applied after it. The
+    /// share's reserved seqno and bodies, as a survey read them before any decide.
+    fn fed_copy_holding_x(d: &Path, decided: bool) -> (u64, Vec<Vec<u8>>) {
         use std::time::Duration;
 
-        let d = dir();
         let src = crate::test_dir::fresh("phdb-stamp-primary-");
         let fed = || {
             pigeonhole::Options::default()
@@ -1246,30 +1451,164 @@ mod tests {
         let mut feed = primary.feed().from_snapshot(&snap).open().unwrap();
         feed.include_prepares().unwrap();
         let token = feed.token();
-        primary.backup_at(&snap, main_file(&d, "p1")).unwrap();
+        primary.backup_at(&snap, main_file(d, "p1")).unwrap();
         drop(snap);
-        // The copy's file records a feed, as one that served as an owner with it does.
-        let copy = pigeonhole::Pigeonhole::open(main_file(&d, "p1"), fed()).unwrap();
+        let copy = pigeonhole::Pigeonhole::open(main_file(d, "p1"), fed()).unwrap();
         copy.begin_replication(&token).unwrap();
+        let mut sync = || {
+            let mut events = Vec::new();
+            while feed
+                .next_event(Duration::from_millis(200))
+                .unwrap()
+                .is_some()
+            {
+                events.push(feed.replicated().expect("an event was delivered"));
+            }
+            assert!(events.iter().all(|e| !e.is_catalog()), "{events:?}");
+            copy.apply_replicated(&events, events.last().unwrap().token())
+                .unwrap();
+        };
         let mut txn = primary.transaction().unwrap();
         txn.put(&t, b"a", "f", b"q", b"x");
         txn.prepare(b"x", pigeonhole::Durability::GroupSync)
             .unwrap();
-        let mut events = Vec::new();
-        while feed
-            .next_event(Duration::from_millis(200))
-            .unwrap()
-            .is_some()
-        {
-            events.push(feed.replicated().expect("an event was delivered"));
+        sync();
+        let survey = copy.replica_holdings().unwrap().expect("a replica");
+        let answer = (survey.held[0].1, survey.held_shares[0].clone());
+        if decided {
+            primary.decide(b"x", true).unwrap().unwrap();
+            sync();
         }
-        assert!(events.iter().all(|e| !e.is_catalog()), "{events:?}");
-        copy.apply_replicated(&events, events.last().unwrap().token())
-            .unwrap();
         copy.close().unwrap();
         drop((t, feed));
         primary.close().unwrap();
+        answer
+    }
 
+    /// simp724's and cli692's blocker on #2387: the promoter's survey saw the share held by
+    /// another copy and lacking here, and before the stamp this copy applied the share's
+    /// decided commit (from what it had buffered), so its outcome is recorded here. The stamp
+    /// refuses the transfer, and the copy stays a replica: holding it again would have the
+    /// promote convert it and the coordinator commit it twice. The failover surveys again.
+    #[test]
+    fn a_promote_refuses_to_transfer_a_share_whose_outcome_the_copy_applied() {
+        let d = dir();
+        let (seqno, shares) = fed_copy_holding_x(&d, true);
+        let mut req = promote(1, 3);
+        req.transfer_prepares = vec![super::super::prepare_transfer::held(b"x", seqno, shares)];
+        let e = stamp_files(&d, &req, false).unwrap_err();
+        assert!(e.message.contains("already applied"), "{e:?}");
+        let db = pigeonhole::Pigeonhole::open(
+            main_file(&d, "p1"),
+            pigeonhole::Options::default().shards(1).pin_threads(false),
+        )
+        .unwrap();
+        assert!(db.replicated_seqno().unwrap().is_some(), "still a replica");
+        assert!(db.replica_holdings().unwrap().unwrap().held.is_empty());
+        db.close().unwrap();
+        assert!(!promote_intent(&d, "p1").exists());
+    }
+
+    /// #2387 (option (b)), the bad order: a resumer, which carries no shares, promoted the copy
+    /// first, so the starter's stamp with transfers finds it a primary without them. Refused,
+    /// never skipped: skipped, the shares would be dropped. Both ways a file is already a
+    /// primary: its identity at the promote's epoch, or a promote stopped before its identity.
+    #[test]
+    fn a_stamp_with_transfers_on_a_copy_promoted_without_them_is_refused() {
+        let with_x = || {
+            let mut req = promote(1, 3);
+            req.transfer_prepares = vec![super::super::prepare_transfer::held(
+                b"x",
+                30,
+                vec![b"body".to_vec()],
+            )];
+            req
+        };
+        // The resumer's stamp finished.
+        let d = dir();
+        replica_copy(&d);
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        let e = stamp_files(&d, &with_x(), false).unwrap_err();
+        assert_eq!(e.code, "FailedPrecondition", "{e:?}");
+        assert!(e.message.contains("promoted without"), "{e:?}");
+        assert!(e.message.contains("\"x\""), "{e:?}");
+        // The resumer's stamp stopped between the copy's promote and its identity.
+        let d = dir();
+        replica_copy(&d);
+        STOP_AFTER_PROMOTE.lock().unwrap().push(d.clone());
+        stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        let e = stamp_files(&d, &with_x(), false).unwrap_err();
+        assert!(e.message.contains("promoted without"), "{e:?}");
+        assert_eq!(epoch(&d), ("c1".into(), 1), "the identity isn't written");
+    }
+
+    /// #2387 (option (ii)): a promote's stamp that stopped between the copy's promote and its
+    /// identity left its record of the shares it transferred. A rerun, which carries none,
+    /// finishes only if each recorded one is in doubt in the file; a record naming one that
+    /// isn't refuses it. Once finished, the record goes with the intent.
+    #[test]
+    fn a_rerun_after_the_copys_promote_checks_the_recorded_transfers() {
+        // Recorded and in doubt: x was held here and converted by the promote.
+        let d = dir();
+        fed_copy_holding_x(&d, false);
+        STOP_AFTER_PROMOTE.lock().unwrap().push(d.clone());
+        stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        write_transferred(&d, "p1", &[b"x"]).unwrap();
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        assert_eq!(epoch(&d), ("c1".into(), 3));
+        assert!(!promote_transferred(&d, "p1").exists());
+        // Recorded and not in doubt: refused, the identity not written.
+        let d = dir();
+        replica_copy(&d);
+        STOP_AFTER_PROMOTE.lock().unwrap().push(d.clone());
+        stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        write_transferred(&d, "p1", &[b"x"]).unwrap();
+        let e = stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        assert!(e.message.contains("promoted without"), "{e:?}");
+        assert_eq!(epoch(&d), ("c1".into(), 1));
+    }
+
+    /// #2394 item 1: a record left by an earlier promote abandoned before its identity doesn't
+    /// block a later promote that transfers nothing: its stamp clears the record before the
+    /// copy's promote, so its rerun after a stop there finishes.
+    #[test]
+    fn a_stale_transfer_record_doesnt_block_a_promote_without_transfers() {
+        let d = dir();
+        replica_copy(&d);
+        write_transferred(&d, "p1", &[b"x"]).unwrap();
+        STOP_AFTER_PROMOTE.lock().unwrap().push(d.clone());
+        stamp_files(&d, &promote(1, 3), false).unwrap_err();
+        assert!(
+            !promote_transferred(&d, "p1").exists(),
+            "cleared before the promote"
+        );
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        assert_eq!(epoch(&d), ("c1".into(), 3));
+    }
+
+    /// #2387: the starter's own rerun after its stamp (a lost reply, or its map raced) finds
+    /// its transferred shares in doubt in the file, as its first run left them: accepted.
+    #[test]
+    fn a_stamp_rerun_whose_transfers_already_landed_is_accepted() {
+        let d = dir();
+        let (seqno, shares) = fed_copy_holding_x(&d, false);
+        // The first run: x was held here already, so the promote converts it.
+        stamp_files(&d, &promote(1, 3), false).unwrap();
+        let mut req = promote(1, 3);
+        req.transfer_prepares = vec![super::super::prepare_transfer::held(b"x", seqno, shares)];
+        stamp_files(&d, &req, false).unwrap();
+    }
+
+    /// #2375 (simp724's question): a promote's stamp on a node without `--change-feed`
+    /// (`feed` false) opens without mentioning the feed, so it inherits the feed the copy's
+    /// file records (D310's amendment). The promoted file keeps it, and it delivers the
+    /// converted share's decided commit.
+    #[test]
+    fn a_promotes_stamp_without_the_flag_keeps_the_copys_recorded_feed() {
+        use std::time::Duration;
+
+        let d = dir();
+        fed_copy_holding_x(&d, false);
         stamp_files(&d, &promote(1, 3), false).unwrap();
         assert_eq!(read_converted(&d, "p1"), Some(vec![b"x".to_vec()]));
         let db = pigeonhole::Pigeonhole::open(
@@ -1401,6 +1740,7 @@ mod tests {
             create: true,
             create_move: move_id.into(),
             create_version: version,
+            transfer_prepares: Vec::new(),
             ..req(0)
         }
     }

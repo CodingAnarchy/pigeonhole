@@ -22,6 +22,14 @@ pub(crate) enum Affinity {
 /// server with few hubs (the owner's call, 2026-11-16).
 const DEFAULT_HUB_COALESCE_TICKS: u32 = if cfg!(target_os = "linux") { 1 } else { 0 };
 
+/// `--cluster-replica-ack-coalesce-us`'s default (D335 C1, the owner's ruling of
+/// 2026-12-07 on cli692's c3c1 sweep): it ships on. The owner's contingency: if the 1.4.0
+/// gate shows 100 failing the l256 p99 bar while 250 passes, it becomes 250. The code reads
+/// only this; a change also updates the value the docs give: `docs/guide/serve.md` (the
+/// read path's k ≥ 1 sentence and "The copy's hold"), D335's C1 amendment in
+/// `docs/design/decisions/phase-3.md` and its index line, and the changelog fragment.
+pub(crate) const REPLICA_ACK_COALESCE_US: u64 = 100;
+
 /// `phdb serve`'s arguments.
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct ServeArgs {
@@ -416,6 +424,22 @@ pub(crate) struct ServeArgs {
         conflicts_with = "file"
     )]
     pub cluster_replica_ack_timeout_ms: u64,
+    /// At `replica_acks` 1 or more, how long a replica copy may hold a small run for more of
+    /// its owner's writes before it applies and acknowledges them, in microseconds (D335 C1).
+    /// It holds only while writes arrive less than this apart and its last run was small, so
+    /// a copy whose writes come further apart applies each at once. Fewer, larger applies
+    /// cost the copy's node less CPU per write; each held write waits up to this much longer
+    /// for its acknowledgement. 0 never holds; at most 2000, the hold at `replica_acks` 0, so it
+    /// can't hold an acknowledgement toward `--cluster-replica-ack-timeout-ms`.
+    #[arg(
+        long,
+        value_name = "US",
+        default_value_t = REPLICA_ACK_COALESCE_US,
+        value_parser = clap::value_parser!(u64).range(0..=2000),
+        requires = "cluster",
+        conflicts_with = "file"
+    )]
+    pub cluster_replica_ack_coalesce_us: u64,
     /// A second listener for replication (D335): the `FollowAcked` streams of replica copies
     /// following this node's partitions, on connections served by a runtime of their own, so
     /// replication's acknowledgements never queue behind client calls. Followers dial it once

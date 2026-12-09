@@ -990,6 +990,7 @@ fn a_partition_restore_passes_every_copys_epoch_not_only_the_maps() {
                 create: false,
                 create_move: String::new(),
                 create_version: 0,
+                transfer_prepares: Vec::new(),
             })
             .await
             .unwrap();

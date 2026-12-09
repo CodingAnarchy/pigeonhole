@@ -53,6 +53,8 @@ serve = [
     "dep:prost", "dep:tonic", "dep:tonic-prost", "dep:pbjson", "dep:serde",
     "dep:tokio", "dep:axum", "dep:tower", "dep:hyper-util", "dep:tokio-rustls", "dep:rustls",
     "dep:sha2", "dep:arc-swap", "dep:nix", "dep:futures-core",
+    # D335 PR 4b-2: a transferred prepare's checksum (xxh3-64, as `HeldPrepare` defines it).
+    "dep:twox-hash",
     "dep:pigeonhole-vector", "dep:pigeonhole-text", "dep:half", "dep:http-body",
     # `/metrics`' engine metrics, under D316's names (D323).
     "dep:pigeonhole-otel",
@@ -113,6 +115,7 @@ prost = { version = "0.14", optional = true }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "channel", "tls-ring", "tls-native-roots"], optional = true }
 tonic-prost = { version = "0.14", optional = true }
 pbjson = { version = "0.9", optional = true }
+twox-hash = { workspace = true, optional = true }
 serde = { version = "1", optional = true }
 # `serve`'s server: the runtime, one router for gRPC and HTTP/JSON, the limits, one accept
 # loop for plain and TLS connections, token digests, the table cache, and core counts for

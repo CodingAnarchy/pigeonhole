@@ -9,6 +9,24 @@ impl Node {
     /// [`Self::status`]; with `open_only` (D332's survey, `StatusRequest.open_only`), only
     /// the partitions open here: no closed file is opened to read its identity (perf287).
     pub(super) fn status_with(&self, open_only: bool) -> NodeStatus {
+        self.status_for(&StatusRequest {
+            open_only,
+            ..Default::default()
+        })
+    }
+
+    /// [`Self::status`] for a covered failover's survey (D335 PR 4b-2): each counted replica
+    /// copy answers its held prepares' shares too.
+    pub(super) fn status_with_shares(&self) -> NodeStatus {
+        self.status_for(&StatusRequest {
+            held_prepare_shares: true,
+            ..Default::default()
+        })
+    }
+
+    /// `Cluster.Status` as `req` asks it.
+    pub(super) fn status_for(&self, req: &StatusRequest) -> NodeStatus {
+        let open_only = req.open_only;
         let (version, cluster_id, divergent, map) = {
             let st = self.state();
             (
@@ -107,28 +125,8 @@ impl Node {
                     _ => Ok(None),
                 };
                 if let Ok(Some(h)) = &held {
-                    let text = |x: &[u8]| String::from_utf8_lossy(x).into_owned();
-                    lp.replica_applied_position =
-                        (h.applied > 0).then(|| crate::serve::acks::Pos::commit(h.applied).into());
-                    lp.held_prepares = h
-                        .held
-                        .iter()
-                        .map(|(x, s)| proto::PrepareRef {
-                            xid: text(x),
-                            seqno: *s,
-                        })
-                        .collect();
-                    // #2375: the shares whose outcome it applied, so a failover tells "M
-                    // resolved X" from "M never got X".
-                    lp.resolved_prepares = h
-                        .resolved
-                        .iter()
-                        .map(|(x, at)| proto::PrepareRef {
-                            xid: text(x),
-                            seqno: *at,
-                        })
-                        .collect();
-                    lp.resolved_complete_above = h.complete_above;
+                    let cap = self.server.get().map_or(16 << 20, |s| s.in_doubt_wal_bytes);
+                    fill_holdings(&mut lp, h, req.held_prepare_shares, cap);
                 }
                 lp.replica_primary_seqno = c.primary_seqno;
                 lp.replica_lag_ms = c.lag_ms;
@@ -246,6 +244,54 @@ impl Node {
                 in_doubt(&mut lp, &part.db, &named, spanning.as_deref());
             }
             partitions.push(lp);
+        }
+        // #2387 (u2): this node's copy closed by a promote of it left pending, unstamped: its
+        // position and holdings, from one snapshot of its file, so a rerun of the promote
+        // counts it as the copy it was (`failover::candidates`) and computes its transfers.
+        if let Some(m) = &map {
+            // Not a file being opened (a promote's stamp among them, #2387's SHOULD 2): its
+            // read-only open would refuse the node's own (#1770). Its row's epoch, 0, falls
+            // outside P's history too, but that's not why it's skipped (cli692's item 2 on #2394).
+            for lp in partitions
+                .iter_mut()
+                .filter(|lp| lp.role == 0 && lp.state() != proto::LocalPartitionState::Opening)
+            {
+                let Some(p) = m.partitions.iter().find(|p| p.id == lp.id) else {
+                    continue;
+                };
+                if super::failover::pending_target(m, p).is_none_or(|t| *t != self.id)
+                    || !(p.history_epoch <= lp.epoch && lp.epoch <= p.epoch)
+                {
+                    continue;
+                }
+                let path = self.dir.join(&lp.file);
+                let read = pigeonhole::Pigeonhole::open(
+                    &path,
+                    pigeonhole::Options::default().read_only(true),
+                )
+                .and_then(|db| db.replica_holdings());
+                match read {
+                    Ok(Some(h)) => {
+                        let cap = self.server.get().map_or(16 << 20, |s| s.in_doubt_wal_bytes);
+                        fill_holdings(lp, &h, req.held_prepare_shares, cap);
+                        // A closed copy has no follower to say it: its file's, for the promote's
+                        // report. (An open copy's stays its follower's, as before #2387.)
+                        lp.replica_applied_seqno = h.applied;
+                    }
+                    // No longer a replica: the pending promote's own stamp promoted it and
+                    // stopped before its identity (#2156's window; simp724's MUST on #2387).
+                    // A primary now, so a rerun keeps that run's claim and finishes it. Only
+                    // because this is a pending promote's target: a copy counted at M with a
+                    // position, so its file had the replica's state row. A file with the
+                    // replica table and no state row also reads None, but isn't such a target
+                    // (cli692's item 3 on #2394).
+                    Ok(None) => lp.set_role(proto::PartitionRole::Owner),
+                    Err(e) => {
+                        lp.ok = false;
+                        lp.error = format!("its held prepares couldn't be read: {e}");
+                    }
+                }
+            }
         }
         // D336: a closed file a PENDING tail names as its old owner's is kept for the
         // replay, not misplaced (Amendment 2's M3): its bytes, and its last durable seqno
@@ -511,6 +557,12 @@ impl Node {
             map_features: build_features(&self.dir),
             degraded: self.degraded.list(),
             replication_listen: self.replication_listen().to_owned(),
+            // D335 PR 4b-2: what a stamp to this node may carry (#2387).
+            max_request_bytes: self
+                .server
+                .get()
+                .and_then(|s| s.shared.upgrade())
+                .map_or(0, |sh| sh.limits.max_request_bytes as u64),
         }
     }
 }
@@ -615,6 +667,55 @@ fn acks_target(
             Some(*kept.get_or_insert_with(|| crate::serve::acks::feed_head(db)))
         }
         _ => None,
+    }
+}
+
+/// A copy's position and prepares, from one snapshot of its state ([`Pigeonhole::replica_holdings`],
+/// I3): what it holds inert, what it applied the outcome of, from where that list is
+/// complete, and, if `shares`, the held shares' bodies up to `cap` bytes (none past it: a
+/// failover then blocks naming them).
+fn fill_holdings(
+    lp: &mut LocalPartition,
+    h: &pigeonhole::replication::ReplicaHoldings,
+    shares: bool,
+    cap: u64,
+) {
+    let text = |x: &[u8]| String::from_utf8_lossy(x).into_owned();
+    lp.replica_applied_position =
+        (h.applied > 0).then(|| crate::serve::acks::Pos::commit(h.applied).into());
+    lp.held_prepares = h
+        .held
+        .iter()
+        .map(|(x, s)| proto::PrepareRef {
+            xid: text(x),
+            seqno: *s,
+        })
+        .collect();
+    // #2375: the shares whose outcome it applied, so a failover tells "M resolved X" from
+    // "M never got X".
+    lp.resolved_prepares = h
+        .resolved
+        .iter()
+        .map(|(x, at)| proto::PrepareRef {
+            xid: text(x),
+            seqno: *at,
+        })
+        .collect();
+    lp.resolved_complete_above = h.complete_above;
+    if shares {
+        let total: u64 = h
+            .held_shares
+            .iter()
+            .map(|s| super::prepare_transfer::bytes(s))
+            .sum();
+        if total <= cap {
+            lp.held_prepare_shares = h
+                .held
+                .iter()
+                .zip(&h.held_shares)
+                .map(|((x, s), shares)| super::prepare_transfer::held(x, *s, shares.clone()))
+                .collect();
+        }
     }
 }
 

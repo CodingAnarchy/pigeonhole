@@ -98,6 +98,32 @@ fn held_until(
     (events < most && now < until).then_some(until)
 }
 
+/// At `replica_acks` ≥ 1 (D335 C1), a run is held for more only while it pays: the copy's
+/// last run was smaller than [`SMALL_RUN`] (so its applies and acknowledgements are many
+/// and small, each a cross-shard commit and an ack frame on a CPU-bound node), and this
+/// message came within `wait` of the one before it (writes arrive faster than the hold).
+/// Then as [`held_until`]: up to `most` events or `wait` from the run's first. A copy at low
+/// load, or one already applying large runs, applies at once, as before C1 (simp724's
+/// amendment 3 on the joint note: a rate guard, not an idle one).
+fn ack_held_until(
+    last_run: usize,
+    gap: Option<Duration>,
+    events: usize,
+    since: Instant,
+    now: Instant,
+    most: usize,
+    wait: Duration,
+) -> Option<Instant> {
+    if wait.is_zero() || last_run >= SMALL_RUN || gap.is_none_or(|g| g >= wait) {
+        return None;
+    }
+    held_until(events, since, now, most, wait)
+}
+
+/// The run below which a copy at `replica_acks` ≥ 1 counts its applies as small
+/// ([`ack_held_until`]).
+const SMALL_RUN: usize = 16;
+
 /// The request header a client sends with a read on a replica to see its own writes (#1577):
 /// the seqno of its commit on the primary (`CommitInfo.seqno`, decimal). The replica waits,
 /// up to the request's deadline, until it has applied the primary's commits through it. A
@@ -601,6 +627,9 @@ pub(crate) struct ReplicaConfig {
     pub token: Option<String>,
     /// A run's events, at most (`--replica-run`).
     pub run_events: usize,
+    /// At `replica_acks` ≥ 1, a cluster copy's hold for more events (D335 C1,
+    /// `--cluster-replica-ack-coalesce-us`; [`ack_held_until`]). Zero never holds.
+    pub ack_coalesce: Duration,
 }
 
 /// Without the token: only whether one is set, so no log or panic message can carry it.
@@ -610,6 +639,7 @@ impl std::fmt::Debug for ReplicaConfig {
             .field("primary", &self.primary)
             .field("token", &self.token.as_ref().map(|_| "<set>"))
             .field("run_events", &self.run_events)
+            .field("ack_coalesce", &self.ack_coalesce)
             .finish()
     }
 }
@@ -960,6 +990,13 @@ pub(crate) static FAIL_PROMOTE: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) static HOLD_APPLIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The tests' fault seam (D335 PR 4b-2): a replica copy over one of these directories drops
+/// every replicated prepare it's sent, as a copy that the share went out to only after a
+/// later commit, and whose owner died first, never got it. Its other events apply as ever (a
+/// prepare's position is the one before it, so the run still chains).
+#[cfg(test)]
+pub(crate) static DROP_PREPARES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// The tests' hold seam (#2281): a replica copy whose database is under one of these
 /// directories takes this much longer over each apply, its thread blocked as a slow inline
 /// apply blocks it: a copy that applies more slowly than its owner's messages arrive.
@@ -1092,11 +1129,13 @@ impl Replica {
         node: &Arc<super::cluster::Node>,
         partition: &str,
         run_events: usize,
+        ack_coalesce: Duration,
     ) -> Arc<Self> {
         let config = ReplicaConfig {
             primary: String::new(),
             token: None,
             run_events,
+            ack_coalesce,
         };
         Self::with_upstream(
             config,
@@ -1995,7 +2034,7 @@ impl Replica {
         self.ack(&mut acker, &db);
         let mut run = Run::default();
         let mut peeked = None;
-        // At `replica_acks` 0: a run ready to apply, held for more until this instant, with
+        // A run ready to apply, held for more until this instant ([`Replica::hold_until`]), with
         // what the last message said of the owner's frontier, checked once it's applied.
         let mut held: Option<Held> = None;
         // When a read last had to wait: the queue was empty then, so a message read without
@@ -2019,6 +2058,11 @@ impl Replica {
         // opens this. `caught_up` isn't asked for: under sustained writes it can stay false,
         // which would hold a reconnected copy stale while it's milliseconds behind.
         let mut prompt = false;
+        // The stamp (`at`) of the last message with events: D335 C1's hold reads the gap from
+        // it to the next one's. A message read after a wait is stamped at that wait's end; one
+        // already queued, at the previous wait's end, so its gap reads 0, as fast as it gets:
+        // it was sent while the copy was busy, which is the sustained load the hold is for.
+        let mut last_at: Option<Instant> = None;
         'follow: loop {
             let queued = peeked.take().or_else(|| ready(&mut stream));
             let waited = queued.is_none();
@@ -2108,6 +2152,13 @@ impl Replica {
                 }
             }
             let quiet = batch.events.is_empty();
+            let gap = if quiet {
+                None
+            } else {
+                let gap = last_at.map(|l| at.saturating_duration_since(l));
+                last_at = Some(at);
+                gap
+            };
             for (i, bytes) in batch.events.iter().enumerate() {
                 // D335 PR 4b: its `n`, 0 on a stream without prepares.
                 let n = batch.event_n.get(i).copied().unwrap_or(0);
@@ -2115,6 +2166,16 @@ impl Replica {
                     Ok(e) => e,
                     Err(e) => return Halt::Failed(format!("a replicated event: {e}")),
                 };
+                #[cfg(test)]
+                if event.prepared().is_some()
+                    && DROP_PREPARES
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter()
+                        .any(|d| db.path().starts_with(d))
+                {
+                    continue;
+                }
                 if event.is_catalog() {
                     // D315: a catalog change applies on its own, between runs.
                     if let Err(halt) = self.apply_run(&db, &mut run).await {
@@ -2166,7 +2227,7 @@ impl Replica {
             if !run.events.is_empty() {
                 peeked = self.peek_after_run(&mut stream);
                 if peeked.is_none() {
-                    match self.hold_until(&run) {
+                    match self.hold_until(&run, gap) {
                         Some(until) => {
                             held = Some(Held {
                                 until,
@@ -2325,21 +2386,32 @@ impl Replica {
         }
     }
 
-    /// Until when a run ready to apply is held for more: at `replica_acks` 0 only, and only
-    /// on a cluster replica copy, which shares its node's shard threads with the partitions
-    /// the node owns (item 3 on #2267). A single node's replica applies at once. With
-    /// acknowledgements, a write waits for the copy's apply, so it applies at once too. The
+    /// Until when a run ready to apply is held for more, only on a cluster replica copy,
+    /// which shares its node's shard threads with the partitions the node owns (item 3 on
+    /// #2267); a single node's replica applies at once. At `replica_acks` 0, by
+    /// [`COALESCE_EVENTS`] and [`COALESCE_WAIT`]. With acknowledgements, a write waits for
+    /// the copy's apply, so only [`ack_held_until`]'s short, load-gated hold (D335 C1). The
     /// map read here may lag the owner's: a change of `replica_acks` costs at most one
     /// [`COALESCE_WAIT`] of acknowledgement delay, never an early one.
-    fn hold_until(&self, run: &Run) -> Option<Instant> {
+    fn hold_until(&self, run: &Run, gap: Option<Duration>) -> Option<Instant> {
         let Upstream::Owner { node, partition } = &self.upstream else {
             return None;
         };
         let node = node.upgrade()?;
-        if node.replica_acks(partition)? > 0 {
-            return None;
-        }
         let (most, wait) = coalesce(&node);
+        if node.replica_acks(partition)? > 0 {
+            // D335 C1: held only while writes come fast and runs are small, for
+            // `--cluster-replica-ack-coalesce-us` at most; acknowledged once applied.
+            return ack_held_until(
+                run.last_applied,
+                gap,
+                run.events.len(),
+                run.since?,
+                Instant::now(),
+                most,
+                self.config.ack_coalesce,
+            );
+        }
         held_until(run.events.len(), run.since?, Instant::now(), most, wait)
     }
 
@@ -2447,6 +2519,7 @@ impl Replica {
         let events = std::mem::take(&mut run.events);
         run.bytes = 0;
         run.since = None;
+        run.last_applied = events.len();
         #[cfg(test)]
         let seen = events.len();
         let db = db.clone();
@@ -2779,9 +2852,12 @@ struct Run {
     bytes: usize,
     /// When its first event arrived.
     since: Option<Instant>,
+    /// The events of the run applied last (D335 C1's [`ack_held_until`]).
+    last_applied: usize,
 }
 
-/// A run ready to apply, held for more at `replica_acks` 0 ([`COALESCE_EVENTS`]).
+/// A run ready to apply, held for more: at `replica_acks` 0 by [`COALESCE_EVENTS`] and
+/// [`COALESCE_WAIT`], at 1 or more by [`ack_held_until`] (D335 C1).
 struct Held {
     /// When it applies if nothing more came.
     until: Instant,
@@ -3070,6 +3146,40 @@ mod tests {
         assert_eq!(held_until(1, t0, t0, 64, Duration::ZERO), None);
     }
 
+    /// D335 C1: at `replica_acks` ≥ 1 a run is held only while the copy's last run was small
+    /// and writes come faster than the hold; then for at most the hold from its first event,
+    /// or until it has `most` events. Otherwise (a quiet stream, large runs, a first message,
+    /// or no hold configured) it applies at once.
+    #[test]
+    fn an_acked_run_is_held_only_while_runs_are_small_and_writes_come_fast() {
+        let t0 = Instant::now();
+        let us = Duration::from_micros;
+        let w = us(200);
+        // Small last run, a message 50 µs after the one before: held until 200 µs past
+        // the run's first event.
+        assert_eq!(
+            ack_held_until(3, Some(us(50)), 2, t0, t0, 128, w),
+            Some(t0 + w)
+        );
+        // Writes slower than the hold: applied at once (no wait for one that won't come).
+        assert_eq!(ack_held_until(3, Some(us(300)), 2, t0, t0, 128, w), None);
+        // The first message of a stream: no rate seen yet.
+        assert_eq!(ack_held_until(3, None, 2, t0, t0, 128, w), None);
+        // The last run was large: applies are already amortised.
+        assert_eq!(
+            ack_held_until(SMALL_RUN, Some(us(50)), 2, t0, t0, 128, w),
+            None
+        );
+        // Full, or its first event's hold passed.
+        assert_eq!(ack_held_until(3, Some(us(50)), 128, t0, t0, 128, w), None);
+        assert_eq!(ack_held_until(3, Some(us(50)), 2, t0, t0 + w, 128, w), None);
+        // No hold configured: never.
+        assert_eq!(
+            ack_held_until(3, Some(Duration::ZERO), 2, t0, t0, 128, Duration::ZERO),
+            None
+        );
+    }
+
     #[test]
     fn a_full_buffers_retries_start_short_and_never_wait_past_send_retry() {
         let mut retry = SEND_RETRY_FIRST;
@@ -3301,6 +3411,7 @@ mod tests {
             primary: "https://primary:7448".into(),
             token: Some("s3cret-token".into()),
             run_events: 256,
+            ack_coalesce: Duration::ZERO,
         };
         let text = format!("{c:?}");
         assert!(!text.contains("s3cret"), "{text}");

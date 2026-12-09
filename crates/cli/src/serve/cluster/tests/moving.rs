@@ -1126,6 +1126,7 @@ fn a_stamp_that_installs_nothing_or_restores_keeps_the_operators_fence() {
                 create: false,
                 create_move: String::new(),
                 create_version: 0,
+                transfer_prepares: Vec::new(),
             })
             .await
             .unwrap()
@@ -1924,5 +1925,69 @@ fn a_move_copies_a_closed_set_that_holds_an_empty_file() {
             .await
             .unwrap_or_else(|e| panic!("the move failed: {}", e.message()));
         assert_eq!(get_row(b, "alice").await.unwrap(), Some(b"1".to_vec()));
+    });
+}
+
+/// #2399: a map built on an older one, set after another change landed, is refused as a
+/// compare-and-set conflict (`Conflict`, retry-safe), not as an invalid map. `phdb cluster`
+/// reads the version it expects again just before it sends (#2249), so the stale map's
+/// expected version matches the writer's; before this, the writer then refused it later,
+/// "map_version N isn't newer than this node's N", which every caller read as a refused
+/// change rather than a lost race.
+#[test]
+fn a_map_built_on_an_older_one_is_refused_as_a_conflict() {
+    let t = Cluster::start();
+    t.rt.block_on(async {
+        let read = async || {
+            client(t.ports[0])
+                .await
+                .get_map(crate::serve::proto::GetMapRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+        };
+        let base = read().await;
+        // Built on `base`, but set only after another change.
+        let mut stale = base.clone();
+        stale.map_version += 1;
+        stale.nodes[1].weight = 3;
+        let mut theirs = base.clone();
+        theirs.map_version += 1;
+        theirs.nodes[2].weight = 2;
+        super::super::cli::set_map(&t.args, theirs, false, Vec::new())
+            .await
+            .unwrap();
+        let now = read().await;
+        assert_eq!(now.map_version, base.map_version + 1);
+        // Straight to the writer, expecting its current version, as `phdb cluster` sends.
+        let refused = client(t.ports[0])
+            .await
+            .set_map(SetMapRequest {
+                force: false,
+                expected_map_version: now.map_version,
+                map: Some(stale.clone()),
+                copies: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            super::replicas::code_of(&refused),
+            "Conflict",
+            "{refused:?}"
+        );
+        assert!(
+            refused.message().contains("built on an older map"),
+            "{}",
+            refused.message()
+        );
+        // Through `phdb cluster`'s set, the failure keeps the code.
+        let Err(f) = super::super::cli::set_map(&t.args, stale, false, Vec::new()).await else {
+            panic!("the stale map was set");
+        };
+        assert_eq!(f.code(), "Conflict", "{}", f.message());
+        // Nothing of it landed.
+        let after = read().await;
+        assert_eq!(after.map_version, now.map_version);
+        assert_eq!(after.nodes[1].weight, now.nodes[1].weight);
     });
 }

@@ -524,6 +524,7 @@ pub(crate) async fn restore(args: &NodeArgs, r: &RestoreArgs) -> Result<Report, 
                     create: false,
                     create_move: String::new(),
                     create_version: 0,
+                    transfer_prepares: Vec::new(),
                 },
                 token.as_deref(),
             )?)

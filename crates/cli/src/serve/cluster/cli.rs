@@ -13,6 +13,7 @@ use crate::ExitStatus;
 use crate::args::Cli;
 use crate::exit::Failure;
 use crate::output::{Column, Report};
+use crate::serve::errors::ApiError;
 use crate::serve::proto::{self, ClusterMap, GetMapRequest, SetMapRequest, StatusRequest};
 
 /// How `phdb cluster` reaches a node.
@@ -1106,6 +1107,7 @@ pub(super) async fn relocate_as(
                 create: false,
                 create_move: String::new(),
                 create_version: 0,
+                transfer_prepares: Vec::new(),
             },
             new_token.as_deref(),
         )?)
@@ -1443,7 +1445,7 @@ pub(crate) async fn set_map(
         let reply = node
             .set_own_map(m, copies)
             .await
-            .map_err(|e| Failure::usage(&format!("{}: {}", args.node, e.message)))?;
+            .map_err(|e| set_map_failure(&args.node, Some(&e), &e.message))?;
         return Ok(set_map_report(&args.node, &reply, None));
     }
     let (mut c, token) = connect(args, &args.node).await?;
@@ -1607,10 +1609,23 @@ pub(crate) async fn set_map(
             token.as_deref(),
         )?)
         .await
-        .map_err(|s| Failure::usage(&format!("{at}: {}", s.message())))?
+        .map_err(|s| set_map_failure(&at, ApiError::from_status(&s).as_ref(), s.message()))?
         .into_inner()
     };
     Ok(set_map_report(&at, &reply, forced_unchecked))
+}
+
+/// A non-forced `SetMap`'s refusal from node `at`: `Conflict` kept as such (#2399), so a
+/// caller that built its map on an older one can tell a lost race from a refused change;
+/// any other as usage, as before.
+fn set_map_failure(at: &str, served: Option<&ApiError>, message: &str) -> Failure {
+    let message = format!("{at}: {message}");
+    match served {
+        Some(e) if e.code_num == pigeonhole::ErrorCode::Conflict as u32 => {
+            Failure::conflict(&message)
+        }
+        _ => Failure::usage(&message),
+    }
 }
 
 /// `phdb cluster set-map`'s report of `reply`, from node `at`.
