@@ -104,6 +104,13 @@ fn pair(store: &Store, ns: &str, session: &str) -> (MemoryId, MemoryId) {
     (a.id().clone(), b.id().clone())
 }
 
+/// `d` after the newest of `ids` was made. The loop's clock is the test's, but a memory's
+/// time is the wall clock's at its write, so a clock moved on from before the writes would
+/// leave a slow runner's later memories too young (#2414).
+fn after_newest(ids: &[&MemoryId], d: u64) -> u64 {
+    ids.iter().map(|id| id.created_us()).max().unwrap() + d
+}
+
 #[test]
 fn a_namespace_is_consolidated_once_its_memories_are_old_enough() {
     let dir = pigeonhole::doc_support::temp_dir();
@@ -120,16 +127,16 @@ fn a_namespace_is_consolidated_once_its_memories_are_old_enough() {
     // The first step catches up on an empty store and starts watching.
     let step = l.run_once(Duration::ZERO).unwrap();
     assert!(step.passes.is_empty() && step.next_due.is_none());
-    let (a, _) = pair(&store, "n", "s1");
+    let (a, b) = pair(&store, "n", "s1");
     let step = l.run_once(Duration::from_secs(2)).unwrap();
     assert_eq!(step.events, 2);
     assert!(step.passes.is_empty(), "too young");
     assert_eq!(step.next_due, Some(a.created_us() + 10 * SEC));
     // Five seconds on: still too young.
-    clock.fetch_add(5 * SEC, Ordering::SeqCst);
+    clock.store(after_newest(&[&a, &b], 5 * SEC), Ordering::SeqCst);
     assert!(l.run_once(Duration::ZERO).unwrap().passes.is_empty());
     // Eleven: the pass runs.
-    clock.fetch_add(6 * SEC, Ordering::SeqCst);
+    clock.store(after_newest(&[&a, &b], 11 * SEC), Ordering::SeqCst);
     let step = l.run_once(Duration::ZERO).unwrap();
     assert_eq!(step.passes.len(), 1, "{step:?}");
     assert_eq!(step.passes[0].1.committed, 1);
@@ -234,11 +241,16 @@ fn a_failure_partway_leaves_committed_groups_and_the_retry_folds_the_rest() {
         .policy(&p)
         .clock(move || t.load(Ordering::SeqCst));
     l.run_once(Duration::ZERO).unwrap();
-    for s in ["s1", "s2", "s3"] {
-        pair(&store, "n", s);
-    }
+    let ids: Vec<MemoryId> = ["s1", "s2", "s3"]
+        .into_iter()
+        .flat_map(|s| {
+            let (a, b) = pair(&store, "n", s);
+            [a, b]
+        })
+        .collect();
     l.run_once(Duration::from_secs(2)).unwrap();
-    clock.fetch_add(2 * SEC, Ordering::SeqCst);
+    let newest: Vec<&MemoryId> = ids.iter().collect();
+    clock.store(after_newest(&newest, 2 * SEC), Ordering::SeqCst);
     // Three groups; the second call fails: the first group's summary, marks and source
     // links committed together, the rest didn't.
     let step = l.run_once(Duration::ZERO).unwrap();
@@ -368,9 +380,9 @@ fn a_stopped_consolidator_keeps_the_namespace_due() {
         .policy(&p)
         .clock(move || t.load(Ordering::SeqCst));
     l.run_once(Duration::ZERO).unwrap();
-    pair(&store, "n", "s1");
+    let (a, b) = pair(&store, "n", "s1");
     l.run_once(Duration::from_secs(2)).unwrap();
-    clock.fetch_add(11 * SEC, Ordering::SeqCst);
+    clock.store(after_newest(&[&a, &b], 11 * SEC), Ordering::SeqCst);
     let step = l.run_once(Duration::ZERO).unwrap();
     let ns: Vec<&str> = step.stopped.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(ns, vec!["n"], "{step:?}");
