@@ -1,2 +1,0 @@
-### Changed
-- **Replication: a replica's follow loop runs on a thread of its own (`phdb-serve-replica`) and applies each run there** (#2319). It no longer goes through the request runtime's blocking pool, where each apply's return waited for a busy worker. On a loaded 3-node cluster at `replica_acks` 1, throughput rises about 2.5% and median write latency falls by about 0.3 ms. A node runs one such thread for each replica copy it holds, at a cost of a few microseconds of CPU per write.

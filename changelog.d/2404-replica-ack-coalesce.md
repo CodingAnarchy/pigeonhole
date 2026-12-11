@@ -1,2 +1,0 @@
-### Added
-- `phdb serve --cluster-replica-ack-coalesce-us` (default 100): under sustained writes, a cluster replica copy at `replica_acks` 1 or more holds a small run for up to this long before it applies and acknowledges it, and so applies fewer, larger runs. That cuts its node's CPU per write by about 3–9% at k = 1 on the reference machine, in exchange for up to that much more acknowledgement latency on each held write. A copy whose owner's writes come further apart than the hold applies each at once. 0 never holds, and it takes at most 2000 (D335 C1).
