@@ -4,7 +4,7 @@ All notable changes to Pigeonhole are recorded here. The format follows [Keep a 
 
 ## [Unreleased]
 
-## [1.4.0] - 2026-12-09
+## [1.4.0] - 2026-12-11
 
 Pigeonhole 1.4.0 lets `phdb serve` clusters wait for their replicas. Files stay in format 4; read "Upgrading from 1.3.x" below before upgrading a cluster. It adds:
 - **Semi-synchronous replication** (D335, #2149): a partition's `replica_acks` (k) makes a write wait until k replicas have it durably, so a failover promotes only a replica that holds every write its owner acknowledged. Too few healthy replicas refuse writes (`REFUSE`, the default) or fall back to `ASYNC`; a single write can opt down. Spanning transactions are covered too, once the cluster adopts `replicated_prepares`. Moves, splits, merges and promotes keep the cover. The cost is measured under [Performance](#performance-140).
