@@ -1015,11 +1015,25 @@ fn a_target_restarted_between_chunks_and_in_its_catch_up_resumes_and_counts_once
         .push(((dirs[1].clone(), 2), held));
     rt.block_on(async {
         push(&ports, &moving(&base, v + 1, Some(MovePhase::Copying))).await;
-        eventually("b copies the first chunk", async || {
-            move_status(b, "p2", "mv1")
-                .await
-                .is_some_and(|s| s.copied_bytes > 0)
-        })
+        // #2411: the old follower has taken the hold, so its first chunk is in. The hold
+        // counts each follower's asks from 1, so one the old follower never reached (stopped
+        // between the first chunk's sub-commits) would be taken by the new follower's second
+        // ask, and held for good, with no error and nothing waited for in its status.
+        eventually_why(
+            Duration::from_secs(30),
+            "b's old follower holds before its second ask",
+            async || {
+                let taken = !super::super::range_follow::HOLD_CHUNK
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|((d, n), _)| *d == dirs[1] && *n == 2);
+                match move_status(b, "p2", "mv1").await {
+                    Some(s) if taken && s.copied_bytes > 0 => Ok(()),
+                    s => Err(format!("hold taken: {taken}; {s:?}")),
+                }
+            },
+        )
         .await;
         for _ in 0..5 {
             incr("d", 1).await;
